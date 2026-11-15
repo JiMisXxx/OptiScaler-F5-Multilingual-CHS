@@ -1141,19 +1141,37 @@ template <std::size_t Slot> HRESULT WINAPI hkDirectInputGetDeviceState(void* dev
 
     if (zeroAndReturn)
     {
-        if (data != nullptr && dataSize > 0)
+        bool replayed = false;
+
+        if (data != nullptr && dataSize > 0 && kind == DirectInputDeviceKind::Other)
+        {
+            std::unique_lock lock(_state.Mutex);
+
+            if (const std::size_t slot = FindDirectInputDeviceSlotLocked(device); slot < MaxTrackedDirectInputDevices)
+            {
+                const auto& last = _state.DirectInputDeviceSlots[slot].LastState;
+
+                if (last.size() == dataSize)
+                {
+                    std::memcpy(data, last.data(), dataSize);
+                    replayed = true;
+                }
+            }
+        }
+
+        if (!replayed && data != nullptr && dataSize > 0)
             std::memset(data, 0, dataSize);
 
         // Outside the lock, it asks the device for its axis ranges
-        if (data != nullptr && kind == DirectInputDeviceKind::Other &&
+        if (!replayed && data != nullptr && kind == DirectInputDeviceKind::Other &&
             (dataSize == sizeof(DIJOYSTATE) || dataSize == sizeof(DIJOYSTATE2)))
         {
             ScopedHookBypass bypass;
             FillNeutralJoystickState(device, static_cast<DIJOYSTATE*>(data));
         }
 
-        OPTIINPUT_LOG_VERBOSE("blocking DirectInput GetDeviceState device:{} kind:{} size:{}", device,
-                              DirectInputDeviceKindName(kind), dataSize);
+        OPTIINPUT_LOG_VERBOSE("blocking DirectInput GetDeviceState device:{} kind:{} size:{} replayed:{}", device,
+                              DirectInputDeviceKindName(kind), dataSize, replayed ? 1 : 0);
         return DI_OK;
     }
 
@@ -1164,6 +1182,19 @@ template <std::size_t Slot> HRESULT WINAPI hkDirectInputGetDeviceState(void* dev
     {
         ScopedHookBypass bypass;
         hr = original(device, dataSize, data);
+    }
+
+    // The last report of a pad or wheel is what the game gets back while it is blocked, so throttles keep
+    // their position
+    if (SUCCEEDED(hr) && data != nullptr && dataSize > 0 && kind == DirectInputDeviceKind::Other)
+    {
+        std::unique_lock lock(_state.Mutex);
+
+        if (const std::size_t slot = FindDirectInputDeviceSlotLocked(device); slot < MaxTrackedDirectInputDevices)
+        {
+            const auto* bytes = static_cast<const BYTE*>(data);
+            _state.DirectInputDeviceSlots[slot].LastState.assign(bytes, bytes + dataSize);
+        }
     }
 
     // The game reads its mouse through DirectInput (common in Assetto Corsa + CSP). Read the real
