@@ -205,6 +205,8 @@ std::string SharpnessShaderToCode(SharpenShader sharpenShader)
         return "da";
     case SharpenShader::LocalContrastDepthAware:
         return "lcda";
+    case SharpenShader::BabaNeural:
+        return "baba";
     default:
         return "";
     }
@@ -217,6 +219,7 @@ SharpenShader CodeToSharpnessShader(const std::string& code)
         { "rcas", SharpenShader::RCAS },
         { "da", SharpenShader::DepthAware },
         { "lcda", SharpenShader::LocalContrastDepthAware },
+        { "baba", SharpenShader::BabaNeural },
     };
 
     auto it = mapping.find(code);

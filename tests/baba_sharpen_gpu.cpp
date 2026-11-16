@@ -1,0 +1,496 @@
+// GPU test for the Neural (BaBa) sharpening shader (OptiScaler/shaders/rcas/precompile/baba_neural_sharpen.hlsl), no
+// game. Runs the shader on D3D11 WARP and checks:
+//   sdr     0..1 pictures (sizes that are not a multiple of the 16x16 group, so the tile borders are hit): the shader
+//           matches a CPU copy of the original ReShade maths (BaBa_Sharpen_Neural.fx: BT.601 luma, both models,
+//           edge response, both debug views) within 1e-3
+//   hue     scene-linear HDR picture up to 100: every channel of a pixel is scaled by the same amount (ratio spread
+//           below 1e-4), nothing NaN or infinite
+//   bright  a textured highlight (2..6): the encoded path still sharpens it, clearly more than the raw maths on
+//           linear values (which reads it as aliasing); dark texture (0.01..0.05): the change stays a bounded
+//           fraction of the pixel
+//
+//   vcvars64, then from the repo root:
+//   cl /std:c++20 /EHsc /O2 tests\baba_sharpen_gpu.cpp d3d11.lib d3dcompiler.lib
+//   baba_sharpen_gpu.exe            (exit 1 on a miss)
+
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+
+const char* kShaderPath = "OptiScaler\\shaders\\rcas\\precompile\\baba_neural_sharpen.hlsl";
+
+struct Constants
+{
+    float Sharpness;
+    float EdgeResponse;
+    int Model;
+    int ViewMode;
+    int ClampOutput;
+    int DynamicSharpenEnabled;
+    int DisplaySizeMV;
+    int Debug;
+    float MotionSharpness;
+    float MotionTextureScale;
+    float MvScaleX;
+    float MvScaleY;
+    float MotionThreshold;
+    float MotionScaleLimit;
+    int DisplayWidth;
+    int DisplayHeight;
+    int MotionWidth;
+    int MotionHeight;
+    int HdrInput;
+    int Padding0;
+    float pad[12];
+};
+static_assert(sizeof(Constants) % 16 == 0);
+
+std::string ReadFile(const char* path)
+{
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+// "static const float4 A_Local_W[27] = { float4(...), ... };" -> floats
+std::map<std::string, std::vector<float>> ParseWeights(const std::string& src)
+{
+    std::map<std::string, std::vector<float>> out;
+    size_t pos = 0;
+
+    while ((pos = src.find("static const float", pos)) != std::string::npos)
+    {
+        size_t nameStart = src.find(' ', pos + 18) + 1;
+        size_t nameEnd = src.find_first_of("[ =", nameStart);
+        std::string name = src.substr(nameStart, nameEnd - nameStart);
+        size_t end = src.find(';', nameEnd);
+
+        if (name.rfind("A_", 0) == 0 || name.rfind("B_", 0) == 0)
+        {
+            std::string body = src.substr(src.find('=', nameEnd) + 1, end - src.find('=', nameEnd) - 1);
+            std::vector<float> v;
+            const char* p = body.c_str();
+
+            while (*p)
+            {
+                if ((*p == '-' || (*p >= '0' && *p <= '9')) && !(p > body.c_str() && (isalnum(p[-1]))))
+                {
+                    char* e = nullptr;
+                    v.push_back(strtof(p, &e));
+                    p = e;
+                }
+                else
+                {
+                    p++;
+                }
+            }
+
+            out[name] = v;
+        }
+
+        pos = end;
+    }
+
+    return out;
+}
+
+std::map<std::string, std::vector<float>> W;
+
+float RunNetCpu(const char* m, const float taps[9])
+{
+    auto& lw = W[std::string(m) + "Local_W"];
+    auto& lb = W[std::string(m) + "Local_B"];
+    auto& la = W[std::string(m) + "Local_A"];
+    auto& mw = W[std::string(m) + "Mix_W"];
+    auto& mb = W[std::string(m) + "Mix_B"];
+    auto& ma = W[std::string(m) + "Mix_A"];
+    auto& ow = W[std::string(m) + "Out_W"];
+    float ob = W[std::string(m) + "Out_Bias"][0];
+
+    float l1[12], l2[12];
+    for (int c = 0; c < 12; c++)
+        l1[c] = lb[c];
+    // Local_W row r = tap*3 + group, 4 channels each -> channel group*4 + k
+    for (int t = 0; t < 9; t++)
+        for (int g = 0; g < 3; g++)
+            for (int k = 0; k < 4; k++)
+                l1[g * 4 + k] += taps[t] * lw[(t * 3 + g) * 4 + k];
+    for (int c = 0; c < 12; c++)
+        l1[c] = std::max(0.0f, l1[c]) + std::min(0.0f, l1[c]) * la[c];
+
+    // L2[g].comp += dot(L1[i], Mix_W[g*12 + i*4 + comp])
+    for (int c = 0; c < 12; c++)
+        l2[c] = mb[c];
+    for (int g = 0; g < 3; g++)
+        for (int i = 0; i < 3; i++)
+            for (int comp = 0; comp < 4; comp++)
+            {
+                float d = 0;
+                for (int k = 0; k < 4; k++)
+                    d += l1[i * 4 + k] * mw[(g * 12 + i * 4 + comp) * 4 + k];
+                l2[g * 4 + comp] += d;
+            }
+    for (int c = 0; c < 12; c++)
+        l2[c] = std::max(0.0f, l2[c]) + std::min(0.0f, l2[c]) * ma[c];
+
+    float r = ob;
+    for (int c = 0; c < 12; c++)
+        r += l2[c] * ow[c];
+    return r;
+}
+
+float Saturate(float v) { return std::clamp(v, 0.0f, 1.0f); }
+
+// The original PS_Apply, for 0..1 pictures (HdrInput 0)
+void ReferenceSdr(const std::vector<float>& in, int w, int h, const Constants& k, std::vector<float>& out)
+{
+    out.assign(in.size(), 0.0f);
+    auto luma = [&](int x, int y)
+    {
+        x = std::clamp(x, 0, w - 1);
+        y = std::clamp(y, 0, h - 1);
+        const float* p = &in[(y * w + x) * 4];
+        return p[0] * 0.299f + p[1] * 0.587f + p[2] * 0.114f;
+    };
+
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            const float* c = &in[(y * w + x) * 4];
+            float* o = &out[(y * w + x) * 4];
+            float taps[9];
+            for (int t = 0; t < 9; t++)
+                taps[t] = luma(x + t % 3 - 1, y + t / 3 - 1);
+
+            float raw = RunNetCpu(k.Model == 0 ? "A_" : "B_", taps);
+            float nr = Saturate(std::abs(raw) * 2.63f);
+
+            if (k.ViewMode == 2)
+            {
+                o[0] = o[1] = o[2] = nr;
+                o[3] = 1;
+                continue;
+            }
+
+            float res = std::clamp(raw, -0.5f, 0.5f) * 0.22f;
+            float mask = 1.0f;
+            if (k.EdgeResponse < 0)
+                mask = 1.0f + (1.0f - nr - 1.0f) * std::abs(k.EdgeResponse);
+            else if (k.EdgeResponse > 0)
+                mask = 1.0f + (1.0f + nr - 1.0f) * k.EdgeResponse;
+            if (std::abs(k.EdgeResponse) > 0.001f)
+                res *= mask;
+
+            if (k.ViewMode == 1)
+            {
+                o[0] = o[1] = o[2] = 0.5f + res * k.Sharpness;
+                o[3] = 1;
+                continue;
+            }
+
+            float lc = c[0] * 0.299f + c[1] * 0.587f + c[2] * 0.114f;
+            float mx = std::max(std::max(taps[1], taps[7]), std::max(taps[5], taps[3]));
+            float mn = std::min(std::min(taps[1], taps[7]), std::min(taps[5], taps[3]));
+            float alias = Saturate((mx - mn - 0.25f) * 4.0f);
+            float spike = std::max(std::max(0.0f, lc - mx), std::max(0.0f, mn - lc));
+            float ff = Saturate((spike - 0.1f) * 6.0f);
+            res *= 1.0f - Saturate(alias + ff);
+
+            float cb = (c[2] - lc) * 0.564f + 0.5f - 0.5f;
+            float cr = (c[0] - lc) * 0.713f + 0.5f - 0.5f;
+            float yy = std::max(0.0f, lc + res * k.Sharpness);
+            float rgb[3] = { yy + 1.403f * cr, yy - 0.344f * cb - 0.714f * cr, yy + 1.770f * cb };
+            for (int i = 0; i < 3; i++)
+                o[i] = Saturate(std::max(0.0f, rgb[i]));
+            o[3] = 1;
+        }
+}
+
+// The PR's maths on linear HDR values (luma added as is), for the "bright"/"dark" comparison: returns the luma change
+float RawLinearChange(const std::vector<float>& in, int w, int h, int x, int y, float sharpness)
+{
+    auto luma = [&](int xx, int yy)
+    {
+        xx = std::clamp(xx, 0, w - 1);
+        yy = std::clamp(yy, 0, h - 1);
+        const float* p = &in[(yy * w + xx) * 4];
+        return p[0] * 0.299f + p[1] * 0.587f + p[2] * 0.114f;
+    };
+    float taps[9];
+    for (int t = 0; t < 9; t++)
+        taps[t] = luma(x + t % 3 - 1, y + t / 3 - 1);
+    float res = std::clamp(RunNetCpu("A_", taps), -0.5f, 0.5f) * 0.22f;
+    float mx = std::max(std::max(taps[1], taps[7]), std::max(taps[5], taps[3]));
+    float mn = std::min(std::min(taps[1], taps[7]), std::min(taps[5], taps[3]));
+    float alias = Saturate((mx - mn - 0.25f) * 4.0f);
+    float spike = std::max(std::max(0.0f, taps[4] - mx), std::max(0.0f, mn - taps[4]));
+    res *= 1.0f - Saturate(alias + Saturate((spike - 0.1f) * 6.0f));
+    return res * sharpness;
+}
+
+struct Gpu
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11ComputeShader> cs;
+
+    bool Init()
+    {
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev,
+                                     nullptr, &ctx)))
+            return false;
+
+        std::string src = ReadFile(kShaderPath);
+        ComPtr<ID3DBlob> blob, err;
+        if (FAILED(D3DCompile(src.data(), src.size(), kShaderPath, nullptr, nullptr, "CSMain", "cs_5_0",
+                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)))
+        {
+            printf("compile failed: %s\n", err ? (const char*) err->GetBufferPointer() : "?");
+            return false;
+        }
+        return SUCCEEDED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs));
+    }
+
+    std::vector<float> Run(const std::vector<float>& in, int w, int h, const Constants& k)
+    {
+        D3D11_TEXTURE2D_DESC td {};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd { in.data(), (UINT) (w * 16), 0 };
+        ComPtr<ID3D11Texture2D> src, mv, dst, rb;
+        dev->CreateTexture2D(&td, &sd, &src);
+
+        std::vector<float> zeros(w * h * 2, 0.0f);
+        td.Format = DXGI_FORMAT_R32G32_FLOAT;
+        D3D11_SUBRESOURCE_DATA md { zeros.data(), (UINT) (w * 8), 0 };
+        dev->CreateTexture2D(&td, &md, &mv);
+
+        td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        dev->CreateTexture2D(&td, nullptr, &dst);
+        td.BindFlags = 0;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        dev->CreateTexture2D(&td, nullptr, &rb);
+
+        ComPtr<ID3D11ShaderResourceView> srv, mvSrv;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        dev->CreateShaderResourceView(src.Get(), nullptr, &srv);
+        dev->CreateShaderResourceView(mv.Get(), nullptr, &mvSrv);
+        dev->CreateUnorderedAccessView(dst.Get(), nullptr, &uav);
+
+        D3D11_BUFFER_DESC bd { sizeof(Constants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+        D3D11_SUBRESOURCE_DATA cd { &k, 0, 0 };
+        ComPtr<ID3D11Buffer> cb;
+        dev->CreateBuffer(&bd, &cd, &cb);
+
+        ID3D11ShaderResourceView* srvs[2] = { srv.Get(), mvSrv.Get() };
+        ctx->CSSetShader(cs.Get(), nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        ctx->CSSetShaderResources(0, 2, srvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+        ctx->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
+        ctx->CopyResource(rb.Get(), dst.Get());
+
+        std::vector<float> out(w * h * 4);
+        D3D11_MAPPED_SUBRESOURCE m {};
+        ctx->Map(rb.Get(), 0, D3D11_MAP_READ, 0, &m);
+        for (int y = 0; y < h; y++)
+            memcpy(&out[y * w * 4], (char*) m.pData + y * m.RowPitch, w * 16);
+        ctx->Unmap(rb.Get(), 0);
+        return out;
+    }
+};
+
+float Hash(int x, int y, int s)
+{
+    uint32_t v = (uint32_t) x * 374761393u + (uint32_t) y * 668265263u + (uint32_t) s * 2246822519u;
+    v = (v ^ (v >> 13)) * 1274126177u;
+    v ^= v >> 16;
+    return (v & 0xFFFFFF) / 16777215.0f;
+}
+
+// Smooth texture + edges + a few fireflies, values lo..hi, slightly coloured
+std::vector<float> MakePicture(int w, int h, float lo, float hi, int seed)
+{
+    std::vector<float> img(w * h * 4);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            float t = 0.5f + 0.25f * std::sin(x * 0.35f + seed) * std::cos(y * 0.27f) + 0.25f * Hash(x, y, seed);
+            if ((x / 9 + y / 7) % 2)
+                t *= 0.6f;
+            if (Hash(x, y, seed + 7) > 0.995f)
+                t = 1.0f;
+            float v = lo + (hi - lo) * Saturate(t);
+            float* p = &img[(y * w + x) * 4];
+            p[0] = v * (0.9f + 0.2f * Hash(x, y, 1));
+            p[1] = v;
+            p[2] = v * (0.8f + 0.3f * Hash(x, y, 2));
+            p[3] = 1;
+        }
+    return img;
+}
+
+Constants Base(int w, int h)
+{
+    Constants k {};
+    k.Sharpness = 1.0f;
+    k.DisplayWidth = k.MotionWidth = w;
+    k.DisplayHeight = k.MotionHeight = h;
+    k.DisplaySizeMV = 1;
+    k.MotionTextureScale = 1.0f;
+    k.MvScaleX = k.MvScaleY = 1.0f;
+    k.MotionScaleLimit = 10.0f;
+    return k;
+}
+
+} // namespace
+
+int main()
+{
+    W = ParseWeights(ReadFile(kShaderPath));
+    if (W["A_Local_W"].size() != 108 || W["B_Mix_W"].size() != 144 || W["A_Out_Bias"].size() != 1)
+    {
+        printf("FAIL weights parse (%zu %zu)\n", W["A_Local_W"].size(), W["B_Mix_W"].size());
+        return 1;
+    }
+
+    Gpu gpu;
+    if (!gpu.Init())
+    {
+        printf("FAIL no WARP device / compile\n");
+        return 1;
+    }
+
+    int fails = 0;
+
+    // sdr
+    struct Case
+    {
+        int w, h, model, view;
+        float edge, sharp;
+    } cases[] = { { 70, 45, 0, 0, 0.0f, 1.0f },  { 70, 45, 1, 0, 0.0f, 1.0f },  { 33, 17, 0, 0, -0.7f, 2.0f },
+                  { 33, 17, 1, 0, 0.6f, 0.5f },  { 64, 32, 0, 1, 0.0f, 1.0f },  { 64, 32, 1, 2, 0.0f, 1.0f },
+                  { 17, 50, 0, 0, 1.0f, 1.5f } };
+
+    for (auto& c : cases)
+    {
+        auto img = MakePicture(c.w, c.h, 0.0f, 1.0f, c.w + c.model);
+        auto k = Base(c.w, c.h);
+        k.Model = c.model;
+        k.ViewMode = c.view;
+        k.EdgeResponse = c.edge;
+        k.Sharpness = c.sharp;
+        k.ClampOutput = 1;
+
+        auto gpuOut = gpu.Run(img, c.w, c.h, k);
+        std::vector<float> ref;
+        ReferenceSdr(img, c.w, c.h, k, ref);
+
+        float maxDiff = 0, meanChange = 0;
+        for (size_t i = 0; i < ref.size(); i++)
+        {
+            if (i % 4 == 3)
+                continue;
+            maxDiff = std::max(maxDiff, std::abs(gpuOut[i] - ref[i]));
+            meanChange += std::abs(gpuOut[i] - img[i]);
+        }
+        meanChange /= (float) (ref.size() * 3 / 4);
+
+        bool ok = maxDiff < 1e-3f && (c.view != 0 || meanChange > 1e-4f);
+        fails += !ok;
+        printf("%s sdr %dx%d model %c view %d edge %+.1f strength %.1f: max diff %.2e, mean change %.4f\n",
+               ok ? "PASS" : "FAIL", c.w, c.h, 'A' + c.model, c.view, c.edge, c.sharp, maxDiff, meanChange);
+    }
+
+    // hue + finite, HDR up to 100
+    {
+        int w = 80, h = 48;
+        auto img = MakePicture(w, h, 0.002f, 100.0f, 3);
+        auto k = Base(w, h);
+        k.HdrInput = 1;
+        k.Sharpness = 2.0f;
+        auto out = gpu.Run(img, w, h, k);
+
+        float spread = 0;
+        int nonFinite = 0, changed = 0;
+        for (int i = 0; i < w * h; i++)
+        {
+            const float* a = &img[i * 4];
+            const float* b = &out[i * 4];
+            for (int c = 0; c < 3; c++)
+                nonFinite += !std::isfinite(b[c]);
+            float r0 = b[0] / a[0], r1 = b[1] / a[1], r2 = b[2] / a[2];
+            spread = std::max(spread, std::max({ r0, r1, r2 }) - std::min({ r0, r1, r2 }));
+            changed += std::abs(r1 - 1.0f) > 1e-4f;
+        }
+        bool ok = spread < 1e-4f && nonFinite == 0 && changed > w * h / 10;
+        fails += !ok;
+        printf("%s hue: ratio spread %.2e, non-finite %d, changed pixels %d/%d\n", ok ? "PASS" : "FAIL", spread,
+               nonFinite, changed, w * h);
+    }
+
+    // bright highlight texture and dark texture, HDR path vs the raw maths on linear values
+    {
+        int w = 64, h = 64;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            float lo = pass == 0 ? 2.0f : 0.01f, hi = pass == 0 ? 6.0f : 0.05f;
+            auto img = MakePicture(w, h, lo, hi, 11);
+            auto k = Base(w, h);
+            k.HdrInput = 1;
+            auto out = gpu.Run(img, w, h, k);
+
+            double oursRel = 0, rawRel = 0, oursMaxRel = 0;
+            for (int y = 2; y < h - 2; y++)
+                for (int x = 2; x < w - 2; x++)
+                {
+                    const float* a = &img[(y * w + x) * 4];
+                    const float* b = &out[(y * w + x) * 4];
+                    float yl = a[0] * 0.299f + a[1] * 0.587f + a[2] * 0.114f;
+                    float rel = std::abs(b[1] / a[1] - 1.0f);
+                    oursRel += rel;
+                    oursMaxRel = std::max(oursMaxRel, (double) rel);
+                    rawRel += std::abs(RawLinearChange(img, w, h, x, y, 1.0f)) / yl;
+                }
+            int n = (w - 4) * (h - 4);
+            oursRel /= n;
+            rawRel /= n;
+
+            // Bright: ours must sharpen clearly more than the raw maths (measured 2026-11-16: 0.025 vs 0.0017). Dark:
+            // the raw maths does not over-sharpen there (it scales with the contrast, measured 0.068 vs ours 0.077),
+            // so only check ours stays a bounded fraction of the pixel.
+            bool ok = pass == 0 ? (oursRel > 0.005 && oursRel > 5 * rawRel) : (oursMaxRel < 0.5);
+            fails += !ok;
+            printf("%s %s texture %.2f..%.2f: mean relative change ours %.4f (max %.3f), raw linear maths %.4f\n",
+                   ok ? "PASS" : "FAIL", pass == 0 ? "bright" : "dark", lo, hi, oursRel, oursMaxRel, rawRel);
+        }
+    }
+
+    printf("%s (%d failed)\n", fails ? "FAILED" : "ALL PASS", fails);
+    return fails ? 1 : 0;
+}

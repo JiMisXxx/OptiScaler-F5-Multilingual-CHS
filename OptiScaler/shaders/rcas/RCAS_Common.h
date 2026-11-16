@@ -85,6 +85,39 @@ class RCAS_Common
         int DepthHeight;
     };
 
+    // Same order as the cbuffer of precompile/baba_neural_sharpen.hlsl
+    struct alignas(256) InternalConstantsBaba
+    {
+        float Sharpness;
+        float EdgeResponse;
+        int Model;
+        int ViewMode;
+
+        int ClampOutput;
+        int DynamicSharpenEnabled;
+        int DisplaySizeMV;
+        int Debug;
+
+        float MotionSharpness;
+        float MotionTextureScale;
+        float MvScaleX;
+        float MvScaleY;
+
+        float MotionThreshold;
+        float MotionScaleLimit;
+        int OutputWidth;
+        int OutputHeight;
+
+        int MotionWidth;
+        int MotionHeight;
+        int HdrInput;
+        int Padding0;
+    };
+
+    // The constant buffers are made with the size of InternalConstantsDA
+    static_assert(sizeof(InternalConstantsBaba) <= sizeof(InternalConstantsDA));
+
     void FillMotionConstants(InternalConstants& OutConstants, const RcasConstants& InConstants);
     void FillMotionConstants(InternalConstantsDA& OutConstants, const RcasConstants& InConstants);
+    void FillMotionConstants(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants);
 };

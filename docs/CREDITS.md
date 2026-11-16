@@ -137,6 +137,10 @@ Taking the scene depth and render resolution motion vectors from Intel's UE XeSS
 
 The Status page (System, Detected, Hooks and Init Flags: what OptiScaler found and runs, dense enough for one screenshot) is ported from [upstream OptiScaler](https://github.com/optiscaler/OptiScaler)'s Status tab (GPL-3.0), by TheRazerMD and FakeMichau, commits `d63306ea`, `434b9555`, `76511542`, `2a382e1f`, `deb645a1`, `c220ad9e`, `76028322` and `fc44c2be`. It is drawn with this fork's menu cards, its words are in a host-tested rules header, and a card for this fork's own features (Neural Rendering, Optical F5Low, F5Low frame generation, HDR output, memory protection) is added.
 
+## Neural (BaBa) sharpening
+
+The sharpening network and its trained weights (Model A and B, the residual scaling, the edge response and the aliasing and firefly limits) are Barbatos Bachiko's [Barbatos Neural Sharpening](https://github.com/BarbatosAWLS/Reshade-Shaders) 2.1, `BaBa_Sharpen_Neural.fx` and `ModelAB_weights.fxh` (MIT), weights copied verbatim at commit `8ad93fee`. Bringing it to OptiScaler's sharpening slot was proposed by kedaitinh12 in [optiscaler/OptiScaler#1316](https://github.com/optiscaler/OptiScaler/pull/1316); this fork's version is written from both, with its own HDR handling (the network sees an encoded luma of scene-linear input, the colour is scaled by one factor), a shared neighbourhood per group and committed blobs. See the [licence](../Licenses/BaBaNeuralSharpen_LICENSE.txt).
+
 ## OptiScaler contributors
 
 These credits are retained from the original OptiScaler README:

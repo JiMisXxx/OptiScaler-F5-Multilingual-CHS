@@ -7766,6 +7766,17 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                            "The farther away is the object, the more\n"
                            "sharpening is applied");
 
+            if (ImGui::RadioButton("Neural (BaBa)", &sharpnessShader, (int32_t) SharpenShader::BabaNeural))
+            {
+                Config::Instance()->SharpnessShader = SharpenShader::BabaNeural;
+            }
+
+            ShowHelpMarker("Sharpening by a small neural network\n"
+                           "(Barbatos Neural Sharpening)\n\n"
+                           "Sharpens brightness only, leaves colours,\n"
+                           "jagged edges and bright specks alone\n\n"
+                           "Sharpness 0.5 is the ReShade shader's default");
+
             ImGui::Spacing();
 
             if (bool overrideMotionSharpness = config->MotionSharpnessEnabled.value_or_default();
@@ -7773,7 +7784,59 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 config->MotionSharpnessEnabled = overrideMotionSharpness;
             ShowHelpMarker("Enables sharpness adjustments according to the motion");
 
-            if (Config::Instance()->SharpnessShader.value_or_default() != SharpenShader::RCAS)
+            const auto activeShader = Config::Instance()->SharpnessShader.value_or_default();
+
+            if (activeShader == SharpenShader::BabaNeural)
+            {
+                // D3D11 and Vulkan use RCAS for it unless they run through OptiScaler's D3D12 bridge
+                if ((state.api == DX11 || state.api == Vulkan) && !currentFeature->IsWithDx12())
+                    ImGui::TextColored(StatusWarn(), "Neural (BaBa) needs D3D12 for now, RCAS is used");
+
+                if (config->BabaDebugView.value_or_default() != 0)
+                    ImGui::TextColored(StatusWarn(), "Neural (BaBa) debug view is on");
+
+                if (auto ch = ScopedCollapsingHeader("Neural (BaBa) Parameters"); ch.IsHeaderOpen())
+                {
+                    ScopedIndent indent {};
+                    ImGui::Spacing();
+
+                    const char* babaModels[] = { "Model A (standard)", "Model B (edge-enhanced)" };
+                    int babaModel = std::clamp(config->BabaModel.value_or_default(), 0, 1);
+
+                    if (ImGui::Combo("Model", &babaModel, babaModels, IM_ARRAYSIZE(babaModels)))
+                        config->BabaModel = babaModel;
+
+                    ShowHelpMarker("Model A: standard sharpening\n"
+                                   "Model B: brings out edges more");
+
+                    float edgeResponse = config->BabaEdgeResponse.value_or_default();
+                    if (ImGui::SliderFloat("Edge Response", &edgeResponse, -1.0f, 1.0f, "%.2f"))
+                        config->BabaEdgeResponse = edgeResponse;
+
+                    ShowHelpMarker("How edges are treated\n\n"
+                                   "Below 0 softens the sharpening on edges\n"
+                                   "Above 0 sharpens edges more\n"
+                                   "0 treats everything the same");
+
+                    const char* babaViews[] = { "Normal", "Sharpening map", "Network map" };
+                    int babaView = std::clamp(config->BabaDebugView.value_or_default(), 0, 2);
+
+                    if (ImGui::Combo("Debug View", &babaView, babaViews, IM_ARRAYSIZE(babaViews)))
+                        config->BabaDebugView = babaView;
+
+                    ShowHelpMarker("Normal: the sharpened picture\n"
+                                   "Sharpening map: what gets added, plain grey is no change\n"
+                                   "Network map: where the network wants to sharpen");
+
+                    if (ImGui::Button("Reset Neural Values"))
+                    {
+                        config->BabaModel.reset();
+                        config->BabaEdgeResponse.reset();
+                        config->BabaDebugView.reset();
+                    }
+                }
+            }
+            else if (activeShader != SharpenShader::RCAS)
             {
                 if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
                     ImGui::Checkbox("DA + MAS Debug", &overrideMSDebug))
@@ -7881,7 +7944,8 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
                 ImGui::BeginDisabled(!config->MotionSharpnessEnabled.value_or_default());
 
-                if (Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::RCAS)
+                if (Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::RCAS ||
+                    Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::BabaNeural)
                 {
                     if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
                         ImGui::Checkbox("MAS Debug", &overrideMSDebug))
