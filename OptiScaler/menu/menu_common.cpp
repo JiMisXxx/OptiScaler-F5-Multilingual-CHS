@@ -7788,10 +7788,6 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
             if (activeShader == SharpenShader::BabaNeural)
             {
-                // D3D11 and Vulkan use RCAS for it unless they run through OptiScaler's D3D12 bridge
-                if ((state.api == DX11 || state.api == Vulkan) && !currentFeature->IsWithDx12())
-                    ImGui::TextColored(StatusWarn(), "Neural (BaBa) needs D3D12 for now, RCAS is used");
-
                 if (config->BabaDebugView.value_or_default() != 0)
                     ImGui::TextColored(StatusWarn(), "Neural (BaBa) debug view is on");
 

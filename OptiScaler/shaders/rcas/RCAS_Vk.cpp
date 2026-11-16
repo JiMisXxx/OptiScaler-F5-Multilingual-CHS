@@ -3,6 +3,7 @@
 #include "precompile/RCAS_Shader_Vk.h"
 #include "precompile/da_das_sharpen_Shader_Vk.h"
 #include "precompile/da_rcas_sharpen_Shader_Vk.h"
+#include "precompile/baba_neural_sharpen_Shader_Vk.h"
 #include <Config.h>
 #include <misc/DeferredRelease.h>
 
@@ -104,6 +105,15 @@ RCAS_Vk::RCAS_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysi
         return;
     }
 
+    // Same bindings and constant buffer as RCAS. Not fatal: Neural (BaBa) falls back to RCAS without it
+    std::vector<char> shaderCodeBaba(baba_neural_sharpen_spv,
+                                     baba_neural_sharpen_spv + sizeof(baba_neural_sharpen_spv));
+    if (!CreateComputePipeline(_device, _pipelineLayout, &_pipelineBaba, shaderCodeBaba))
+    {
+        LOG_ERROR("Failed to create pipeline for Neural (BaBa), RCAS will be used instead");
+        _pipelineBaba = VK_NULL_HANDLE;
+    }
+
     _init = true;
 }
 
@@ -114,12 +124,14 @@ RCAS_Vk::~RCAS_Vk()
         [device = _device, pipelineDA = _pipelineDA, pipelineDASDA = _pipelineDASDA,
          descriptorPoolDA = _descriptorPoolDA, descriptorSetLayoutDA = _descriptorSetLayoutDA,
          pipelineLayoutDA = _pipelineLayoutDA, constantBufferDA = _constantBufferDA,
-         constantBufferMemoryDA = _constantBufferMemoryDA]()
+         constantBufferMemoryDA = _constantBufferMemoryDA, pipelineBaba = _pipelineBaba]()
         {
             if (pipelineDA != VK_NULL_HANDLE)
                 vkDestroyPipeline(device, pipelineDA, nullptr);
             if (pipelineDASDA != VK_NULL_HANDLE)
                 vkDestroyPipeline(device, pipelineDASDA, nullptr);
+            if (pipelineBaba != VK_NULL_HANDLE)
+                vkDestroyPipeline(device, pipelineBaba, nullptr);
             if (descriptorPoolDA != VK_NULL_HANDLE)
                 vkDestroyDescriptorPool(device, descriptorPoolDA, nullptr);
             if (descriptorSetLayoutDA != VK_NULL_HANDLE)
@@ -210,6 +222,35 @@ bool RCAS_Vk::DispatchRCAS(VkCommandBuffer InCmdList, RcasConstants InConstants,
     return true;
 }
 
+bool RCAS_Vk::DispatchBaba(VkCommandBuffer InCmdList, RcasConstants InConstants, const VkImageInfo& InResourceInfo,
+                           const VkImageInfo& InMotionVectorsInfo, const VkImageInfo& OutResourceInfo)
+{
+    if (_pipelineBaba == VK_NULL_HANDLE)
+        return false;
+
+    InternalConstantsBaba constants {};
+    constants.OutputWidth = OutResourceInfo.Width;
+    constants.OutputHeight = OutResourceInfo.Height;
+    constants.MotionWidth = InMotionVectorsInfo.Width;
+    constants.MotionHeight = InMotionVectorsInfo.Height;
+    FillMotionConstants(constants, InConstants);
+
+    // RCAS's constant buffer and descriptor sets (one strided slice per set)
+    static_assert(sizeof(InternalConstantsBaba) <= sizeof(InternalConstants));
+
+    _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
+    UpdateDescriptorSet(WriteConstants(&constants, sizeof(InternalConstantsBaba)), _currentSetIndex,
+                        InResourceInfo.ImageView, InMotionVectorsInfo.ImageView, OutResourceInfo.ImageView);
+
+    vkCmdBindPipeline(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineBaba);
+    vkCmdBindDescriptorSets(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1,
+                            &_descriptorSets[_currentSetIndex], 0, nullptr);
+
+    // 16x16 groups: the shader shares the neighbourhood's luma inside a group
+    vkCmdDispatch(InCmdList, (constants.OutputWidth + 15) / 16, (constants.OutputHeight + 15) / 16, 1);
+    return true;
+}
+
 bool RCAS_Vk::DispatchDepthAdaptive(VkCommandBuffer InCmdList, RcasConstants InConstants,
                                     const VkImageInfo& InResourceInfo, const VkImageInfo& InMotionVectorsInfo,
                                     const VkImageInfo& OutResourceInfo, VkImageInfo* InDepthInfo, bool isDAS)
@@ -263,11 +304,23 @@ bool RCAS_Vk::Dispatch(VkDevice InDevice, VkCommandBuffer InCmdList, RcasConstan
         (sharpnessShader == SharpenShader::LocalContrastDepthAware || sharpnessShader == SharpenShader::DepthAware))
         sharpnessShader = SharpenShader::RCAS;
 
-    // Neural (BaBa) is D3D12 only for now
-    if (sharpnessShader == SharpenShader::BabaNeural)
-        sharpnessShader = SharpenShader::RCAS;
+    // Neural (BaBa) uses RCAS when its pipeline could not be made
+    if (sharpnessShader == SharpenShader::BabaNeural && _pipelineBaba == VK_NULL_HANDLE)
+    {
+        if (!_babaFallbackLogged)
+        {
+            LOG_WARN("[{0}] Neural (BaBa) sharpening is not available, using RCAS", _name);
+            _babaFallbackLogged = true;
+        }
 
-    if (sharpnessShader == SharpenShader::LocalContrastDepthAware)
+        sharpnessShader = SharpenShader::RCAS;
+    }
+
+    if (sharpnessShader == SharpenShader::BabaNeural)
+    {
+        return DispatchBaba(InCmdList, InConstants, InResourceInfo, InMotionVectorsInfo, OutResourceInfo);
+    }
+    else if (sharpnessShader == SharpenShader::LocalContrastDepthAware)
     {
         return DispatchDepthAdaptive(InCmdList, InConstants, InResourceInfo, InMotionVectorsInfo, OutResourceInfo,
                                      InDepthInfo, true);
