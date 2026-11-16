@@ -1055,6 +1055,8 @@ class Config
     CustomOptional<SharpenShader> SharpnessShader { SharpenShader::RCAS };
     CustomOptional<bool> OverrideSharpness { false };
     CustomOptional<float> Sharpness { 0.4f };
+    // Sharpen Neural Rendering's result instead of the upscaler's (D3D12: OptiScaler's upscalers and Optical F5Low)
+    CustomOptional<bool> SharpenAfterNr { false };
 
     // RCAS
     CustomOptional<bool> RcasEnabled { false };

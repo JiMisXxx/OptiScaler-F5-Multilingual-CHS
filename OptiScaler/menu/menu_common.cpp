@@ -7779,6 +7779,21 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
             ImGui::Spacing();
 
+            // Only means something while Neural Rendering runs after the upscaler
+            if (config->DlssNrEnabled.value_or_default())
+            {
+                if (bool afterNr = config->SharpenAfterNr.value_or_default();
+                    ImGui::Checkbox("Sharpen after Neural Rendering", &afterNr))
+                    config->SharpenAfterNr = afterNr;
+
+                ShowHelpMarker("On: sharpens Neural Rendering's result\n"
+                               "Off (default): sharpens the upscaler's picture\n"
+                               "before Neural Rendering, which may soften the\n"
+                               "sharpening or make its halos stronger\n\n"
+                               "D3D12 games and Optical F5Low; D3D11 and\n"
+                               "Vulkan games keep sharpening before it");
+            }
+
             if (bool overrideMotionSharpness = config->MotionSharpnessEnabled.value_or_default();
                 ImGui::Checkbox("Enable Motion Adaptive Sharpness", &overrideMotionSharpness))
                 config->MotionSharpnessEnabled = overrideMotionSharpness;

@@ -648,6 +648,7 @@ bool Config::Reload(std::filesystem::path iniPath)
         {
             SharpnessShader.set_from_config(readString("Sharpness", "Shader", true).transform(CodeToSharpnessShader));
             OverrideSharpness.set_from_config(readBool("Sharpness", "OverrideSharpness"));
+            SharpenAfterNr.set_from_config(readBool("Sharpness", "AfterNeuralRendering"));
 
             if (auto setting = readFloat("Sharpness", "Sharpness"); setting.has_value())
                 Sharpness.set_from_config(std::clamp(setting.value(), 0.0f, 1.3f));
@@ -2739,6 +2740,8 @@ bool Config::SaveIni()
         ini.SetValue("Sharpness", "OverrideSharpness",
                      GetBoolValue(Instance()->OverrideSharpness.value_for_config()).c_str());
         ini.SetValue("Sharpness", "Sharpness", GetFloatValue(Instance()->Sharpness.value_for_config()).c_str());
+        ini.SetValue("Sharpness", "AfterNeuralRendering",
+                     GetBoolValue(Instance()->SharpenAfterNr.value_for_config()).c_str());
     }
 
     // CAS
