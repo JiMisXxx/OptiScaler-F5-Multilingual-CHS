@@ -72,6 +72,11 @@ struct ChainLayer
     LutSpace space = LutSpace::Display;
     FrameDecode decode = FrameDecode::Srgb;
     LutSpace gamut = LutSpace::Display;
+
+    // The picture adjustments' lattice (DlssNr_LutCustom.h), made for frames decoded per `decode`. A stack holding it
+    // is graded without the pass's near-white guard; on Linear HDR the guard is baked in for the layers before it.
+    bool adjustments = false;
+    const CustomLutParams* adjust = nullptr; // its controls, so a bake applies them exactly instead of sampling `lut`
 };
 
 // Composes `layers`, first to last, into *out, and gives in *passStrength the strength the GPU pass applies it with.
@@ -118,7 +123,7 @@ inline bool BakeChain(const std::vector<ChainLayer>& layers, Lut3D* out, std::st
     {
         n = std::max(n, layer.lut->size);
         converts = converts || layer.convert;
-        logLattice = logLattice || layer.lut->latticeCoord == kLatticeLinearHdr;
+        logLattice = logLattice || layer.lut->latticeCoord == kLatticeLinearHdr || layer.lut->outputsLight;
     }
     n = converts || logLattice ? kChainMaxSize : std::clamp(n, kChainMinSize, kChainMaxSize);
 
@@ -144,23 +149,65 @@ inline bool BakeChain(const std::vector<ChainLayer>& layers, Lut3D* out, std::st
     const auto convertsLinearHdr = [](const ChainLayer& l)
     { return (l.convert && l.decode == FrameDecode::LinearHdr) || l.lut->latticeCoord == kLatticeLinearHdr; };
     out->latticeCoord = std::any_of(active.begin(), active.end(), convertsLinearHdr) ? kLatticeLinearHdr : kLatticeEven;
+
+    // The adjustments on a Linear HDR frame are a lattice of light (Lut3D::outputsLight), and being last, so is the
+    // bake: indexed by each channel's light and holding light, written by the pass with no near-white guard. The files
+    // before them read the display value the pass would hand them for that light, and get the guard baked here, where
+    // the adjustments take the picture over. A stack of files only never has this set, so it grades exactly as before.
+    const bool lightBake =
+        std::any_of(active.begin(), active.end(), [](const ChainLayer& l) { return l.lut->outputsLight; });
+    out->outputsLight = lightBake;
     std::vector<float> axis((size_t) n);
     for (int i = 0; i < n; ++i)
     {
         const float u = (float) i / (float) (n - 1);
-        axis[(size_t) i] = out->latticeCoord == kLatticeLinearHdr ? DisplayFromLattice(u) : u;
+        axis[(size_t) i] = lightBake                                ? LightFromLattice(u)
+                           : out->latticeCoord == kLatticeLinearHdr ? DisplayFromLattice(u)
+                                                                    : u;
     }
 
     for (int b = 0; b < n; ++b)
         for (int g = 0; g < n; ++g)
             for (int r = 0; r < n; ++r)
             {
-                float v[3] = { axis[(size_t) r], axis[(size_t) g], axis[(size_t) b] };
+                const float point[3] = { axis[(size_t) r], axis[(size_t) g], axis[(size_t) b] };
+                float v[3];
+                if (lightBake)
+                    Adjust::LightToDisplay(FrameDecode::LinearHdr, point, v); // what the pass hands the stack
+                else
+                    std::copy(point, point + 3, v);
+                const float in[3] = { v[0], v[1], v[2] };
+                bool graded = false;  // a layer before the adjustments changed the picture
+                bool inLight = false; // v holds light (the adjustments of a light bake ran)
 
                 for (const ChainLayer& layer : active)
                 {
+                    if (layer.lut->outputsLight)
+                    {
+                        // last: the guard the pass would have applied to the files, then the adjustments on light
+                        if (graded)
+                        {
+                            float guarded[3];
+                            Adjust::BakeNearWhiteGuard(in, v, guarded);
+                            std::copy(guarded, guarded + 3, v);
+                        }
+                        float light[3];
+                        Adjust::DisplayToLight(FrameDecode::LinearHdr, v, light);
+                        if (layer.adjust != nullptr)
+                        {
+                            CustomLutAdjustLight(*layer.adjust, FrameDecode::LinearHdr, light);
+                            std::copy(light, light + 3, v);
+                        }
+                        else
+                            SampleLatticeOfLight(*layer.lut, light, v);
+                        inLight = true;
+                        break;
+                    }
+                    graded = true;
                     float next[3];
-                    if (layer.convert)
+                    if (layer.adjustments && layer.adjust != nullptr)
+                        CustomLutApply(*layer.adjust, layer.decode, v, next);
+                    else if (layer.convert)
                         ApplyConvertedLayer(*layer.lut, layer.strength, layer.decode, layer.space, layer.gamut, v,
                                             next);
                     else
@@ -171,9 +218,8 @@ inline bool BakeChain(const std::vector<ChainLayer>& layers, Lut3D* out, std::st
                 }
 
                 float* dst = &out->rgb[(((size_t) b * n + g) * n + r) * 3];
-                dst[0] = v[0];
-                dst[1] = v[1];
-                dst[2] = v[2];
+                for (int c = 0; c < 3; ++c)
+                    dst[c] = inLight ? LatticeFromLight(v[c]) : v[c];
             }
 
     return true;
@@ -455,7 +501,8 @@ inline bool DlssNr_LutChainEnsure(DlssNr_LutChainState* state, const std::vector
                                inputs[i].gamut });
         // the adjustments last, at full strength (their controls are their amount)
         if (adjusting)
-            layers.push_back({ &state->adjust.lut, 1.0f });
+            layers.push_back({ &state->adjust.lut, 1.0f, false, LutSpace::Display, decode, LutSpace::Display, true,
+                               &adjustEntry->adjust });
 
         std::string err;
         Lut3D baked;

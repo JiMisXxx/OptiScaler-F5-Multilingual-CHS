@@ -964,7 +964,7 @@ static void ApplyPostLutVk(VkCommandBuffer cmdBuffer, VkDevice device, VkPhysica
             constants.DomainMaxB = lut.domainMax[2];
             constants.LutSize = (uint32_t) lut.size;
             constants.LatticeCoord = (uint32_t) lut.latticeCoord;
-            constants.NearWhiteGuardOff = lut.nearWhiteGuardOff ? 1u : 0u;
+            constants.OutputsLight = lut.outputsLight ? 1u : 0u;
             constants.InputEncoding = shaderConversion;
             constants.ColourIsLinearHdr = linearHdr ? 1u : 0u;
             CopyLiveWhitePoint(constants, encode);

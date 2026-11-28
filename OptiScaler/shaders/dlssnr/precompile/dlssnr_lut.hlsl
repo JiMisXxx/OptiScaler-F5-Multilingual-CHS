@@ -79,11 +79,13 @@ cbuffer Params : register(b0)
     // HDR light, for a post-NR stack baked with a look-input conversion (highlights up to the Neutwo clamp get lattice
     // points of their own instead of sharing the top one).
     uint latticeCoord;
-    // 1: the near-white guard below is not applied (DlssNr_LutFile.h Lut3D::nearWhiteGuardOff): a lattice holding the
-    // picture adjustments already says exactly what light it wants on Linear HDR (exposure scales highlights, which the
-    // guard would hand back at the input's own light), and a stack with files before them has the guard baked into the
-    // lattice for those files. 0 (every file-only stack, the Inputs LUT) is the pass exactly as before.
-    uint nearWhiteGuardOff;
+    // 1 (DlssNr_LutFile.h Lut3D::outputsLight, the picture adjustments on a Linear HDR frame): the lattice is indexed by
+    // each channel's LIGHT and holds light, both in a log coordinate (LatticeFromLight), and the pass writes that light
+    // as it is: no Neutwo inverse of a display value near 1 (where a lattice step is a big step of light) and no
+    // near-white guard (which hands highlights back at the input's own light and so undid Exposure). A stack with files
+    // before the adjustments has the guard baked into the lattice for those files. Read only on Linear HDR (not PQ);
+    // 0, every file-only stack and the Inputs LUT, is the pass exactly as before.
+    uint outputsLight;
 };
 
 #ifdef VK_MODE
@@ -172,6 +174,23 @@ float3 LatticeFromDisplay(float3 d)
     return saturate((log2(light + kLatticeFloor) - lo) / (log2(kLatticeMaxLight + kLatticeFloor) - lo));
 }
 
+// A lattice of light's coordinate of a light value (relative to white) and back, per channel, exactly as
+// DlssNr_LutFile.h LatticeFromLight / LightFromLattice: log2 of light plus its own floor (log above it, near linear below).
+static const float kLightLatticeFloor = 1.0 / 64.0;
+
+float3 LatticeFromLight(float3 light)
+{
+    const float lo = log2(kLightLatticeFloor);
+    return saturate((log2(clamp(light, 0.0, kLatticeMaxLight) + kLightLatticeFloor) - lo) /
+                    (log2(kLatticeMaxLight + kLightLatticeFloor) - lo));
+}
+
+float3 LightFromLattice(float3 u)
+{
+    const float lo = log2(kLightLatticeFloor);
+    return max(exp2(saturate(u) * (log2(kLatticeMaxLight + kLightLatticeFloor) - lo) + lo) - kLightLatticeFloor, 0.0);
+}
+
 // Trilinear between the 8 lattice points around uvw (0..1 over the lattice), with full float weights. The sampler's own
 // filtering weighs with 8-bit fractions on most GPUs (and the lattice used to be half floats): fine for a display
 // result, but on Linear HDR the result goes back through Neutwo's inverse, which near display 1 turns those steps into
@@ -211,6 +230,18 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     const float white = WhitePoint();
 
     const float4 raw = gSource.Load(int3(id.xy, 0));
+
+    // A lattice of light (outputsLight, DlssNr_LutFile.h SampleLatticeOfLight): looked up per channel at the light's own
+    // log coordinate and holding light in it, written back as light: no display value, no Neutwo inverse, no guard.
+    // Faded from the input's light by the strength (the adjustments' stacks are applied at 1).
+    if (outputsLight != 0u && inputEncoding != kInputPq && colourIsLinearHdr != 0)
+    {
+        const float3 light = max(raw.rgb, 0.0) / white;
+        const float3 graded = LightFromLattice(LutTrilinear(LatticeFromLight(light)));
+        gTarget[id.xy] = float4(lerp(light, graded, saturate(strength)) * white, raw.a);
+        return;
+    }
+
     const float3 display = DecodeToDisplay01(raw.rgb, white);
 
     const float3 domainMin = float3(domainMinR, domainMinG, domainMinB);
@@ -235,7 +266,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     // strength 0; midtones and shadows go through the inverse as before. The same holds for NR's Finished Picture stage
     // on an scRGB swapchain, where the picture is already tonemapped: the light handed back stays near the input's, so
     // nothing there is pushed past what the game showed.
-    if (nearWhiteGuardOff == 0u && inputEncoding != kInputPq && colourIsLinearHdr != 0)
+    if (inputEncoding != kInputPq && colourIsLinearHdr != 0)
     {
         const float3 light = max(raw.rgb, 0.0) / white;
         const float m = max(light.r, max(light.g, light.b));

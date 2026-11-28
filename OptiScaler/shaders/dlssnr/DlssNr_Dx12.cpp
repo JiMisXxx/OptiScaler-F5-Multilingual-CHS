@@ -3265,7 +3265,7 @@ bool DlssNr_Dx12::DispatchLutWith(ID3D12GraphicsCommandList* InCmdList, ID3D12Re
     constants.DomainMaxB = Lut.domainMax[2];
     constants.LutSize = (uint32_t) Lut.size;
     constants.LatticeCoord = (uint32_t) Lut.latticeCoord;
-    constants.NearWhiteGuardOff = Lut.nearWhiteGuardOff ? 1u : 0u;
+    constants.OutputsLight = Lut.outputsLight ? 1u : 0u;
     constants.InputEncoding = InputEncoding;
     constants.ColourIsLinearHdr = ColourIsLinearHdr ? 1u : 0u;
     CopyLiveWhitePoint(constants, White);
