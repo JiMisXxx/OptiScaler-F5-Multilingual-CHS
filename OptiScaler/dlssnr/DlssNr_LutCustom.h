@@ -198,7 +198,7 @@ inline void ScaleChroma(float c[3], float factor)
     {
         // bisect between 1 (the input itself, inside the primaries) and the factor asked for
         float good = 1.0f, bad = factor;
-        for (int i = 0; i < 20; ++i)
+        for (int i = 0; i < 10; ++i) // the factor to within 1/1024 of its range
         {
             const float mid = 0.5f * (good + bad);
             float t[3];
