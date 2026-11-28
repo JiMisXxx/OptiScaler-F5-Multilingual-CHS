@@ -1,11 +1,14 @@
 // Host check of the post-NR stack's picture adjustments (DlssNr_LutCustom.h, PR #370) and how they join the stack
-// (DlssNr_LutChain.h). No GPU and no game.
+// (DlssNr_LutChain.h), baked off the render thread (DlssNr_LutChainAsync.h). No GPU and no game.
 // cl /std:c++20 /EHsc /W4 tests/f5lut_adjust_smoke.cpp
-#include "../OptiScaler/dlssnr/DlssNr_LutChain.h"
+#include "../OptiScaler/dlssnr/DlssNr_LutChainAsync.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <thread>
 
 static int fails = 0;
 #define CHECK(c)                                                                                                       \
@@ -401,6 +404,127 @@ int main()
             CHECK(DlssNr_LutChainEnsure(&s, PostLutEntries(cfg)) && s.key != keyBroken);
         }
         std::filesystem::remove(path);
+    }
+
+    // 6. Off the render thread (DlssNr_LutChainAsync.h): Ensure returns at once with the last good lattice, the newest
+    //    request ends up shown, a shown lattice always is the bake its key names, results never go back in order, a
+    //    clear drops what was in flight, a broken file keeps the last good chain, and destruction mid-bake is clean.
+    {
+        FakeConfig cfg;
+        DlssNr_LutChainAsync async;
+
+        // first bake: nothing shown yet, said to be on its way
+        cfg.DlssNrPostLutSaturation.v = 0.01f;
+        CHECK(!async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb));
+        CHECK(async.wanted && async.preparing && !async.Loaded());
+
+        // a burst of 50 changes, one per "frame"
+        std::vector<CustomLutParams> asked(1);
+        asked[0] = PostLutAdjustments(cfg);
+        std::vector<uint64_t> seqOf(1, async.RequestedSeq());
+        double worstMs = 0.0;
+        uint64_t lastShown = 0;
+        bool consistent = true, ordered = true;
+        int previews = 0; // results shown while the burst still ran: the live preview
+        for (int i = 1; i <= 50; ++i)
+        {
+            cfg.DlssNrPostLutSaturation.v = 0.01f * (float) (i + 1);
+            cfg.DlssNrPostLutContrast.v = 0.005f * (float) i;
+            const auto t0 = std::chrono::steady_clock::now();
+            async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb);
+            worstMs = std::max(worstMs,
+                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            asked.push_back(PostLutAdjustments(cfg));
+            seqOf.push_back(async.RequestedSeq());
+
+            if (async.shownSeq < lastShown)
+                ordered = false;
+            if (async.shownSeq != lastShown)
+                ++previews;
+            lastShown = async.shownSeq;
+            if (async.Loaded())
+            {
+                // the shown lattice is exactly the bake of the request its result was made for, under that bake's key
+                const size_t at = (size_t) (std::find(seqOf.begin(), seqOf.end(), async.shownSeq) - seqOf.begin());
+                if (at >= asked.size() ||
+                    async.key.find(CustomLutKey(asked[at], FrameDecode::Srgb)) == std::string::npos ||
+                    async.baked.rgb != BuildCustomLut(asked[at], FrameDecode::Srgb).rgb)
+                    consistent = false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        printf("  async burst: Ensure worst %.3f ms, %llu requests, %d shown on the way\n", worstMs,
+               (unsigned long long) async.RequestedSeq(), previews);
+        CHECK(consistent && ordered);
+        CHECK(previews >= 2);
+        CHECK(worstMs < 5.0); // never waits for a bake (one takes ~6-12 ms)
+
+        async.WaitIdleForTest();
+        async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb); // unchanged: nothing new asked for
+        CHECK(async.shownSeq == seqOf.back() && async.Loaded() && !async.preparing);
+        CHECK(async.baked.rgb == BuildCustomLut(asked.back(), FrameDecode::Srgb).rgb);
+        {
+            DlssNr_LutChainState sync;
+            DlssNr_LutChainEnsure(&sync, PostLutEntries(cfg), FrameDecode::Srgb);
+            CHECK(async.key == sync.key && async.description == sync.description && async.strength == sync.strength);
+        }
+
+        // a clear is shown at once and drops what was asked for before it
+        cfg.DlssNrPostLutGamma.v = 0.3f;
+        async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb);
+        CustomLutParams none {};
+        cfg.DlssNrPostLutSaturation.v = cfg.DlssNrPostLutContrast.v = cfg.DlssNrPostLutGamma.v = 0.0f;
+        CHECK(IsNeutralCustomLut(PostLutAdjustments(cfg)) && IsNeutralCustomLut(none));
+        CHECK(!async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb));
+        CHECK(!async.Loaded() && !async.wanted && async.key.empty());
+        async.WaitIdleForTest();
+        CHECK(!async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb) && !async.Loaded());
+
+        // used again after the worker ended: started again, shown again
+        cfg.DlssNrPostLutTemperature.v = 0.4f;
+        async.Ensure(PostLutEntries(cfg), FrameDecode::LinearHdr);
+        async.WaitIdleForTest();
+        CHECK(async.Ensure(PostLutEntries(cfg), FrameDecode::LinearHdr) && async.baked.latticeCoord == kLatticeLinearHdr);
+
+        // a broken file keeps the last good chain, and its error reaches the state the same way
+        const std::string path = (std::filesystem::temp_directory_path() / "f5lut_adjust_async_layer.cube").string();
+        {
+            std::ofstream f(path);
+            f << "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        }
+        cfg.DlssNrPostLutFile[0].v = path;
+        async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb);
+        async.WaitIdleForTest();
+        CHECK(async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb) && async.error.empty());
+        const std::vector<float> good = async.baked.rgb;
+        const std::string goodKey = async.key;
+        cfg.DlssNrPostLutFile[0].v = path + ".missing.cube";
+        async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb);
+        async.WaitIdleForTest();
+        CHECK(async.Ensure(PostLutEntries(cfg), FrameDecode::Srgb));
+        CHECK(async.baked.rgb == good && async.key == goodKey && !async.error.empty() && async.failedLayer == 0);
+        std::filesystem::remove(path);
+    }
+
+    // destruction while a bake runs (or is queued): joined, nothing touched afterwards
+    for (int i = 0; i < 20; ++i)
+    {
+        FakeConfig cfg;
+        cfg.DlssNrPostLutSaturation.v = 0.7f;
+        cfg.DlssNrPostLutExposure.v = 0.1f * (float) i;
+        auto a = std::make_unique<DlssNr_LutChainAsync>();
+        a->Ensure(PostLutEntries(cfg), i % 2 ? FrameDecode::LinearHdr : FrameDecode::Srgb);
+        cfg.DlssNrPostLutGamma.v = 0.2f;
+        a->Ensure(PostLutEntries(cfg), FrameDecode::Srgb);
+        if (i % 3 == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        a.reset();
+    }
+    // never used: no thread at all
+    {
+        FakeConfig cfg;
+        DlssNr_LutChainAsync idle;
+        CHECK(!idle.Ensure(PostLutEntries(cfg)) && idle.RequestedSeq() == 0);
     }
 
     printf(fails == 0 ? "f5lut_adjust_smoke: PASS\n" : "f5lut_adjust_smoke: %d FAIL\n", fails);

@@ -285,6 +285,7 @@ struct DlssNr_LutChainState
     DlssNr::FrameDecode decode = DlssNr::FrameDecode::Srgb;   // the frame the last bake converted for
     std::string description;                                  // DlssNr_DescribeChain's text, made when `baked` is
     bool wanted = false;
+    bool preparing = false; // DlssNr_LutChainAsync: a lattice is being made and none is shown yet
     int failedLayer = -1; // index into the entries given to the last Ensure, -1 when none failed
     std::string failedPath;
     std::string error;
