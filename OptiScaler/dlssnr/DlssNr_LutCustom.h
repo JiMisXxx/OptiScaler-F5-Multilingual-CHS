@@ -1,164 +1,381 @@
-﻿#pragma once
+#pragma once
+
+// Picture adjustments for the post-NR LUT stack (contributor PR #370, Daltro Augusto; reworked on take-over): eight
+// controls (exposure, brightness, gamma, blacks, whites, contrast, temperature, saturation) baked into a lattice that
+// joins the stack as its last layer (DlssNr_LutChain.h), so the GPU passes, the D3D12 / D3D11 / Vulkan steps and the NR
+// stage need nothing of their own. Every control at 0 is no layer at all: nothing is baked, uploaded or dispatched.
+// Pure and free of D3D/Vulkan types, so tests/f5lut_adjust_smoke.cpp runs it on the host.
+//
+// Where each control works (the lattice is indexed by the display value the LUT pass hands the stack, dlssnr_lut.hlsl
+// DecodeToDisplay01, and FrameDecode says what that value stands for):
+//  - The display value is first decoded to light relative to the frame's white: sRGB (or gamma 2.2) for SDR, sRGB for
+//    PQ (the pass hands light up to paper white, clipped above it), sRGB then Neutwo's inverse on the peak channel for
+//    Linear HDR (scene light, open-ended).
+//  - Exposure and temperature are gains on that light (temperature per channel, as a white balance is, normalised so a
+//    grey keeps its luminance). Saturation scales chroma in Oklab, so the hue angle stays; a colour pushed outside the
+//    primaries is only taken as far as it stays inside them, so no channel is clipped (which would turn the hue).
+//  - The tone controls (contrast, gamma, blacks, whites, brightness) are curves on one tone value per pixel, the
+//    luminance taken into the same 0..1 the pass hands the stack (1 = display white on SDR / paper white on PQ,
+//    1 = unbounded light on Linear HDR), and the pixel's light is scaled by the luminance ratio: one scalar on all
+//    three channels, so hue and saturation hold. Every curve keeps 0 and 1 where they are (brightness alone moves the
+//    black level), so a Linear HDR highlight is never pushed into a clip.
+//  - Back to the display value: Linear HDR through Neutwo on the peak channel (no clip at any light); SDR / PQ scaled
+//    down by the peak channel when it is above white (one scalar: the hue holds where a per-channel clip would turn
+//    it).
 
 #include "DlssNr_Lut.h"
+#include "DlssNr_LutSpaces.h"
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace DlssNr
 {
 struct CustomLutParams
 {
-    float exposure = 0.0f;   // EV
-    float brightness = 0.0f; // -1..1
-    float gamma = 0.0f;      // -1..1
-    float blacks = 0.0f;     // -1..1
-    float whites = 0.0f;     // -1..1
-    float contrast = 0.0f;   // -1..1
-    float temperature = 0.0f; // -1..1
-    float saturation = 0.0f; // -1..1
-
-    bool operator==(const CustomLutParams&) const = default;
+    float exposure = 0.0f;    // EV, -3..+3
+    float brightness = 0.0f;  // -1..+1: black level up / down, white stays
+    float gamma = 0.0f;       // -1..+1: + brighter midtones
+    float blacks = 0.0f;      // -1..+1: + lifts the dark tones, black stays
+    float whites = 0.0f;      // -1..+1: + brightens the bright tones, white stays
+    float contrast = 0.0f;    // -1..+1: around mid grey
+    float temperature = 0.0f; // -1..+1: + warmer, - cooler
+    float saturation = 0.0f;  // -1..+1: -1 grey
 };
 
-inline float CustomLutClamp01(float v) { return std::clamp(v, 0.0f, 1.0f); }
+// The ranges the controls are read with (Config clamps the ini to them too).
+constexpr float kAdjustExposureMax = 3.0f;
+constexpr float kAdjustControlMax = 1.0f;
 
-inline float CustomLutLuma(float r, float g, float b) { return r * 0.2126f + g * 0.7152f + b * 0.0722f; }
+// Below this a control counts as 0 (a slider dragged back to the middle lands within float noise of it).
+constexpr float kAdjustNeutralEps = 1e-4f;
 
-inline void CustomLutApply(const CustomLutParams& p, float r, float g, float b, float out[3])
+inline bool IsNeutralCustomLut(const CustomLutParams& p)
 {
-    // Exposure in EV.
-    const float exposureMul = std::exp2(std::clamp(p.exposure, -3.0f, 3.0f));
-    r *= exposureMul;
-    g *= exposureMul;
-    b *= exposureMul;
-
-    // Brightness as simple offset in normalized display space.
-    const float brightness = std::clamp(p.brightness, -1.0f, 1.0f) * 0.5f;
-    r += brightness;
-    g += brightness;
-    b += brightness;
-
-    // Contrast around mid gray.
-    const float contrast = std::clamp(p.contrast, -1.0f, 1.0f);
-    const float contrastFactor = (1.0f + contrast) / std::max(1e-3f, 1.0f - contrast * 0.99f);
-    r = (r - 0.5f) * contrastFactor + 0.5f;
-    g = (g - 0.5f) * contrastFactor + 0.5f;
-    b = (b - 0.5f) * contrastFactor + 0.5f;
-
-    // Blacks/whites levels.
-    const float black = std::clamp(p.blacks, -1.0f, 1.0f) * 0.25f;
-    const float white = 1.0f - std::clamp(p.whites, -1.0f, 1.0f) * 0.25f;
-    const float invRange = 1.0f / std::max(1e-3f, white - black);
-    r = (r - black) * invRange;
-    g = (g - black) * invRange;
-    b = (b - black) * invRange;
-
-    r = std::max(r, 0.0f);
-    g = std::max(g, 0.0f);
-    b = std::max(b, 0.0f);
-
-    // Gamma/power curve. Positive = brighter mids, negative = darker mids.
-    const float gammaControl = std::clamp(p.gamma, -1.0f, 1.0f);
-    const float gammaPow = std::pow(2.0f, -gammaControl);
-    r = std::pow(r, gammaPow);
-    g = std::pow(g, gammaPow);
-    b = std::pow(b, gammaPow);
-
-    // Temperature/tint approximation in RGB. Positive = warm, negative = cool.
-    const float temp = std::clamp(p.temperature, -1.0f, 1.0f);
-    if (temp >= 0.0f)
-    {
-        r *= 1.0f + temp * 0.22f;
-        g *= 1.0f + temp * 0.06f;
-        b *= 1.0f - temp * 0.22f;
-    }
-    else
-    {
-        const float cool = -temp;
-        r *= 1.0f - cool * 0.22f;
-        g *= 1.0f - cool * 0.04f;
-        b *= 1.0f + cool * 0.22f;
-    }
-
-    // Saturation via luminance lerp.
-    const float sat = std::clamp(p.saturation, -1.0f, 1.0f);
-    const float satFactor = 1.0f + sat;
-    const float luma = CustomLutLuma(r, g, b);
-    r = luma + (r - luma) * satFactor;
-    g = luma + (g - luma) * satFactor;
-    b = luma + (b - luma) * satFactor;
-
-    out[0] = CustomLutClamp01(r);
-    out[1] = CustomLutClamp01(g);
-    out[2] = CustomLutClamp01(b);
+    const auto z = [](float v) { return !(std::fabs(v) > kAdjustNeutralEps); }; // NaN counts as 0
+    return z(p.exposure) && z(p.brightness) && z(p.gamma) && z(p.blacks) && z(p.whites) && z(p.contrast) &&
+           z(p.temperature) && z(p.saturation);
 }
 
-inline Lut3D BuildCustomLut(const CustomLutParams& params, int size = 33)
+// The controls as they are applied: clamped to their ranges, NaN as 0.
+inline CustomLutParams ClampCustomLut(const CustomLutParams& p)
 {
-    Lut3D lut;
-    lut.size = std::clamp(size, 17, kMaxLutSize);
-    lut.domainMin[0] = lut.domainMin[1] = lut.domainMin[2] = 0.0f;
-    lut.domainMax[0] = lut.domainMax[1] = lut.domainMax[2] = 1.0f;
-    lut.rgb.resize((size_t) lut.size * lut.size * lut.size * 3);
+    const auto c = [](float v, float m) { return std::isfinite(v) ? std::clamp(v, -m, m) : 0.0f; };
+    return { c(p.exposure, kAdjustExposureMax),   c(p.brightness, kAdjustControlMax), c(p.gamma, kAdjustControlMax),
+             c(p.blacks, kAdjustControlMax),      c(p.whites, kAdjustControlMax),     c(p.contrast, kAdjustControlMax),
+             c(p.temperature, kAdjustControlMax), c(p.saturation, kAdjustControlMax) };
+}
 
-    const float inv = 1.0f / float(lut.size - 1);
-    for (int bIdx = 0; bIdx < lut.size; ++bIdx)
+namespace Adjust
+{
+constexpr float kLumaR = 0.2126f, kLumaG = 0.7152f, kLumaB = 0.0722f; // BT.709
+constexpr float kMidGrey = 0.18f;
+// Neutwo's inverse is clamped where NeutwoDecode clamps it (dlssnr_replace_curve.hlsli), the light kLatticeMaxLight.
+constexpr float kNeutwoMax = 0.999999f;
+
+inline float Luma(const float v[3]) { return kLumaR * v[0] + kLumaG * v[1] + kLumaB * v[2]; }
+
+inline float SrgbEncode(float l)
+{
+    l = std::max(l, 0.0f);
+    return l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f;
+}
+
+// Not clamped at 1: a tone value above white (an SDR pixel pushed over it by exposure) stays above it.
+inline float SrgbDecode(float v)
+{
+    v = std::max(v, 0.0f);
+    return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+inline float Neutwo(float x) { return x / std::sqrt(x * x + 1.0f); }
+
+inline float NeutwoInverse(float y)
+{
+    y = std::clamp(y, 0.0f, kNeutwoMax);
+    return y / std::sqrt(std::max(1.0f - y * y, 1e-8f));
+}
+
+inline bool Bounded(FrameDecode d) { return d != FrameDecode::LinearHdr; }
+
+// A display value -> light relative to white (see the header comment).
+inline void DisplayToLight(FrameDecode d, const float in[3], float out[3])
+{
+    for (int c = 0; c < 3; ++c)
     {
-        const float b = bIdx * inv;
-        for (int gIdx = 0; gIdx < lut.size; ++gIdx)
+        const float v = std::clamp(in[c], 0.0f, 1.0f);
+        out[c] = d == FrameDecode::Gamma22 ? std::pow(v, 2.2f) : SrgbDecode(v);
+    }
+    if (d != FrameDecode::LinearHdr)
+        return;
+
+    const float m = std::max({ out[0], out[1], out[2] });
+    if (m > 1e-7f)
+    {
+        const float scale = NeutwoInverse(m) / m;
+        for (int c = 0; c < 3; ++c)
+            out[c] *= scale;
+    }
+}
+
+// The inverse; light above white on SDR / PQ is scaled down by the peak channel.
+inline void LightToDisplay(FrameDecode d, const float in[3], float out[3])
+{
+    float v[3] = { std::max(in[0], 0.0f), std::max(in[1], 0.0f), std::max(in[2], 0.0f) };
+    const float m = std::max({ v[0], v[1], v[2] });
+    float scale = 1.0f;
+    if (d == FrameDecode::LinearHdr)
+        scale = m > 1e-7f ? Neutwo(m) / m : 1.0f;
+    else if (m > 1.0f)
+        scale = 1.0f / m;
+
+    for (int c = 0; c < 3; ++c)
+    {
+        const float l = std::min(v[c] * scale, 1.0f);
+        out[c] = d == FrameDecode::Gamma22 ? std::pow(l, 1.0f / 2.2f) : SrgbEncode(l);
+    }
+}
+
+// Luminance -> the 0..1 tone value the curves work on, and back.
+inline float ToneFromLuma(FrameDecode d, float y)
+{
+    if (d == FrameDecode::LinearHdr)
+        return SrgbEncode(Neutwo(std::max(y, 0.0f)));
+    if (d == FrameDecode::Gamma22)
+        return std::pow(std::max(y, 0.0f), 1.0f / 2.2f);
+    return SrgbEncode(y);
+}
+
+inline float LumaFromTone(FrameDecode d, float t)
+{
+    if (d == FrameDecode::LinearHdr)
+        return NeutwoInverse(SrgbDecode(std::clamp(t, 0.0f, 1.0f)));
+    if (d == FrameDecode::Gamma22)
+        return std::pow(std::max(t, 0.0f), 2.2f);
+    return SrgbDecode(t);
+}
+
+// Oklab (Bjorn Ottosson), from linear BT.709 light.
+inline void LinearToOklab(const float c[3], float lab[3])
+{
+    const float l = std::cbrt(0.4122214708f * c[0] + 0.5363325363f * c[1] + 0.0514459929f * c[2]);
+    const float m = std::cbrt(0.2119034982f * c[0] + 0.6806995451f * c[1] + 0.1073969566f * c[2]);
+    const float s = std::cbrt(0.0883024619f * c[0] + 0.2817188376f * c[1] + 0.6299787005f * c[2]);
+    lab[0] = 0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s;
+    lab[1] = 1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s;
+    lab[2] = 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s;
+}
+
+inline void OklabToLinear(const float lab[3], float c[3])
+{
+    const float l = lab[0] + 0.3963377774f * lab[1] + 0.2158037573f * lab[2];
+    const float m = lab[0] - 0.1055613458f * lab[1] - 0.0638541728f * lab[2];
+    const float s = lab[0] - 0.0894841775f * lab[1] - 1.2914855480f * lab[2];
+    const float l3 = l * l * l, m3 = m * m * m, s3 = s * s * s;
+    c[0] = 4.0767416621f * l3 - 3.3077115913f * m3 + 0.2309699292f * s3;
+    c[1] = -1.2684380046f * l3 + 2.6097574011f * m3 - 0.3413193965f * s3;
+    c[2] = -0.0041960863f * l3 - 0.7034186147f * m3 + 1.7076147010f * s3;
+}
+
+// Chroma times `factor` in Oklab (hue angle and Oklab lightness kept). A result outside the primaries (a channel below
+// 0) is pulled back toward the input until it is inside, so the picture never needs a per-channel clip.
+inline void ScaleChroma(float c[3], float factor)
+{
+    float lab[3];
+    LinearToOklab(c, lab);
+    const auto at = [&](float f, float out[3])
+    {
+        const float scaled[3] = { lab[0], lab[1] * f, lab[2] * f };
+        OklabToLinear(scaled, out);
+    };
+
+    float out[3];
+    at(factor, out);
+    if (std::min({ out[0], out[1], out[2] }) < 0.0f)
+    {
+        // bisect between 1 (the input itself, inside the primaries) and the factor asked for
+        float good = 1.0f, bad = factor;
+        for (int i = 0; i < 20; ++i)
         {
-            const float g = gIdx * inv;
-            for (int rIdx = 0; rIdx < lut.size; ++rIdx)
-            {
-                const float r = rIdx * inv;
-                float out[3];
-                CustomLutApply(params, r, g, b, out);
-                const size_t i = (((size_t) bIdx * lut.size + gIdx) * lut.size + rIdx) * 3;
-                lut.rgb[i + 0] = out[0];
-                lut.rgb[i + 1] = out[1];
-                lut.rgb[i + 2] = out[2];
-            }
+            const float mid = 0.5f * (good + bad);
+            float t[3];
+            at(mid, t);
+            if (std::min({ t[0], t[1], t[2] }) < 0.0f)
+                bad = mid;
+            else
+                good = mid;
+        }
+        at(good, out);
+    }
+    for (int i = 0; i < 3; ++i)
+        c[i] = std::max(out[i], 0.0f);
+}
+
+// The tone curves on t in 0..1, in the order they apply. Each keeps t = 0 and t = 1 (brightness moves 0) and is
+// monotonic over the whole range of its control; above 1 (an SDR pixel over white) the value passes through.
+inline float ToneCurve(const CustomLutParams& p, float t, float pivot)
+{
+    if (t >= 1.0f)
+        return t;
+    t = std::max(t, 0.0f);
+
+    // Contrast: a power S around mid grey's tone value, slope 2^contrast there, 0 and 1 kept.
+    if (p.contrast != 0.0f)
+    {
+        const float k = std::exp2(p.contrast);
+        t = t < pivot ? pivot * std::pow(t / pivot, k)
+                      : 1.0f - (1.0f - pivot) * std::pow((1.0f - t) / (1.0f - pivot), k);
+    }
+
+    // Gamma: + lifts the midtones.
+    if (p.gamma != 0.0f)
+        t = std::pow(t, std::exp2(-p.gamma));
+
+    // Blacks: a bump on the dark tones (largest at t = 1/3, 0.12 at full), black kept. Slope 1 + c (1 - 4t + 3t^2)
+    // stays positive for |c| < 1.
+    constexpr float kBump = 0.12f * 27.0f / 4.0f; // 0.81
+    if (p.blacks != 0.0f)
+        t = t + p.blacks * kBump * t * (1.0f - t) * (1.0f - t);
+
+    // Whites: the same bump on the bright tones (largest at t = 2/3), white kept. Slope 1 + c (2t - 3t^2).
+    if (p.whites != 0.0f)
+        t = t + p.whites * kBump * t * t * (1.0f - t);
+
+    // Brightness: the black level up or down by up to 0.2, white kept (a shadow below a lowered black level is black).
+    if (p.brightness != 0.0f)
+        t = std::max(t + 0.2f * p.brightness * (1.0f - t), 0.0f);
+
+    return std::clamp(t, 0.0f, 1.0f);
+}
+
+// Temperature as white-balance gains on light: warm raises red and lowers blue, normalised so a grey keeps its
+// luminance.
+inline void TemperatureGains(float temperature, float gains[3])
+{
+    gains[0] = 1.0f + 0.2f * temperature;
+    gains[1] = 1.0f;
+    gains[2] = 1.0f - 0.2f * temperature;
+    const float y = Luma(gains);
+    for (int c = 0; c < 3; ++c)
+        gains[c] /= y;
+}
+} // namespace Adjust
+
+// One display value through the adjustments, for a frame decoded per `decode`. With every control at 0 the output is
+// the input, bit for bit (no decode/encode round trip).
+inline void CustomLutApply(const CustomLutParams& params, FrameDecode decode, const float in[3], float out[3])
+{
+    using namespace Adjust;
+    const CustomLutParams p = ClampCustomLut(params);
+    if (IsNeutralCustomLut(p))
+    {
+        std::copy(in, in + 3, out);
+        return;
+    }
+
+    float light[3];
+    DisplayToLight(decode, in, light);
+
+    if (p.exposure != 0.0f)
+    {
+        const float gain = std::exp2(p.exposure);
+        for (float& c : light)
+            c *= gain;
+    }
+
+    if (p.temperature != 0.0f)
+    {
+        float gains[3];
+        TemperatureGains(p.temperature, gains);
+        for (int c = 0; c < 3; ++c)
+            light[c] *= gains[c];
+    }
+
+    if (p.saturation != 0.0f)
+        ScaleChroma(light, 1.0f + p.saturation);
+
+    if (p.contrast != 0.0f || p.gamma != 0.0f || p.blacks != 0.0f || p.whites != 0.0f || p.brightness != 0.0f)
+    {
+        const float y = Luma(light);
+        const float pivot = ToneFromLuma(decode, kMidGrey);
+        const float t = ToneFromLuma(decode, y);
+        const float y2 = LumaFromTone(decode, ToneCurve(p, t, pivot));
+        if (y > 1e-7f)
+        {
+            const float ratio = y2 / y;
+            for (float& c : light)
+                c *= ratio;
+        }
+        else
+        {
+            // black (or nearly): only a raised black level gives it light, as grey
+            for (float& c : light)
+                c = std::max(c, 0.0f) + y2;
         }
     }
 
+    LightToDisplay(decode, light, out);
+    for (int c = 0; c < 3; ++c)
+        if (!std::isfinite(out[c]))
+            out[c] = 0.0f;
+}
+
+// Lattice side for the adjustments: smooth curves, so 33 points hold them; on a Linear HDR frame they are laid out
+// over log light (kLatticeLinearHdr), so highlights get lattice points of their own.
+constexpr int kAdjustLutSize = 33;
+
+inline Lut3D BuildCustomLut(const CustomLutParams& params, FrameDecode decode)
+{
+    Lut3D lut;
+    const int n = kAdjustLutSize;
+    lut.size = n;
+    lut.latticeCoord = decode == FrameDecode::LinearHdr ? kLatticeLinearHdr : kLatticeEven;
+    lut.rgb.resize((size_t) n * n * n * 3);
+
+    std::vector<float> axis((size_t) n);
+    for (int i = 0; i < n; ++i)
+    {
+        const float u = (float) i / (float) (n - 1);
+        axis[(size_t) i] = lut.latticeCoord == kLatticeLinearHdr ? DisplayFromLattice(u) : u;
+    }
+
+    for (int b = 0; b < n; ++b)
+        for (int g = 0; g < n; ++g)
+            for (int r = 0; r < n; ++r)
+            {
+                const float in[3] = { axis[(size_t) r], axis[(size_t) g], axis[(size_t) b] };
+                float* dst = &lut.rgb[(((size_t) b * n + g) * n + r) * 3];
+                CustomLutApply(params, decode, in, dst);
+            }
     return lut;
 }
 
-inline std::string CustomLutKey(const CustomLutParams& params)
+// What a bake was made from (the clamped controls and the frame decode), for the chain's key.
+inline std::string CustomLutKey(const CustomLutParams& params, FrameDecode decode)
 {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), "<custom>:e=%.4f,b=%.4f,g=%.4f,bl=%.4f,wh=%.4f,c=%.4f,t=%.4f,s=%.4f", params.exposure,
-                  params.brightness, params.gamma, params.blacks, params.whites, params.contrast, params.temperature,
-                  params.saturation);
-    return std::string(buf);
+    const CustomLutParams p = ClampCustomLut(params);
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "adjust e=%.4f b=%.4f g=%.4f bl=%.4f wh=%.4f c=%.4f t=%.4f s=%.4f d=%d", p.exposure,
+                  p.brightness, p.gamma, p.blacks, p.whites, p.contrast, p.temperature, p.saturation, (int) decode);
+    return buf;
 }
 
-inline bool IsNeutralCustomLut(const CustomLutParams& params)
+// The adjustments as Config holds them (templated so this header stays free of Config.h).
+template <typename ConfigT> inline CustomLutParams PostLutAdjustments(const ConfigT& cfg)
 {
-    auto z = [](float v) { return std::abs(v) <= 1e-4f; };
-    return z(params.exposure) && z(params.brightness) && z(params.gamma) && z(params.blacks) && z(params.whites) &&
-           z(params.contrast) && z(params.temperature) && z(params.saturation);
+    CustomLutParams p;
+    p.exposure = cfg.DlssNrPostLutExposure.value_or_default();
+    p.brightness = cfg.DlssNrPostLutBrightness.value_or_default();
+    p.gamma = cfg.DlssNrPostLutGamma.value_or_default();
+    p.blacks = cfg.DlssNrPostLutBlacks.value_or_default();
+    p.whites = cfg.DlssNrPostLutWhites.value_or_default();
+    p.contrast = cfg.DlssNrPostLutContrast.value_or_default();
+    p.temperature = cfg.DlssNrPostLutTemperature.value_or_default();
+    p.saturation = cfg.DlssNrPostLutSaturation.value_or_default();
+    return p;
 }
 
 } // namespace DlssNr
-
-inline bool DlssNr_LutEnsureCustom(DlssNr_LutState* state, const DlssNr::CustomLutParams& params)
-{
-    if (state == nullptr)
-        return false;
-
-    const std::string key = DlssNr::CustomLutKey(params);
-    if (key == state->attemptedPath && !state->failed)
-        return state->Loaded();
-
-    state->attemptedPath = key;
-    state->lut = DlssNr::BuildCustomLut(params, 33);
-    state->loadedPath = key;
-    state->failed = false;
-    state->error.clear();
-    return true;
-}
