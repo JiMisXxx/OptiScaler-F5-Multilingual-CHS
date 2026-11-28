@@ -7177,11 +7177,6 @@ void MenuCommon::RenderFakenvapiSettings(RenderMenuContext& ctx)
 // The F5LUT page. Its code lives with NR's menu (it also grades after NR); it runs on any upscaler's output.
 void MenuCommon::RenderF5LutSettings(RenderMenuContext& ctx) { DlssNr::RenderF5LutCard(ctx.config, ctx.menuResScale); }
 
-void MenuCommon::RenderPostProcessingSettings(RenderMenuContext& ctx)
-{
-    DlssNr::RenderPostProcessingCard(ctx.config, ctx.menuResScale);
-}
-
 // HDR output for SDR games (output/SdrToHdr_*). Always shown, with or without an upscaler.
 void MenuCommon::RenderHdrOutputSettings(RenderMenuContext& ctx)
 {
@@ -9188,7 +9183,6 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
         }
 
         navItem(Page::F5Lut);
-        navItem(Page::PostProcessing);
         navItem(Page::Image);
         navItem(Page::OverlayLook);
         navItem(Page::Input);
@@ -9239,9 +9233,6 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
             break;
         case Page::F5Lut:
             section(RenderF5LutSettings);
-            break;
-        case Page::PostProcessing:
-            section(RenderPostProcessingSettings);
             break;
         case Page::Framerate:
             section(RenderFramerateLowLatency);
