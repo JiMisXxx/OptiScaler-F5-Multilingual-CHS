@@ -24,11 +24,13 @@
 //   8. A black-and-white look greys saturated highlights (no per-channel ratio keeping them coloured).
 //   9. A brightening look keeps a grey ramp rising (no plateau) and matches the CPU model.
 //  10. Strength 0 is the identity on Linear HDR.
+//  11. NearWhiteGuardOff 1 (the picture adjustments) hands back Neutwo's inverse, no near-white guard.
+//  12. With NearWhiteGuardOff 0 the pass is the release shader bit for bit (third argument, optional).
 //
 // Build: cl /nologo /std:c++20 /EHsc /W3 tests\nr_lut_white_point_shader_smoke.cpp d3d11.lib d3dcompiler.lib
 // Reference: git show 7364a7f8:OptiScaler/shaders/dlssnr/precompile/dlssnr_lut.hlsl > precompile\dlssnr_lut_ref.hlsl
 //            (next to dlssnr_pq.hlsli and dlssnr_replace_curve.hlsli, which it includes)
-// Run:   nr_lut_white_point_shader_smoke.exe <dlssnr_lut.hlsl> <its reference>
+// Run:   nr_lut_white_point_shader_smoke.exe <dlssnr_lut.hlsl> <its reference> [<release dlssnr_lut.hlsl>]
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
@@ -275,7 +277,7 @@ static DlssNrLutConstants Base(uint32_t encoding, bool linearHdr, float white)
 int wmain(int argc, wchar_t** argv)
 try
 {
-    if (argc != 3) throw std::runtime_error("Pass dlssnr_lut.hlsl and its reference");
+    if (argc != 3 && argc != 4) throw std::runtime_error("Pass dlssnr_lut.hlsl, its reference [and the release's]");
     Gpu gpu;
     const auto shader = gpu.Compile(argv[1]);
     const auto reference = gpu.Compile(argv[2]);
@@ -533,6 +535,82 @@ try
         expect(off < 1e-4f, "strength 0 changes a Linear HDR picture at white " + std::to_string(white));
     }
 
+    // 11. NearWhiteGuardOff (the picture adjustments' lattices, DlssNr_LutCustom.h): no guard, so the light handed back
+    //     is exactly Neutwo's inverse of the graded display, as the adjustments ask; 0 is item 1's grade above.
+    for (float white : { 1.0f, 18.5f })
+    {
+        auto c = Base(0, true, white);
+        c.NearWhiteGuardOff = 1u;
+        const auto got = gpu.Run(shader.Get(), linear, c, 0.0f, gpu.brightLutSrv.Get());
+        const auto bright = [](const float d[3], float g[3])
+        {
+            for (int ch = 0; ch < 3; ++ch)
+            {
+                const float p = std::clamp(d[ch], 0.0f, 1.0f) * (kLut - 1);
+                const int i0 = std::min((int) p, kLut - 2);
+                const float f = p - (float) i0;
+                const float a = std::min(1.6f * i0 / float(kLut - 1), 1.0f);
+                const float b = std::min(1.6f * (i0 + 1) / float(kLut - 1), 1.0f);
+                g[ch] = a + (b - a) * f;
+            }
+        };
+        float off = 0.0f;
+        for (int i = 0; i < N; ++i)
+        {
+            const float in[3] = { linear[i].r, linear[i].g, linear[i].b };
+            float d[3], g[3], y[3], ym = 0.0f;
+            ToDisplay(in, white, d);
+            bright(d, g);
+            for (int ch = 0; ch < 3; ++ch)
+                ym = std::max(ym, y[ch] = LinearOf(g[ch]));
+            ym = std::min(ym, 0.999999f);
+            const float x = ym / std::sqrt(std::max(1.0f - ym * ym, 1e-8f));
+            const float want[3] = { y[0] * (ym > 1e-6f ? x / ym : 1.0f) * white,
+                                    y[1] * (ym > 1e-6f ? x / ym : 1.0f) * white,
+                                    y[2] * (ym > 1e-6f ? x / ym : 1.0f) * white };
+            const float scale = std::max({ want[0], want[1], want[2], 1e-3f * white });
+            // near display 1 Neutwo's inverse magnifies float steps: compare there in display
+            if (ym > 0.9999f)
+                continue;
+            off = std::max({ off, std::abs(got[i].r - want[0]) / scale, std::abs(got[i].g - want[1]) / scale,
+                             std::abs(got[i].b - want[2]) / scale });
+        }
+        std::printf("guard off at white %g: worst error vs Neutwo's inverse %.2e\n", white, off);
+        expect(off < 1e-3f, "NearWhiteGuardOff does not hand back Neutwo's inverse at white " + std::to_string(white));
+        auto on = Base(0, true, white);
+        expect(!SameBits(got, gpu.Run(shader.Get(), linear, on, 0.0f, gpu.brightLutSrv.Get())),
+               "NearWhiteGuardOff changes nothing near white");
+    }
+
+    // 12. With NearWhiteGuardOff 0 the pass is the release shader bit for bit (optional third argument: the release's
+    //     dlssnr_lut.hlsl), for every look, encoding and lattice layout: a stack of files grades exactly as before.
+    if (argc > 3)
+    {
+        const auto release = gpu.Compile(argv[3]);
+        int compared = 0;
+        bool same = true;
+        ID3D11ShaderResourceView* looks[] = { gpu.lutSrv.Get(), gpu.whiteLutSrv.Get(), gpu.bwLutSrv.Get(),
+                                              gpu.brightLutSrv.Get() };
+        for (ID3D11ShaderResourceView* look : looks)
+            for (int mode = 0; mode < 6; ++mode)
+            {
+                const std::array<Pixel, N>& in = mode < 2 ? linear : mode < 4 ? display : pq;
+                auto c = mode == 0   ? Base(0, true, 1.0f)
+                         : mode == 1 ? Base(0, true, 18.5f)
+                         : mode == 2 ? Base(0, false, 1.0f)
+                         : mode == 3 ? Base(3, false, 1.0f)
+                         : mode == 4 ? Base(4, true, 1.0f)
+                                     : Base(0, true, 2.0f);
+                if (mode == 5)
+                    c.LatticeCoord = 1u;
+                c.Strength = look == looks[3] ? 0.7f : 1.0f;
+                same = same && SameBits(gpu.Run(shader.Get(), in, c, 0.0f, look), gpu.Run(release.Get(), in, c, 0.0f, look));
+                ++compared;
+            }
+        std::printf("guard on vs the release shader: %d runs, bit-identical %s\n", compared, same ? "yes" : "NO");
+        expect(same, "with NearWhiteGuardOff 0 the pass differs from the release shader");
+    }
+
     // 6. The shipped D3D11 bytecode against this compile, with the chain step's constants.
     {
         ComPtr<ID3D11ComputeShader> shipped;
@@ -554,6 +632,11 @@ try
                "shipped D3D11 shader differs with the game's exposure");
         expect(SameBits(gpu.Run(shipped.Get(), linear, hdrLog, 0.0f), gpu.Run(shader.Get(), linear, hdrLog, 0.0f)),
                "shipped D3D11 shader differs on the log-spaced lattice");
+        auto hdrGuardOff = Base(0, true, 1.0f);
+        hdrGuardOff.NearWhiteGuardOff = 1u;
+        expect(SameBits(gpu.Run(shipped.Get(), linear, hdrGuardOff, 0.0f),
+                        gpu.Run(shader.Get(), linear, hdrGuardOff, 0.0f)),
+               "shipped D3D11 shader differs with the near-white guard off");
         // The chain's white point with the game's exposure: PreExposure 2 / exposure 0.5 = 4.
         expect(Worst(gpu.Run(shipped.Get(), linear, hdrExposure, 0.5f),
                      gpu.Run(shader.Get(), linear, Base(0, true, 4.0f), 0.0f)) < 1e-5f,

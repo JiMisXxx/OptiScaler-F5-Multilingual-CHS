@@ -182,7 +182,8 @@ struct VkState
 
     // The post-NR LUT stack (memory/plans/2026-10-31-nr-lut-chain.md): its layers baked into one lattice, and a pass of
     // its own (its own 3D image) so the Inputs LUT's and this one's lattices never replace each other. Graded in place
-    // on the picture NR just wrote. Nothing exists until the stack holds a file. Baked off the render thread.
+    // on the picture NR just wrote. Nothing exists until the stack holds a file or an adjustment. Baked off the render
+    // thread.
     DlssNr_LutChainAsync postLut;
     std::unique_ptr<DlssNr_LutVk> postLutPass;
 
@@ -963,6 +964,7 @@ static void ApplyPostLutVk(VkCommandBuffer cmdBuffer, VkDevice device, VkPhysica
             constants.DomainMaxB = lut.domainMax[2];
             constants.LutSize = (uint32_t) lut.size;
             constants.LatticeCoord = (uint32_t) lut.latticeCoord;
+            constants.NearWhiteGuardOff = lut.nearWhiteGuardOff ? 1u : 0u;
             constants.InputEncoding = shaderConversion;
             constants.ColourIsLinearHdr = linearHdr ? 1u : 0u;
             CopyLiveWhitePoint(constants, encode);

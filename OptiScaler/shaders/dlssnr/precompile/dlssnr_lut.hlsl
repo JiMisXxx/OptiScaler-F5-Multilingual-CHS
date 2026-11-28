@@ -79,6 +79,11 @@ cbuffer Params : register(b0)
     // HDR light, for a post-NR stack baked with a look-input conversion (highlights up to the Neutwo clamp get lattice
     // points of their own instead of sharing the top one).
     uint latticeCoord;
+    // 1: the near-white guard below is not applied (DlssNr_LutFile.h Lut3D::nearWhiteGuardOff): a lattice holding the
+    // picture adjustments already says exactly what light it wants on Linear HDR (exposure scales highlights, which the
+    // guard would hand back at the input's own light), and a stack with files before them has the guard baked into the
+    // lattice for those files. 0 (every file-only stack, the Inputs LUT) is the pass exactly as before.
+    uint nearWhiteGuardOff;
 };
 
 #ifdef VK_MODE
@@ -230,7 +235,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     // strength 0; midtones and shadows go through the inverse as before. The same holds for NR's Finished Picture stage
     // on an scRGB swapchain, where the picture is already tonemapped: the light handed back stays near the input's, so
     // nothing there is pushed past what the game showed.
-    if (inputEncoding != kInputPq && colourIsLinearHdr != 0)
+    if (nearWhiteGuardOff == 0u && inputEncoding != kInputPq && colourIsLinearHdr != 0)
     {
         const float3 light = max(raw.rgb, 0.0) / white;
         const float m = max(light.r, max(light.g, light.b));

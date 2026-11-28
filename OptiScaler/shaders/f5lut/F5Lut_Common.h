@@ -75,6 +75,7 @@ class F5Lut_Common
         constants.DomainMaxB = lut.domainMax[2];
         constants.LutSize = (uint32_t) lut.size;
         constants.LatticeCoord = (uint32_t) lut.latticeCoord;
+        constants.NearWhiteGuardOff = lut.nearWhiteGuardOff ? 1u : 0u;
         constants.InputEncoding = 0u;
         constants.ColourIsLinearHdr = linearHdr ? 1u : 0u;
         constants.Trim = 1.0f;

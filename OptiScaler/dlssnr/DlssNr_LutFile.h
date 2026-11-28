@@ -53,6 +53,11 @@ struct Lut3D
     // (a post-NR stack converting a Linear HDR frame for a log look: LatticeFromDisplay). The GPU passes read it too.
     int latticeCoord = 0;
 
+    // Whether the LUT pass skips its Linear HDR near-white guard (dlssnr_lut.hlsl): set on a lattice that holds the
+    // picture adjustments (DlssNr_LutCustom.h), alone or baked after files (whose guard is then baked in,
+    // DlssNr_LutChain.h). Never on a file, so a stack of files grades exactly as before.
+    bool nearWhiteGuardOff = false;
+
     // When the file had a 1D shaper: its length and the file's own 3D size (0 for a 1D-only file), for the status
     // line. `rgb` is then the bake (kShaperBakeSize, domain 0..1), not the file's table.
     int shaperSize = 0;
