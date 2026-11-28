@@ -3292,7 +3292,7 @@ bool DlssNr_Dx12::DispatchPostLut(ID3D12GraphicsCommandList* InCmdList, ID3D12Re
                                   uint32_t InputEncoding, bool ColourIsLinearHdr, const DlssNrConstants& White,
                                   ID3D12Resource* ExposureTex, const std::vector<DlssNr::ChainEntry>& Entries)
 {
-    if (!DlssNr_LutChainEnsure(&_postLut, Entries, DlssNr::FrameDecodeFor(InputEncoding, ColourIsLinearHdr)))
+    if (!_postLut.Ensure(Entries, DlssNr::FrameDecodeFor(InputEncoding, ColourIsLinearHdr)))
         return false;
 
     if (InCmdList == nullptr || _device == nullptr || InSource == nullptr || OutTarget == nullptr || Width == 0 ||
@@ -3316,7 +3316,7 @@ void DlssNr_Dx12::ReleasePostLut()
         ParkNrResource(_postLutTexture);
     _postLutTextureSize = 0;
     _postLutTextureKey.clear();
-    DlssNr_LutChainEnsure(&_postLut, {});
+    _postLut.Ensure({});
 }
 
 bool DlssNr_Dx12::DispatchDetailStats(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
@@ -7028,6 +7028,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             static_assert(std::size(decltype(status.inputs) {}) == DlssNr::kMaxLutChainLayers);
             std::copy(std::begin(chain.inputs), std::end(chain.inputs), status.inputs);
             status.endsIn = chain.endsIn;
+            status.preparing = postLutWanted && chain.preparing;
             if (postLutWanted && !chain.error.empty())
             {
                 status.failedPath = chain.failedLayer >= 0 ? chain.failedPath : std::string();

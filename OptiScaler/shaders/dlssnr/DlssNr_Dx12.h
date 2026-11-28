@@ -27,7 +27,7 @@
 #include <d3d12.h>
 #include <d3dx/d3dx12.h>
 #include <dlssnr/DlssNr_Lut.h>
-#include <dlssnr/DlssNr_LutChain.h>
+#include <dlssnr/DlssNr_LutChainAsync.h>
 #include <shaders/Shader_Dx12.h>
 #include <shaders/Shader_Dx12Utils.h>
 
@@ -197,7 +197,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
 
     // The post-NR LUT stack (memory/plans/2026-10-31-nr-lut-chain.md): its layers baked into one lattice and the GPU
     // texture of that lattice. Held only while the stack is non-empty.
-    DlssNr_LutChainState _postLut;
+    DlssNr_LutChainAsync _postLut; // baked off the render thread
     ID3D12Resource* _postLutTexture = nullptr;
     std::string _postLutTextureKey;
     int _postLutTextureSize = 0;

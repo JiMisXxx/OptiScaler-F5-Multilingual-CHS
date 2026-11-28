@@ -4296,6 +4296,8 @@ static void RenderPostLutSection(Config* config)
             ImGui::TextWrapped("Not applied: needs Neural Rendering or an OptiScaler upscaler.");
         else if (!status.wanted)
             ImGui::TextWrapped("Waiting for a frame.");
+        else if (!status.loaded && status.preparing)
+            ImGui::TextWrapped("Preparing the LUTs...");
         else if (status.loaded)
         {
             ImGui::TextWrapped("Loaded: %s", status.chain.c_str());
