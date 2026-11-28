@@ -62,12 +62,14 @@ enum class DepthReadability
 };
 
 // The depth and the motion the game's own upscaler call was given, kept at that call (Finished Picture on a Vulkan
-// game, dlssnr/DlssNr_FinishedVk.h) and shared as D3D12 textures. Used instead of the producer's own: the picture is
-// then NR's input exactly as on a D3D12 game.
+// game, dlssnr/DlssNr_FinishedVk.h, or a D3D11 one, dlssnr/DlssNr_FinishedDx11Rules.h) and shared as D3D12 textures.
+// Used instead of the producer's own: the picture is then NR's input exactly as on a D3D12 game. A Vulkan game's guides
+// are converted to the formats below; a D3D11 game's keep the game's own typed format (a typed twin of a typeless one),
+// as the D3D12 capture's copies do.
 struct GameGuides
 {
-    ID3D12Resource* depth = nullptr;  // R32_FLOAT at the game's allocation, null: no depth. Rests in COMMON.
-    ID3D12Resource* motion = nullptr; // R16G16B16A16_FLOAT (.xy) at the game's allocation. Rests in COMMON.
+    ID3D12Resource* depth = nullptr;  // Vulkan: R32_FLOAT at the game's allocation, null: no depth. Rests in COMMON.
+    ID3D12Resource* motion = nullptr; // Vulkan: R16G16B16A16_FLOAT (.xy) at the game's allocation. Rests in COMMON.
     DlssNr::FinishedGameFrame frame;  // what the game's call said (reset, flags, sizes, subrects, MV scale)
 };
 
