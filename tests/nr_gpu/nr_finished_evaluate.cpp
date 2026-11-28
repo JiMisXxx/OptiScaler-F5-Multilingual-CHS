@@ -5,9 +5,11 @@ static bool paused = false;
 static unsigned captures = 0, preSrModels = 0, privateDlss = 0, cancels = 0;
 static void Expect(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
 enum class SwapchainInteropApi { None, Other };
+enum class API { NotSelected, DX11, DX12, Vulkan };
 struct State
 {
     ::SwapchainInteropApi swapchainInteropApi = ::SwapchainInteropApi::None;
+    ::API api = ::API::NotSelected;
     uint64_t frameCount = 100;
     static State& Instance() { static State value; return value; }
 };
@@ -20,7 +22,8 @@ namespace Late
 {
 struct Slot {} testSlot;
 void Cancel() { ++cancels; }
-void Say(const char*) {}
+unsigned says = 0;
+void Say(const char*) { ++says; }
 void Capture(ID3D12GraphicsCommandList*, void*, bool) { ++captures; }
 #include "FinishedAcquire.inl"
 }
@@ -57,6 +60,24 @@ int main() try
     Expect(preSrModels == 1 && privateDlss == 1, "Registered/FG-off deferred model path stopped running");
     beforeUpscale = false; Evaluate();
     Expect(privateDlss == 2, "Registered/FG-off deferred after seam stopped running");
+    // A D3D11 game's w/Dx12 bridge (a timing queue, D3D11 API, no frame generation): nothing at this seam and no refusal,
+    // its guides are taken at the D3D11 upscaler entry; with frame generation it is still refused
+    timingQueue = reinterpret_cast<ID3D12CommandQueue*>(uintptr_t(3));
+    State::Instance().api = API::DX11;
+    for (unsigned mode : {1u, 2u})
+    {
+        finishedMode = mode; beforeUpscale = true;
+        const auto c = captures, m = preSrModels, s = Late::says, x = cancels;
+        Evaluate();
+        Expect(captures == c && preSrModels == m && Late::says == s && cancels == x + 2,
+               "D3D11 w/Dx12 seam ran NR or refused Finished Picture");
+    }
+    State::Instance().swapchainInteropApi = SwapchainInteropApi::Other;
+    { const auto s = Late::says; Evaluate(); Expect(Late::says == s + 1, "D3D11 with frame generation not refused"); }
+    State::Instance().swapchainInteropApi = SwapchainInteropApi::None;
+    State::Instance().api = API::Vulkan;
+    { const auto s = Late::says; Evaluate(); Expect(Late::says == s + 1, "Vulkan w/Dx12 bridge not refused"); }
+    timingQueue = nullptr;
     std::cout << "PASS: production evaluate and capture gate; unregistered FG has zero NR/private-DLSS/copy calls\n";
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

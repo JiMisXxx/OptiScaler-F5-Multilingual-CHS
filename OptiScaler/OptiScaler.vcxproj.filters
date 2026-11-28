@@ -567,6 +567,12 @@
     <ClInclude Include="dlssnr\DlssNr_FinishedVkRules.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11Rules.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="native\GuideRunner.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -1690,6 +1696,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="dlssnr\DlssNr_FinishedVk.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="dlssnr\DlssNr_FinishedDx11.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="native\GuideRunner.cpp">

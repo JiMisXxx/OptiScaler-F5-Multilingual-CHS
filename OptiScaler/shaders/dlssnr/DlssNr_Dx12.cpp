@@ -54,6 +54,7 @@
 #include "DlssNr_ExposureMeter.h"
 #include "DlssNr_FinishedReady.h"
 #include <dlssnr/DlssNr_OpticalMotion.h>
+#include <dlssnr/DlssNr_FinishedDx11Rules.h>
 #include <native/NativeLowLatencyRule.h>
 #include <dlssnr/DlssNr_StreamlinePicture.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
@@ -7187,6 +7188,7 @@ void RetryAfterFailure()
 }
 
 #include "DlssNr_Late.inl"
+#include "DlssNr_FinishedDx11.inl"
 
 // Reads the game's parameter block and runs the pass on what it finds.
 //
@@ -7411,11 +7413,23 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
     {
         if (!cfg.DlssNrEnabled.value_or_default())
         { DeferredSr::Cancel(); Late::Cancel(); return; }
+        // A D3D11 game's DLSS w/Dx12 (frame generation off): nothing at this seam. Its guides are copied after the
+        // call returns, at the D3D11 upscaler entry (dlssnr/DlssNr_FinishedDx11.cpp), for every D3D11 upscaler alike,
+        // and NR runs at the game's present (native/NativeDriverDx11.cpp). Running before SR stays refused there.
+        if (timingQueue && State::Instance().api == API::DX11 &&
+            State::Instance().swapchainInteropApi == SwapchainInteropApi::None)
+        {
+            DeferredSr::Cancel();
+            Late::Cancel();
+            return;
+        }
         if (timingQueue || State::Instance().swapchainInteropApi != SwapchainInteropApi::None)
         {
             DeferredSr::Cancel();
             Late::Cancel();
-            Late::Say("Finished Picture needs a native DirectX 12 or Vulkan game.");
+            Late::Say(State::Instance().api == API::DX11
+                          ? "Finished Picture does not run with OptiScaler's frame generation on DirectX 11 games yet."
+                          : "Finished Picture needs a native DirectX 12 or Vulkan game.");
             return;
         }
         // Refuse before capture, pre-SR NR and private DLSS, not only when Present discards output.
