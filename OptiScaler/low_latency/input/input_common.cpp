@@ -645,6 +645,14 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
 
     std::scoped_lock lock(create_tech_mutex);
 
+    // Another thread can have switched to it while this one waited
+    if (activeOutput == desiredMode && api == output_api && currently_active_tech.load() != nullptr &&
+        !reflex_vk_stale.load(std::memory_order_relaxed))
+    {
+        delay_deinit = 0;
+        return true;
+    }
+
     if (init_tech(pDevice, api, desiredMode, plan))
         return true;
 
@@ -992,16 +1000,14 @@ InputResult InputCommon::get_latency(const InputContext& inputContext, IUnknown*
         xell_frame_report_t* reports = (xell_frame_report_t*) latency_params;
         constexpr size_t reportCount = 64; // 64 reports, if the app allocated less then it's on them
 
-        if (activeOutput == LowLatencyMode::XeLL)
+        // The tech's own mode, not activeOutput: a switch on another thread can change that before the tech
+        if (auto current_tech = currently_active_tech.load();
+            current_tech != nullptr && current_tech->get_mode() == LowLatencyMode::XeLL)
         {
-            if (auto current_tech = currently_active_tech.load())
-            {
-                auto xell_tech = std::static_pointer_cast<XeLL>(current_tech);
-                auto result = xell_tech->xellGetFramesReports(reports);
+            auto xell_tech = std::static_pointer_cast<XeLL>(current_tech);
 
-                if (result == XELL_RESULT_SUCCESS)
-                    return InputResult::Ok;
-            }
+            if (xell_tech->xellGetFramesReports(reports) == XELL_RESULT_SUCCESS)
+                return InputResult::Ok;
         }
 
         // Hopefully not too slow
@@ -1826,7 +1832,22 @@ void InputCommon::set_optiscaler_running(bool running)
 
 void InputCommon::device_released(IUnknown* pDevice, bool alive)
 {
-    if (pDevice != nullptr && output_device.load() == pDevice)
+    // Anti-Lag Vk started by fakenvapi has no device of its own: the one its markers brought counts too, or its next
+    // update runs on a destroyed device
+    auto usesDevice = [pDevice]()
+    {
+        if (pDevice == nullptr)
+            return false;
+
+        if (output_device.load() == pDevice)
+            return true;
+
+        auto tech = currently_active_tech.load();
+        return tech != nullptr && tech->get_mode() == LowLatencyMode::AntiLagVk &&
+               std::static_pointer_cast<AntiLagVk>(tech)->current_device() == (VkDevice) pDevice;
+    };
+
+    if (usesDevice())
         stop_output(alive);
 
     // A new device at the same address starts over
