@@ -42,6 +42,8 @@
 #include <dlssnr/DlssNr_ExposureScan_Vk.h>
 #include <dlssnr/DlssNr_FinishedVk.h>
 #include <resource_tracking/GenericDepth_Vk.h>
+#include <algorithm>
+#include <span>
 
 #include <detours/detours.h>
 #include <misc/IdentifyGpu.h>
@@ -121,6 +123,12 @@ static VkResult hkvkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextIma
 static void hkvkSetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount, const VkSwapchainKHR* pSwapchains,
                                   const VkHdrMetadataEXT* pMetadata);
 static VkResult hkvkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout);
+
+// Device with VK_KHR/EXT_present_mode_fifo_latest_ready, the override can only use the mode on it
+static VkDevice _fifoLatestReadyDevice = VK_NULL_HANDLE;
+
+// The game's swapchain, its next acquire makes the game recreate it when the present mode override changes
+static VkSwapchainKHR _gameSwapchain = VK_NULL_HANDLE;
 
 // Set while the FG output handles a swapchain call
 static thread_local bool _inFGCall = false;
@@ -1282,6 +1290,16 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
 
     auto result = o_vkCreateDevice(physicalDevice, &localCreteInfo, pAllocator, pDevice);
 
+    // FIFO Latest Ready is only offered by the present mode override on a device with its extension
+    if (result == VK_SUCCESS && !ScopedCreatingD3DDevice::Active() &&
+        (DlssNr::VkExt::ListHas(localCreteInfo.ppEnabledExtensionNames, localCreteInfo.enabledExtensionCount,
+                                "VK_KHR_present_mode_fifo_latest_ready") ||
+         DlssNr::VkExt::ListHas(localCreteInfo.ppEnabledExtensionNames, localCreteInfo.enabledExtensionCount,
+                                VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)))
+    {
+        _fifoLatestReadyDevice = *pDevice;
+    }
+
     if (result == VK_SUCCESS)
     {
         std::scoped_lock lock(_hookedDevicesMutex);
@@ -1668,6 +1686,71 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     return result;
 }
 
+// Present mode override ([V-Sync] VulkanPresentMode) on the game's swapchain create info. It is the one owner of the
+// present mode: the FG outputs make their swapchains from this create info, and F5Low's own MAILBOX -> IMMEDIATE rule
+// ([F5Low] VulkanTearing) stands aside while it is set. Records what the menu lists: the modes the surface has and the
+// game's own.
+static void ApplyPresentModeOverride(VkDevice device, VkPhysicalDevice physicalDevice, VkSwapchainCreateInfoKHR& info)
+{
+    auto& state = State::Instance();
+    state.vkGamePresentMode = info.presentMode;
+
+    uint32_t count = 0;
+    std::vector<VkPresentModeKHR> supported;
+
+    if (physicalDevice != VK_NULL_HANDLE &&
+        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, info.surface, &count, nullptr) == VK_SUCCESS)
+    {
+        supported.resize(count);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, info.surface, &count, supported.data());
+        supported.resize(count);
+    }
+
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < std::size(VulkanHooks::PresentModes); i++)
+    {
+        const auto mode = VulkanHooks::PresentModes[i].mode;
+
+        if (std::ranges::find(supported, mode) != supported.end() &&
+            (mode != VK_PRESENT_MODE_FIFO_LATEST_READY_EXT || device == _fifoLatestReadyDevice))
+        {
+            mask |= 1u << i;
+        }
+    }
+
+    state.vkPresentModeMask = mask;
+
+    const auto& mode = Config::Instance()->VulkanPresentMode;
+    if (!mode.has_value())
+        return;
+
+    // A game with VK_EXT_swapchain_maintenance1's present mode list keeps its mode: the list (the swapchain's
+    // compatible modes) and each present's mode would have to be rewritten too
+    for (auto next = (const VkBaseInStructure*) info.pNext; next != nullptr; next = next->pNext)
+    {
+        if (next->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT)
+        {
+            LOG_WARN("Present mode override: the game gives a present mode list, its own mode {} stays",
+                     VulkanHooks::PresentModeName(info.presentMode));
+            return;
+        }
+    }
+
+    const auto entry =
+        std::ranges::find(VulkanHooks::PresentModes, (VkPresentModeKHR) mode.value(), &VulkanHooks::PresentModeEntry::mode);
+    const auto index = entry - std::begin(VulkanHooks::PresentModes);
+
+    if (entry == std::end(VulkanHooks::PresentModes) || (mask & (1u << index)) == 0)
+    {
+        LOG_WARN("Present mode override {} isn't supported here, the game's {} stays", mode.value(),
+                 VulkanHooks::PresentModeName(info.presentMode));
+        return;
+    }
+
+    LOG_INFO("Present mode {} -> {} (override)", VulkanHooks::PresentModeName(info.presentMode), entry->name);
+    info.presentMode = entry->mode;
+}
+
 VALIDATE_HOOK(hkvkCreateSwapchainKHR, PFN_vkCreateSwapchainKHR)
 static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
                                        const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain)
@@ -1726,6 +1809,11 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
             const VkPhysicalDevice physical = swapchainPhysicalDevice();
             bridged = VkPresentBridge::OnCreateSwapchain(_instance, physical, device, *pCreateInfo, &localCreateInfo);
             localCreateInfo.imageUsage = native::VkFrameSource::SwapchainUsage(physical, localCreateInfo);
+
+            // Not on the bridge (the D3D12 swapchain shows the picture, its V-Sync settings apply) or a D3D-on-Vulkan
+            // layer's swapchain (the game's D3D V-Sync settings)
+            if (!bridged && !VkPresentBridge::DxvkGame() && !D3DOnVulkanModule(Util::GetCallerModule(_ReturnAddress())))
+                ApplyPresentModeOverride(device, physical, localCreateInfo);
         }
     }
 
@@ -1871,6 +1959,9 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
         _device = device;
         LOG_DEBUG("_device captured: {0:X}", (UINT64) _device);
 
+        // A changed present mode override makes the game recreate this one (PresentModeRecreateRequested)
+        _gameSwapchain = bridged ? VK_NULL_HANDLE : *pSwapchain;
+
         // The menu is drawn on the D3D12 swapchain of the bridge, not on the hidden Vulkan one. Before that swapchain's
         // first present, which is where the D3D12 menu starts.
         if (!bridged)
@@ -1962,10 +2053,27 @@ static VkResult hkvkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapch
     return o_GetSwapchainImagesKHR(device, swapchain, pSwapchainImageCount, pSwapchainImages);
 }
 
+// A changed present mode override needs a new swapchain, the game recreates it on VK_ERROR_OUT_OF_DATE_KHR.
+// Nothing gets acquired or signaled then.
+static bool PresentModeRecreateRequested(VkSwapchainKHR swapchain, void* returnAddress)
+{
+    auto& state = State::Instance();
+
+    if (!state.vkPresentModeChanged || swapchain != _gameSwapchain || FromFGOutput(returnAddress))
+        return false;
+
+    state.vkPresentModeChanged = false;
+    LOG_INFO("Present mode override changed, making the game recreate its swapchain");
+    return true;
+}
+
 VALIDATE_HOOK(hkvkAcquireNextImageKHR, PFN_vkAcquireNextImageKHR)
 static VkResult hkvkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
                                         VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex)
 {
+    if (PresentModeRecreateRequested(swapchain, _ReturnAddress()))
+        return VK_ERROR_OUT_OF_DATE_KHR;
+
     if (auto fg = State::Instance().currentVkFG;
         fg != nullptr && fg->OwnsSwapchain(swapchain) && !FromFGOutput(_ReturnAddress()))
     {
@@ -1982,6 +2090,9 @@ VALIDATE_HOOK(hkvkAcquireNextImage2KHR, PFN_vkAcquireNextImage2KHR)
 static VkResult hkvkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo,
                                          uint32_t* pImageIndex)
 {
+    if (pAcquireInfo != nullptr && PresentModeRecreateRequested(pAcquireInfo->swapchain, _ReturnAddress()))
+        return VK_ERROR_OUT_OF_DATE_KHR;
+
     if (auto fg = State::Instance().currentVkFG; fg != nullptr && pAcquireInfo != nullptr &&
                                                  fg->OwnsSwapchain(pAcquireInfo->swapchain) &&
                                                  !FromFGOutput(_ReturnAddress()))
@@ -2098,6 +2209,9 @@ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAll
             std::lock_guard lock(_lowLatencyMutex);
             _lowLatency2Devices.erase(device);
         }
+
+        if (device == _fifoLatestReadyDevice)
+            _fifoLatestReadyDevice = VK_NULL_HANDLE;
 
         std::unique_lock lock(LatencySwapchainMutex());
         _latencySwapchains.erase(device);

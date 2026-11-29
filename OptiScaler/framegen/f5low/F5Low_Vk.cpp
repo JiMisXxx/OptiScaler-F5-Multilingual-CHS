@@ -1593,9 +1593,12 @@ bool F5Low_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* 
             listAllows = false;
         }
 
+        // The present mode override ([V-Sync] VulkanPresentMode) owns the mode while it is set: its mode is already in
+        // pCreateInfo and stays, MAILBOX included
+        const bool tearingRule = Config::Instance()->F5LowVulkanTearing.value_or_default() &&
+                                 !Config::Instance()->VulkanPresentMode.has_value();
         const auto chosen = ChoosePresentMode(static_cast<int>(pCreateInfo->presentMode), immediateSupported,
-                                              listAllows, Config::Instance()->F5LowVulkanTearing.value_or_default(),
-                                              Config::Instance()->IsFGEnabled());
+                                              listAllows, tearingRule, Config::Instance()->IsFGEnabled());
         info.presentMode = static_cast<VkPresentModeKHR>(chosen.mode);
         _gamePresentMode = static_cast<int>(pCreateInfo->presentMode);
         _tearing = chosen.why == TearingWhy::Tearing;

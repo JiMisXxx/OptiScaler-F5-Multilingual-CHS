@@ -306,6 +306,12 @@ class State
 
     bool WAR_xefgRequestFGToggle = false;
 
+    // Vulkan present mode override: modes the game's surface supports (bit i = VulkanHooks::PresentModes[i]), the
+    // mode the game asked for, and a request for the game to recreate its swapchain with the new override
+    uint32_t vkPresentModeMask = 0;
+    int vkGamePresentMode = -1;
+    bool vkPresentModeChanged = false;
+
     // XeFG's Dynamic MFG with "Use target as cap": its target while it runs, 0: none (FrameLimit::CapFps)
     std::atomic<float> xefgDynamicCapFps = 0.0f;
 

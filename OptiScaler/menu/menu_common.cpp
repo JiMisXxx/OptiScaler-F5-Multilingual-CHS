@@ -46,6 +46,7 @@
 
 #include <nvapi/fakenvapi.h>
 #include <hooks/Reflex_Hooks.h>
+#include <hooks/Vulkan_Hooks.h>
 
 #include <version_check.h>
 
@@ -8924,6 +8925,63 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
     auto config = ctx.config;
     auto& currentFeature = ctx.currentFeature;
     auto& menuResScale = ctx.menuResScale;
+
+    // Vulkan's own swapchain: the present mode override ([V-Sync] VulkanPresentMode) -----------------------------
+    if (state.swapchainApi == Vulkan && state.swapchainInteropApi != SwapchainInteropApi::VkwDx12)
+    {
+        ImGui::Spacing();
+        if (auto ch = ScopedCollapsingHeader("V-Sync Settings"); ch.IsHeaderOpen())
+        {
+            ScopedIndent indent {};
+            ImGui::Spacing();
+
+            const auto& forced = config->VulkanPresentMode;
+            const char* preview = forced.has_value() ? VulkanHooks::PresentModeName(forced.value()) : "Game's";
+            bool changed = false;
+
+            if (ImGui::BeginCombo("Present Mode", preview))
+            {
+                if (ImGui::Selectable("Game's", !forced.has_value()))
+                {
+                    config->VulkanPresentMode.reset();
+                    changed = true;
+                }
+
+                for (uint32_t i = 0; i < std::size(VulkanHooks::PresentModes); i++)
+                {
+                    const auto& entry = VulkanHooks::PresentModes[i];
+
+                    if ((state.vkPresentModeMask & (1u << i)) == 0)
+                        continue;
+
+                    if (ImGui::Selectable(entry.name, forced.has_value() && forced.value() == entry.mode))
+                    {
+                        config->VulkanPresentMode = (int) entry.mode;
+                        changed = true;
+                    }
+                }
+
+                ImGui::EndCombo();
+            }
+
+            ShowHelpMarker("Overrides the game's Vulkan present mode; the game makes its swapchain again to apply it.\n\n"
+                           "Immediate: no V-Sync, tears.\n"
+                           "Mailbox: no tearing, the newest frame replaces the waiting one.\n"
+                           "FIFO: V-Sync.\n"
+                           "FIFO Relaxed: V-Sync, tears when below the refresh rate.\n"
+                           "FIFO Latest Ready: V-Sync, shows the newest ready frame at each refresh.\n\n"
+                           "Mailbox and FIFO Latest Ready can drop generated frames above the refresh rate.\n"
+                           "While it is set, F5Low keeps this mode (its V-Sync Off tearing rule stands aside).\n"
+                           "Only modes the display supports are listed. Not used on the Vulkan bridge: there\n"
+                           "the D3D12 V-Sync settings apply.");
+
+            if (state.vkGamePresentMode >= 0)
+                ImGui::Text("Game's present mode: %s", VulkanHooks::PresentModeName(state.vkGamePresentMode));
+
+            if (changed)
+                state.vkPresentModeChanged = true;
+        }
+    }
 
     // DX11 & DX12 -----------------------------
     if (state.swapchainApi != Vulkan || state.swapchainInteropApi == SwapchainInteropApi::VkwDx12)
