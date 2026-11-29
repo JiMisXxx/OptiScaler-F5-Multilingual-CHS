@@ -917,7 +917,7 @@ void XeFG_Dx12::Activate()
 
             // FG back on: Dynamic MFG starts its averages over, keeps what it learned
             _dynamicCount.Restart();
-            _dynamicCap.Reset();
+            _dynamicCap.Restart();
             _dynamicDrain = true;
         }
 
@@ -1367,7 +1367,7 @@ int XeFG_Dx12::DynamicCount(int maxCount)
         LOG_INFO("Dynamic MFG: the game's window is back in front, starting over at {}X", current + 1);
         _dynamicUnfocused = false;
         _dynamicCount.Reset();
-        _dynamicCap.Reset();
+        _dynamicCap.Restart();
         _dynamicCapActive = false;
         _shownPerFrame.Rebase();
         _shownCount = -1;
@@ -1412,8 +1412,9 @@ int XeFG_Dx12::DynamicCount(int maxCount)
 
     if (cap)
     {
+        // Its averages start over; what failed step downs taught stays (a focus change ends the cap's run too)
         if (!_dynamicCapActive)
-            _dynamicCap.Reset();
+            _dynamicCap.Restart();
 
         count = _dynamicCap.Update({ now, frameMs, sleepMs + limiterMs, target, maxCount, kept, shownPerFrame, rawShownPerFrame });
 
