@@ -69,6 +69,10 @@ bool XeLL::init(IUnknown* pDevice)
     if (hr != S_OK)
         return false;
 
+    // QueryInterface's reference: kept while the context lives (deinit), given back when it can't be made. One leaked
+    // per init before.
+    dx12_device = dx12_pDevice;
+
     if (originalDevice != nullptr)
         LOG_DEBUG("Unwrapped ReShade device: {:X} -> {:X}", (size_t) pDevice, (size_t) dx12_pDevice);
 
@@ -86,6 +90,12 @@ bool XeLL::init(IUnknown* pDevice)
     }
 #endif
 
+    if (!result)
+    {
+        dx12_device->Release();
+        dx12_device = nullptr;
+    }
+
     return result;
 }
 
@@ -96,6 +106,13 @@ void XeLL::deinit()
 #endif
 
     o_xellDestroyContext(xell_context);
+
+    if (dx12_device != nullptr)
+    {
+        dx12_device->Release();
+        dx12_device = nullptr;
+    }
+
     LOG_INFO("XeLL deinitialized");
 }
 
