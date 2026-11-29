@@ -68,12 +68,15 @@ are this fork's own.
 
 ## Contributions by @dacampsss (November 2026)
 
-Three features are @dacampsss's (Daltro Augusto) work, merged through take-over PRs that keep their commits and authorship:
+Four features are @dacampsss's (Daltro Augusto) work, merged through take-over PRs that keep their commits and authorship:
 the realtime picture Adjustments of the F5LUT stack ([PR #370](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/370),
 merged as #384), the DLSS preset controls with DLSS w/Dx12
 ([PR #369](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/369), merged as #381), and an honest Final Image
-Composition on SDR frames ([PR #371](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/371), merged as #380).
-The integration into this fork's layers, the HDR colour rework of the Adjustments and the review fixes are this fork's own.
+Composition on SDR frames ([PR #371](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/371), merged as #380), and
+the GPU and CPU hardware rows of the FPS overlay ([PR #368](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/368),
+merged as #386), whose sensor readers come from Optiscaler-Venom by LorenzoKy.
+The integration into this fork's layers, the HDR colour rework of the Adjustments, the security rework of the hardware rows
+(bounded, read-only sensor readers; the AMD CPU metrics reader removed) and the review fixes are this fork's own.
 
 ## Inter font
 
