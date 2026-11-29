@@ -136,6 +136,21 @@ bool Sl_Inputs::setConstants(const sl::Constants& values, uint32_t frameId)
             LOG_TRACE("FG not enabled");
             return true;
         }
+        else if (state.activeFgInput == FGInput::DLSSG && _gameFGOff && _inputsUntagged)
+        {
+            // The game turned its DLSS Frame Generation off and stopped tagging depth or motion: nothing to generate
+            // from, also when Frame Generation is set on in OptiScaler (with it on auto, IsFGEnabled already follows
+            // the game). Some games keep tagging with DLSSG off, so the mode alone does not stop it. The next tagged
+            // frame with DLSSG on activates it again below.
+            if (fgOutput->IsActive())
+            {
+                LOG_INFO("Game's DLSS Frame Generation is off and its inputs are untagged, stopping OptiScaler FG");
+                fgOutput->Disable();
+                fgOutput->ResetCounters();
+            }
+
+            return true;
+        }
         else
         {
             if (!fgOutput->IsActive() && !fgOutput->IsPaused())
@@ -300,6 +315,14 @@ static std::optional<FG_ResourceType> GetResourceType(sl::BufferType type)
         return FG_ResourceType::UIColor;
 
     return std::nullopt;
+}
+
+void Sl_Inputs::reportTagState(const sl::ResourceTag& tag)
+{
+    const auto type = GetResourceType(tag.type);
+
+    if (type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity)
+        _inputsUntagged = tag.resource == nullptr || tag.resource->native == nullptr;
 }
 
 bool Sl_Inputs::reportResource(const sl::ResourceTag& tag, void* cmdBuffer, uint32_t frameId)
