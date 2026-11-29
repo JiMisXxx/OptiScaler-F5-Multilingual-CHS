@@ -59,10 +59,10 @@ void Nvngx_Custom::LoadLibraries()
     // A provider that reports FrameGeneration.Available 0 cannot run here: fall back instead of creating features that
     // fail (upstream 91ab9fe3). The dll stays loaded; without its init exports isDx12Available/isVulkanAvailable are
     // false.
-    if (_reportedAvailable == 0)
+    if (reportedAvailable == 0)
     {
         LOG_WARN("Custom Nvngx FG provider {} reports no frame generation (max fake frames {}), not using it", _name,
-                 _reportedMaxFakeFrames);
+                 reportedMaxFakeFrames);
         _DLSSG_D3D12_Init = nullptr;
         _DLSSG_D3D12_Init_Ext = nullptr;
         _DLSSG_VULKAN_Init = nullptr;
@@ -71,29 +71,7 @@ void Nvngx_Custom::LoadLibraries()
         return;
     }
 
-    LOG_INFO("Custom Nvngx FG provider {} ready (D3D12 {}, Vulkan {}, max fake frames {})", _name,
-             _DLSSG_D3D12_Init != nullptr, _DLSSG_VULKAN_Init != nullptr, getMaxFakeFramesCount());
-}
-
-// What the provider reports before init, through its PopulateParameters (D3D12's, else Vulkan's: the parameters are not
-// tied to an API)
-void Nvngx_Custom::QueryReportedParameters()
-{
-    auto populate = _DLSSG_D3D12_PopulateParameters_Impl != nullptr
-                        ? _DLSSG_D3D12_PopulateParameters_Impl
-                        : (PFN_D3D12_PopulateParameters_Impl) _DLSSG_VULKAN_PopulateParameters_Impl;
-    if (populate == nullptr)
-        return;
-
-    NVNGX_Parameters params(API::DX12, false);
-    if (populate(&params) != NVSDK_NGX_Result_Success)
-        return;
-
-    int countMax = 0;
-    if (params.Get("DLSSG.MultiFrameCountMax", &countMax) == NVSDK_NGX_Result_Success && countMax > 0)
-        _reportedMaxFakeFrames = countMax;
-
-    int available = 1;
-    if (params.Get("FrameGeneration.Available", &available) == NVSDK_NGX_Result_Success)
-        _reportedAvailable = available;
+    LOG_INFO("Custom Nvngx FG provider {} ready (D3D12 {}, Vulkan {}, max fake frames {}, antighosting {}.{})", _name,
+             _DLSSG_D3D12_Init != nullptr, _DLSSG_VULKAN_Init != nullptr, getMaxFakeFramesCount(),
+             antighostingVersion.major, antighostingVersion.minor);
 }

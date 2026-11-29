@@ -12,7 +12,9 @@
 #include "Nvngx_FFX.h"
 #include "Nvngx_Combo.h"
 #include "Nvngx_Custom.h"
+#include "NvngxVkLayouts.h"
 #include <imgui/ImGuiNotify.hpp>
+#include <nvsdk_ngx_vk.h>
 
 IFGNvngx* Nvngx_FG::getProvider()
 {
@@ -212,6 +214,16 @@ feature_version Nvngx_FG::extraVersion()
         return {};
 
     return provider->extraVersion();
+}
+
+bool Nvngx_FG::supportsDispatchFlags()
+{
+    auto* provider = getProvider();
+
+    if (!provider)
+        return false;
+
+    return provider->supportsDispatchFlags();
 }
 
 void Nvngx_FG::setDebugView(bool enabled)
@@ -689,9 +701,39 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_EvaluateFeature(VkCommandBuffer InCmdList, con
     Nvngx_FG_Handle* ourHandle = (Nvngx_FG_Handle*) InFeatureHandle;
     std::shared_lock lock(ourHandle->handleMutex);
 
+    // DLSSG's images, for the layout workaround of DLSS Enabler's Vulkan frame generation on RDNA 2/3
+    // (NvngxVkLayouts)
+    static constexpr const char* trackedImages[] = {
+        "DLSSG.Backbuffer",
+        "DLSSG.MVecs",
+        "DLSSG.Depth",
+        "DLSSG.HUDLess",
+        "DLSSG.UI",
+        "DLSSG.UIAlpha",
+        "DLSSG.NoWarp",
+        "DLSSG.BidirectionalDistortionField",
+        "DLSSG.OutputInterpolated",
+        "DLSSG.OutputReal",
+        "DLSSG.OutputDisableInterpolation",
+    };
+
+    for (auto name : trackedImages)
+    {
+        NVSDK_NGX_Resource_VK* resource = nullptr;
+
+        if (InParameters->Get(name, (void**) &resource) == NVSDK_NGX_Result_Success && resource != nullptr &&
+            resource->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW)
+        {
+            NvngxVkLayouts::Track(resource->Resource.ImageViewInfo.Image);
+        }
+    }
+
     // LOG_TRACE("Handle received from the game: {:X}", (uint64_t) InFeatureHandle);
 
-    return provider->VULKAN_EvaluateFeature(InCmdList, ourHandle->nativeHandle, InParameters, InCallback);
+    NvngxVkLayouts::inEvaluate = true;
+    auto result = provider->VULKAN_EvaluateFeature(InCmdList, ourHandle->nativeHandle, InParameters, InCallback);
+    NvngxVkLayouts::inEvaluate = false;
+    return result;
 }
 
 NVSDK_NGX_Result Nvngx_FG::VULKAN_PopulateParameters_Impl(NVSDK_NGX_Parameter* InParameters)
