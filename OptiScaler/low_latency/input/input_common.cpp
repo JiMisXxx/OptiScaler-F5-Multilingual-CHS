@@ -1622,6 +1622,7 @@ void InputCommon::update()
         in.xellCountsShown = native::lowlatency::XellCountsShown();
         in.driverMultipliesCap = native::lowlatency::DriverMultipliesReflexCap();
         in.dlssgFramesToGenerate = ReflexHooks::dlssgFrameCountToGenerate();
+        in.driverReflexVk = activeOutput == LowLatencyMode::Reflex && output_api == API::Vulkan;
         in.outputIsXell = activeOutput == LowLatencyMode::XeLL;
         in.outputIsFrameCap = frameCapOutput;
         in.forceDisabled = forceDisabled;

@@ -369,6 +369,9 @@ struct GameCapInputs
     bool driverMultipliesCap = false;  // DLSS-G behind XeFG's API (XeFGProxy::DriverMultipliesReflexCap)
     bool vkF5Low = false; // F5Low on a native Vulkan swapchain: its shown frames are not known to the driver
     uint8_t dlssgFramesToGenerate = 0; // the game's DLSS FG, seen from its async markers
+    // The output is the driver's own Reflex on a Vulkan device (VK_NV_low_latency2 or NvAPI_Vulkan), also with fakenvapi
+    // as the game's nvapi: the game's DLSS FG presents its frames to the same swapchain, so the driver counts them
+    bool driverReflexVk = false;
     bool outputIsXell = false;         // the output runs XeLL (fakenvapi's choice)
     bool outputIsFrameCap = false;     // the output only waits for the cap (Frame cap only)
     bool forceDisabled = false;        // fakenvapi's Force Disable: Frame cap only stops waiting
@@ -448,7 +451,7 @@ constexpr GameCap CapForGame(const GameCapInputs& in)
     }
     else if (in.xefgOutput && in.xellHoldsCap && !in.xellCountsShown) // XeFG's XeLL counts the game's own frames (XL23)
         fps = native::lowlatency::CapPerRenderedFrame(fps, in.xefgShownPerRendered);
-    else if (in.dlssgFramesToGenerate > 0 && !in.realNvapi && !in.outputIsXell)
+    else if (in.dlssgFramesToGenerate > 0 && !in.realNvapi && !in.outputIsXell && !in.driverReflexVk)
         fps /= (float) (in.dlssgFramesToGenerate + 1);
 
     out.fps = fps;
