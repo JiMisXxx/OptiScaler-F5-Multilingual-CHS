@@ -2230,6 +2230,10 @@ PFN_vkDestroySurfaceKHR VulkanHooks::OriginalDestroySurface()
     return o_vkDestroySurfaceKHR != nullptr ? o_vkDestroySurfaceKHR : &vkDestroySurfaceKHR;
 }
 
+VkDevice VulkanHooks::GameDevice() { return _device; }
+
+VkPhysicalDevice VulkanHooks::GamePhysicalDevice() { return _device != VK_NULL_HANDLE ? _PD : VK_NULL_HANDLE; }
+
 void VulkanHooks::Hook(HMODULE vulkan1)
 {
     if (vulkanModule == nullptr)
