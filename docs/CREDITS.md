@@ -66,6 +66,15 @@ FakeMichau (`de2626f1`, `63463bde`, `760ae412`, `941ce6a1`, `e6a4c3e8`, `db646bc
 `5f69a25d`). The provider lookup, the menu pages and cards, and the hooks onto this fork's NGX, FFX and Streamline layers
 are this fork's own.
 
+## Contributions by @dacampsss (November 2026)
+
+Three features are @dacampsss's (Daltro Augusto) work, merged through take-over PRs that keep their commits and authorship:
+the realtime picture Adjustments of the F5LUT stack ([PR #370](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/370),
+merged as #384), the DLSS preset controls with DLSS w/Dx12
+([PR #369](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/369), merged as #381), and an honest Final Image
+Composition on SDR frames ([PR #371](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/371), merged as #380).
+The integration into this fork's layers, the HDR colour rework of the Adjustments and the review fixes are this fork's own.
+
 ## Inter font
 
 The menu's Modern style uses [Inter](https://github.com/rsms/inter) by Rasmus Andersson and the Inter Project
