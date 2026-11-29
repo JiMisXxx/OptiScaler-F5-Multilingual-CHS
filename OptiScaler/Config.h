@@ -500,6 +500,16 @@ class Config
     CustomOptional<bool> DlssNrPostLutEnabled[kPostLutLayers] { true, true, true, true };
     // The whole stack on/off: off is every layer off, each layer's own setting kept.
     CustomOptional<bool> DlssNrPostLutStackEnabled { true };
+    // Picture adjustments (PR #370, dlssnr/DlssNr_LutCustom.h): one more layer after the files, made from these
+    // controls. 0 is neutral for each; all at 0 is no layer at all. Exposure in EV (-3..+3), the rest -1..+1.
+    CustomOptional<float> DlssNrPostLutExposure { 0.0f };
+    CustomOptional<float> DlssNrPostLutBrightness { 0.0f };
+    CustomOptional<float> DlssNrPostLutGamma { 0.0f };
+    CustomOptional<float> DlssNrPostLutBlacks { 0.0f };
+    CustomOptional<float> DlssNrPostLutWhites { 0.0f };
+    CustomOptional<float> DlssNrPostLutContrast { 0.0f };
+    CustomOptional<float> DlssNrPostLutTemperature { 0.0f };
+    CustomOptional<float> DlssNrPostLutSaturation { 0.0f };
 
     // Whether the model's edit is applied. Off keeps the pass running (so Hold frame works) but shows
     // the clean upscaler frame -- for A/B'ing NR on/off on a frozen frame. Default true.

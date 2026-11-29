@@ -14,7 +14,7 @@
 #include <shaders/dlssnr/DlssNr_Vk.h>
 #include <shaders/dlssnr/DlssNr_LutVk.h>
 #include <dlssnr/DlssNr_Lut.h>
-#include <dlssnr/DlssNr_LutChain.h>
+#include <dlssnr/DlssNr_LutChainAsync.h>
 #include <dlssnr/DlssNr_LutStatus.h>
 #include <shaders/dlssnr/DlssNr_Guides.h>
 #include <shaders/dlssnr/DlssNr_GameScale.h>
@@ -182,8 +182,9 @@ struct VkState
 
     // The post-NR LUT stack (memory/plans/2026-10-31-nr-lut-chain.md): its layers baked into one lattice, and a pass of
     // its own (its own 3D image) so the Inputs LUT's and this one's lattices never replace each other. Graded in place
-    // on the picture NR just wrote. Nothing exists until the stack holds a file.
-    DlssNr_LutChainState postLut;
+    // on the picture NR just wrote. Nothing exists until the stack holds a file or an adjustment. Baked off the render
+    // thread.
+    DlssNr_LutChainAsync postLut;
     std::unique_ptr<DlssNr_LutVk> postLutPass;
 
     // Experimental input styles (DlssNr_InputStyles.h): the model's picture restyled, standing in for the model input and
@@ -924,14 +925,13 @@ static void ApplyPostLutVk(VkCommandBuffer cmdBuffer, VkDevice device, VkPhysica
             g_vk.postLutPass->ReleaseLutImage();
         }
 
-        DlssNr_LutChainEnsure(&g_vk.postLut, {});
+        g_vk.postLut.Ensure({});
         DlssNr::ReportPostLutStatus(status);
         return;
     }
 
     bool graded = false;
-    const bool usable =
-        DlssNr_LutChainEnsure(&g_vk.postLut, entries, DlssNr::FrameDecodeFor(shaderConversion, linearHdr));
+    const bool usable = g_vk.postLut.Ensure(entries, DlssNr::FrameDecodeFor(shaderConversion, linearHdr));
 
     // The game's image after SR can be any format, so the pass writes it through a storage image declared without one,
     // which the device must allow (the resolve that just wrote it needs the same). Our own pre-SR image is RGBA16F.
@@ -964,6 +964,7 @@ static void ApplyPostLutVk(VkCommandBuffer cmdBuffer, VkDevice device, VkPhysica
             constants.DomainMaxB = lut.domainMax[2];
             constants.LutSize = (uint32_t) lut.size;
             constants.LatticeCoord = (uint32_t) lut.latticeCoord;
+            constants.OutputsLight = lut.outputsLight ? 1u : 0u;
             constants.InputEncoding = shaderConversion;
             constants.ColourIsLinearHdr = linearHdr ? 1u : 0u;
             CopyLiveWhitePoint(constants, encode);
@@ -989,6 +990,7 @@ static void ApplyPostLutVk(VkCommandBuffer cmdBuffer, VkDevice device, VkPhysica
     static_assert(std::size(decltype(status.inputs) {}) == DlssNr::kMaxLutChainLayers);
     std::copy(std::begin(chain.inputs), std::end(chain.inputs), status.inputs);
     status.endsIn = chain.endsIn;
+    status.preparing = chain.preparing;
     if (!chain.error.empty())
     {
         status.failedPath = chain.failedLayer >= 0 ? chain.failedPath : std::string();

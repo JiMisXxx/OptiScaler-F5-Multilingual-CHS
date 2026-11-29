@@ -24,11 +24,13 @@
 //   8. A black-and-white look greys saturated highlights (no per-channel ratio keeping them coloured).
 //   9. A brightening look keeps a grey ramp rising (no plateau) and matches the CPU model.
 //  10. Strength 0 is the identity on Linear HDR.
+//  11. OutputsLight 1 (the picture adjustments on Linear HDR): a lattice of light, looked up and written as light.
+//  12. With OutputsLight 0 the pass is the release shader bit for bit (third argument, optional).
 //
 // Build: cl /nologo /std:c++20 /EHsc /W3 tests\nr_lut_white_point_shader_smoke.cpp d3d11.lib d3dcompiler.lib
 // Reference: git show 7364a7f8:OptiScaler/shaders/dlssnr/precompile/dlssnr_lut.hlsl > precompile\dlssnr_lut_ref.hlsl
 //            (next to dlssnr_pq.hlsli and dlssnr_replace_curve.hlsli, which it includes)
-// Run:   nr_lut_white_point_shader_smoke.exe <dlssnr_lut.hlsl> <its reference>
+// Run:   nr_lut_white_point_shader_smoke.exe <dlssnr_lut.hlsl> <its reference> [<release dlssnr_lut.hlsl>]
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
@@ -275,7 +277,7 @@ static DlssNrLutConstants Base(uint32_t encoding, bool linearHdr, float white)
 int wmain(int argc, wchar_t** argv)
 try
 {
-    if (argc != 3) throw std::runtime_error("Pass dlssnr_lut.hlsl and its reference");
+    if (argc != 3 && argc != 4) throw std::runtime_error("Pass dlssnr_lut.hlsl, its reference [and the release's]");
     Gpu gpu;
     const auto shader = gpu.Compile(argv[1]);
     const auto reference = gpu.Compile(argv[2]);
@@ -533,6 +535,74 @@ try
         expect(off < 1e-4f, "strength 0 changes a Linear HDR picture at white " + std::to_string(white));
     }
 
+    // 11. OutputsLight (the picture adjustments on Linear HDR, DlssNr_LutCustom.h): the lattice is looked up per channel
+    //     at LatticeFromLight of the light and holds light in that coordinate, written back as light (no display value,
+    //     no guard), exactly as DlssNr_LutFile.h SampleLatticeOfLight; ignored on a PQ frame.
+    for (float white : { 1.0f, 18.5f })
+    {
+        auto c = Base(0, true, white);
+        c.OutputsLight = 1u;
+        const auto got = gpu.Run(shader.Get(), linear, c, 0.0f, gpu.brightLutSrv.Get());
+        float off = 0.0f;
+        for (int i = 0; i < N; ++i)
+        {
+            const float in[3] = { linear[i].r, linear[i].g, linear[i].b };
+            float want[3];
+            for (int ch = 0; ch < 3; ++ch)
+            {
+                // the bright cube depends on each channel alone: a 1D interpolation of its kLut samples
+                const float p = DlssNr::LatticeFromLight(std::max(in[ch], 0.0f) / white) * (kLut - 1);
+                const int i0 = std::min((int) p, kLut - 2);
+                const float f = p - (float) i0;
+                const float a = std::min(1.6f * i0 / float(kLut - 1), 1.0f);
+                const float b = std::min(1.6f * (i0 + 1) / float(kLut - 1), 1.0f);
+                want[ch] = DlssNr::LightFromLattice(a + (b - a) * f) * white;
+            }
+            const float scale = std::max({ want[0], want[1], want[2], 1e-3f * white });
+            off = std::max({ off, std::abs(got[i].r - want[0]) / scale, std::abs(got[i].g - want[1]) / scale,
+                             std::abs(got[i].b - want[2]) / scale });
+            expect(got[i].a == linear[i].a, "a lattice of light changed alpha");
+        }
+        std::printf("lattice of light at white %g: worst error vs SampleLatticeOfLight %.2e\n", white, off);
+        expect(off < 1e-3f, "a lattice of light does not grade as the CPU at white " + std::to_string(white));
+    }
+    {
+        // PQ frames ignore the flag (the adjustments' lattice for them holds display values)
+        auto on = Base(4, true, 1.0f);
+        on.OutputsLight = 1u;
+        expect(SameBits(gpu.Run(shader.Get(), pq, on, 0.0f), gpu.Run(shader.Get(), pq, Base(4, true, 1.0f), 0.0f)),
+               "OutputsLight changes a PQ frame");
+    }
+
+    // 12. With OutputsLight 0 the pass is the release shader bit for bit (optional third argument: the release's
+    //     dlssnr_lut.hlsl), for every look, encoding and lattice layout: a stack of files grades exactly as before.
+    if (argc > 3)
+    {
+        const auto release = gpu.Compile(argv[3]);
+        int compared = 0;
+        bool same = true;
+        ID3D11ShaderResourceView* looks[] = { gpu.lutSrv.Get(), gpu.whiteLutSrv.Get(), gpu.bwLutSrv.Get(),
+                                              gpu.brightLutSrv.Get() };
+        for (ID3D11ShaderResourceView* look : looks)
+            for (int mode = 0; mode < 6; ++mode)
+            {
+                const std::array<Pixel, N>& in = mode < 2 ? linear : mode < 4 ? display : pq;
+                auto c = mode == 0   ? Base(0, true, 1.0f)
+                         : mode == 1 ? Base(0, true, 18.5f)
+                         : mode == 2 ? Base(0, false, 1.0f)
+                         : mode == 3 ? Base(3, false, 1.0f)
+                         : mode == 4 ? Base(4, true, 1.0f)
+                                     : Base(0, true, 2.0f);
+                if (mode == 5)
+                    c.LatticeCoord = 1u;
+                c.Strength = look == looks[3] ? 0.7f : 1.0f;
+                same = same && SameBits(gpu.Run(shader.Get(), in, c, 0.0f, look), gpu.Run(release.Get(), in, c, 0.0f, look));
+                ++compared;
+            }
+        std::printf("guard on vs the release shader: %d runs, bit-identical %s\n", compared, same ? "yes" : "NO");
+        expect(same, "with OutputsLight 0 the pass differs from the release shader");
+    }
+
     // 6. The shipped D3D11 bytecode against this compile, with the chain step's constants.
     {
         ComPtr<ID3D11ComputeShader> shipped;
@@ -554,6 +624,11 @@ try
                "shipped D3D11 shader differs with the game's exposure");
         expect(SameBits(gpu.Run(shipped.Get(), linear, hdrLog, 0.0f), gpu.Run(shader.Get(), linear, hdrLog, 0.0f)),
                "shipped D3D11 shader differs on the log-spaced lattice");
+        auto hdrGuardOff = Base(0, true, 1.0f);
+        hdrGuardOff.OutputsLight = 1u; // a lattice of light
+        expect(SameBits(gpu.Run(shipped.Get(), linear, hdrGuardOff, 0.0f),
+                        gpu.Run(shader.Get(), linear, hdrGuardOff, 0.0f)),
+               "shipped D3D11 shader differs on a lattice of light");
         // The chain's white point with the game's exposure: PreExposure 2 / exposure 0.5 = 4.
         expect(Worst(gpu.Run(shipped.Get(), linear, hdrExposure, 0.5f),
                      gpu.Run(shader.Get(), linear, Base(0, true, 4.0f), 0.0f)) < 1e-5f,

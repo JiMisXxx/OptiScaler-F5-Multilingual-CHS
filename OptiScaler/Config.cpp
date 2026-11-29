@@ -9,6 +9,7 @@
 #include "nvapi/fakenvapi.h"
 #include <hooks/Streamline_Hooks.h>
 #include <misc/IdentifyGpu.h>
+#include <dlssnr/DlssNr_LutCustom.h>
 #include <dlssnr/DlssNr_LutSpaces.h>
 #include <dlssnr/DlssNr_WeightsRules.h>
 #include <shaders/dlssnr/DlssNr_ProxyCurve.h>
@@ -1502,6 +1503,30 @@ void Config::ReadDlssNr()
                                            : 1.0f;
     }
     DlssNrPostLutStackEnabled.set_from_config(readBool("DlssNr", "PostLutStackEnabled"));
+    DlssNrPostLutExposure.set_from_config(readFloat("DlssNr", "PostLutExposure"));
+    DlssNrPostLutBrightness.set_from_config(readFloat("DlssNr", "PostLutBrightness"));
+    DlssNrPostLutGamma.set_from_config(readFloat("DlssNr", "PostLutGamma"));
+    DlssNrPostLutBlacks.set_from_config(readFloat("DlssNr", "PostLutBlacks"));
+    DlssNrPostLutWhites.set_from_config(readFloat("DlssNr", "PostLutWhites"));
+    DlssNrPostLutContrast.set_from_config(readFloat("DlssNr", "PostLutContrast"));
+    DlssNrPostLutTemperature.set_from_config(readFloat("DlssNr", "PostLutTemperature"));
+    DlssNrPostLutSaturation.set_from_config(readFloat("DlssNr", "PostLutSaturation"));
+    {
+        // Out of range clamps, a value that is not a number is neutral (the menu's sliders hold the same ranges)
+        const auto clampAdjust = [](CustomOptional<float>& opt, float limit)
+        {
+            if (opt.has_value())
+                opt = std::isfinite(opt.value()) ? std::clamp(opt.value(), -limit, limit) : 0.0f;
+        };
+        clampAdjust(DlssNrPostLutExposure, DlssNr::kAdjustExposureMax);
+        clampAdjust(DlssNrPostLutBrightness, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutGamma, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutBlacks, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutWhites, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutContrast, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutTemperature, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutSaturation, DlssNr::kAdjustControlMax);
+    }
     DlssNrApplyModel.set_from_config(readBool("DlssNr", "ApplyModel"));
     DlssNrHoldFrame.set_from_config(readBool("DlssNr", "HoldFrame"));
 }
@@ -1797,6 +1822,14 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "PostLutEnabled3", GetBoolValue(c.DlssNrPostLutEnabled[2].value_for_config()).c_str());
     out.SetValue("DlssNr", "PostLutEnabled4", GetBoolValue(c.DlssNrPostLutEnabled[3].value_for_config()).c_str());
     out.SetValue("DlssNr", "PostLutStackEnabled", GetBoolValue(c.DlssNrPostLutStackEnabled.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutExposure", GetFloatValue(c.DlssNrPostLutExposure.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutBrightness", GetFloatValue(c.DlssNrPostLutBrightness.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutGamma", GetFloatValue(c.DlssNrPostLutGamma.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutBlacks", GetFloatValue(c.DlssNrPostLutBlacks.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutWhites", GetFloatValue(c.DlssNrPostLutWhites.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutContrast", GetFloatValue(c.DlssNrPostLutContrast.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutTemperature", GetFloatValue(c.DlssNrPostLutTemperature.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutSaturation", GetFloatValue(c.DlssNrPostLutSaturation.value_for_config()).c_str());
     out.SetValue("DlssNr", "ApplyModel", GetBoolValue(c.DlssNrApplyModel.value_for_config()).c_str());
     out.SetValue("DlssNr", "HoldFrame", GetBoolValue(c.DlssNrHoldFrame.value_for_config()).c_str());
 }
@@ -2093,6 +2126,14 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("PostLutEnabled3", DlssNrPostLutEnabled[2]),
         NR_PROFILE_FIELD("PostLutEnabled4", DlssNrPostLutEnabled[3]),
         NR_PROFILE_FIELD("PostLutStackEnabled", DlssNrPostLutStackEnabled),
+        NR_PROFILE_FIELD("PostLutExposure", DlssNrPostLutExposure),
+        NR_PROFILE_FIELD("PostLutBrightness", DlssNrPostLutBrightness),
+        NR_PROFILE_FIELD("PostLutGamma", DlssNrPostLutGamma),
+        NR_PROFILE_FIELD("PostLutBlacks", DlssNrPostLutBlacks),
+        NR_PROFILE_FIELD("PostLutWhites", DlssNrPostLutWhites),
+        NR_PROFILE_FIELD("PostLutContrast", DlssNrPostLutContrast),
+        NR_PROFILE_FIELD("PostLutTemperature", DlssNrPostLutTemperature),
+        NR_PROFILE_FIELD("PostLutSaturation", DlssNrPostLutSaturation),
         NR_PROFILE_FIELD("WhitePointSource", DlssNrWhitePointSource),
         NR_PROFILE_FIELD("GameExposureScale", DlssNrGameExposureScale),
         NR_PROFILE_FIELD("WhitePointTrim", DlssNrWhitePointTrim),

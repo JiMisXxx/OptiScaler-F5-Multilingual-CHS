@@ -43,12 +43,16 @@ struct alignas(256) DlssNrLutConstants
     uint32_t ExposureTrimAnchorCount;
     float ExposureTrimAnchors[16]; // key, trim pairs, as DlssNrConstants' ExposureTrimAnchorExposure0..Trim7
     uint32_t LatticeCoord; // DlssNr::Lut3D::latticeCoord: 0 even over display 0..1, 1 log-spaced Linear HDR light
+    // DlssNr::Lut3D::outputsLight: 1 = the lattice holds Linear HDR light (the picture adjustments), written as it is
+    // with no near-white guard. 0, what a zero-initialised block holds, is the pass as it always was.
+    uint32_t OutputsLight;
 };
 static_assert(sizeof(DlssNrLutConstants) == 256);
 // The HLSL Params cbuffer reads these by position; the live white point block must sit where dlssnr_lut.hlsl puts it.
 static_assert(offsetof(DlssNrLutConstants, Trim) == 48);
 static_assert(offsetof(DlssNrLutConstants, ExposureTrimAnchors) == 80);
 static_assert(offsetof(DlssNrLutConstants, LatticeCoord) == 144);
+static_assert(offsetof(DlssNrLutConstants, OutputsLight) == 148);
 
 // The encode's white point fields into the LUT pass's constants. Templated on the encode's constants type
 // (DlssNrConstants) so this header stays free of it; its anchor table is eight key/trim float pairs in order.

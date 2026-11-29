@@ -4,10 +4,11 @@
 // LUT stack ([DlssNr] PostLutFile1-4) graded on the upscaler's output while NR is not grading it. NR's own stage grades
 // right after NR instead (DlssNr_Dx12 / DlssNrFeature_Vk), and the two never both grade a frame: this step stands aside
 // while NR is on and has graded in the last quarter second. The CPU half, shared by the D3D12, D3D11 and Vulkan steps:
-// the bake (DlssNr_LutChain.h, the same as NR's) and the menu's status.
+// the bake (DlssNr_LutChain.h, the same as NR's, made off the render thread by DlssNr_LutChainAsync.h) and the
+// menu's status.
 
 #include <Config.h>
-#include <dlssnr/DlssNr_LutChain.h>
+#include <dlssnr/DlssNr_LutChainAsync.h>
 #include <dlssnr/DlssNr_LutStatus.h>
 #include <shaders/dlssnr/DlssNr_LutConstants.h>
 
@@ -26,7 +27,7 @@ class F5Lut_Common
     static bool NrGradesTheStack();
 
   protected:
-    DlssNr_LutChainState _chain;
+    DlssNr_LutChainAsync _chain;
 
     // Whether the step runs this frame. CPU only, called while the chain is built, so a step that is in the chain
     // always has a lattice to grade with. False with an empty stack (the API step then lets go of its texture), while
@@ -41,15 +42,14 @@ class F5Lut_Common
         if (!wanted)
         {
             if (_chain.wanted)
-                DlssNr_LutChainEnsure(&_chain, {});
+                _chain.Ensure({});
             return false;
         }
 
         if (NrGradesTheStack())
             return false;
 
-        if (DlssNr_LutChainEnsure(&_chain, entries,
-                                  linearHdr ? DlssNr::FrameDecode::LinearHdr : DlssNr::FrameDecode::Srgb))
+        if (_chain.Ensure(entries, linearHdr ? DlssNr::FrameDecode::LinearHdr : DlssNr::FrameDecode::Srgb))
             return true;
 
         Report(false);
@@ -75,6 +75,7 @@ class F5Lut_Common
         constants.DomainMaxB = lut.domainMax[2];
         constants.LutSize = (uint32_t) lut.size;
         constants.LatticeCoord = (uint32_t) lut.latticeCoord;
+        constants.OutputsLight = lut.outputsLight ? 1u : 0u;
         constants.InputEncoding = 0u;
         constants.ColourIsLinearHdr = linearHdr ? 1u : 0u;
         constants.Trim = 1.0f;
@@ -103,6 +104,7 @@ class F5Lut_Common
         static_assert(std::size(decltype(status.inputs) {}) == DlssNr::kMaxLutChainLayers);
         std::copy(std::begin(_chain.inputs), std::end(_chain.inputs), status.inputs);
         status.endsIn = _chain.endsIn;
+        status.preparing = _chain.preparing;
         if (!_chain.error.empty())
         {
             status.failedPath = _chain.failedLayer >= 0 ? _chain.failedPath : std::string();

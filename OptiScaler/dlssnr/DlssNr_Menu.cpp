@@ -55,6 +55,7 @@
 #include "DlssNr_TierPlacement.h"
 #include "DlssNr_LutStatus.h"
 #include "DlssNr_LutChain.h"
+#include "DlssNr_LutCustom.h"
 #include "DlssNrDetailReuseHost.h"
 
 #include <string>
@@ -4287,7 +4288,7 @@ static void RenderPostLutSection(Config* config)
         // Each stage reports every frame it runs, so a report older than a second means neither ran (NR off and no
         // OptiScaler upscaler, or a frame NR did not compose).
         const bool current = status.seen && GetTickCount64() - status.reportedMs < 1000;
-        if (layers.empty())
+        if (layers.empty() && DlssNr::IsNeutralCustomLut(DlssNr::PostLutAdjustments(*config)))
             ImGui::TextWrapped("No LUT loaded.");
         else if (!stackOn)
             ImGui::TextWrapped("Switched off.");
@@ -4295,6 +4296,8 @@ static void RenderPostLutSection(Config* config)
             ImGui::TextWrapped("Not applied: needs Neural Rendering or an OptiScaler upscaler.");
         else if (!status.wanted)
             ImGui::TextWrapped("Waiting for a frame.");
+        else if (!status.loaded && status.preparing)
+            ImGui::TextWrapped("Preparing the LUTs...");
         else if (status.loaded)
         {
             ImGui::TextWrapped("Loaded: %s", status.chain.c_str());
@@ -4305,7 +4308,7 @@ static void RenderPostLutSection(Config* config)
             ImGui::TextWrapped("Not applied.");
 
         // The backend's reason (a mode or device that does not run it), or how it runs in this mode.
-        if (stackOn && !layers.empty() && status.wanted && !status.note.empty())
+        if (stackOn && status.wanted && !status.note.empty())
             ImGui::TextWrapped("%s", status.note.c_str());
         ImGui::PopStyleColor();
 
@@ -6088,11 +6091,81 @@ void UpdateMultiViewHint(Config* config)
                                 views.count });
 }
 
+// The picture adjustments (PR #370): eight controls baked into one more layer after the LUT files
+// (DlssNr_LutCustom.h). Live, as the LUT strengths are; all at 0 is no layer.
+static void RenderPostAdjustSection(Config* config)
+{
+    struct Control
+    {
+        const char* label;
+        CustomOptional<float>* opt;
+        float limit;
+        const char* format;
+        const char* tip;
+    };
+    const Control controls[] = {
+        { "Exposure##postadjust", &config->DlssNrPostLutExposure, DlssNr::kAdjustExposureMax, "%+.2f EV",
+          "Brighter or darker overall, in stops: +1 doubles the light, highlights included. On an SDR picture what "
+          "goes past white turns white; an HDR picture keeps its brighter highlights apart." },
+        { "Contrast##postadjust", &config->DlssNrPostLutContrast, DlssNr::kAdjustControlMax, "%+.2f",
+          "More or less contrast around mid grey. Black and white stay where they are; on HDR, highlights above "
+          "paper white are left alone." },
+        { "Gamma##postadjust", &config->DlssNrPostLutGamma, DlssNr::kAdjustControlMax, "%+.2f",
+          "Brighter (+) or darker (-) midtones. Black and white stay where they are." },
+        { "Blacks##postadjust", &config->DlssNrPostLutBlacks, DlssNr::kAdjustControlMax, "%+.2f",
+          "Lifts (+) or deepens (-) the dark tones. Pure black stays black." },
+        { "Whites##postadjust", &config->DlssNrPostLutWhites, DlssNr::kAdjustControlMax, "%+.2f",
+          "Brightens (+) or dims (-) the bright tones. The brightest white stays where it is." },
+        { "Brightness##postadjust", &config->DlssNrPostLutBrightness, DlssNr::kAdjustControlMax, "%+.2f",
+          "Raises (+) or lowers (-) the black level, like a TV's brightness. White stays where it is; lowered, the "
+          "darkest shadows turn black." },
+        { "Temperature##postadjust", &config->DlssNrPostLutTemperature, DlssNr::kAdjustControlMax, "%+.2f",
+          "Warmer (+, more orange) or cooler (-, more blue) white balance. Mid tones keep their brightness; the "
+          "brightest whites of an SDR picture get a little dimmer, as they cannot go above white." },
+        { "Saturation##postadjust", &config->DlssNrPostLutSaturation, DlssNr::kAdjustControlMax, "%+.2f",
+          "More (+) or less (-) colour; -1 is black and white. Colours keep their hue." },
+    };
+
+    const bool stackOn = config->DlssNrPostLutStackEnabled.value_or_default();
+    if (!stackOn)
+        ImGui::TextDisabled("Switched off with Enable LUTs on the LUT stack card.");
+    ImGui::BeginDisabled(!stackOn);
+
+    for (const Control& c : controls)
+    {
+        float value = c.opt->value_or_default();
+        if (ImGui::SliderFloat(c.label, &value, -c.limit, c.limit, c.format, ImGuiSliderFlags_AlwaysClamp))
+            *c.opt = std::clamp(value, -c.limit, c.limit);
+        ImGui::SameLine();
+        const std::string reset = std::string("Reset##reset") + c.label;
+        if (ImGui::SmallButton(reset.c_str()))
+            *c.opt = 0.0f;
+        HelpMarker(c.tip);
+    }
+
+    if (ImGui::SmallButton("Reset all##postadjust"))
+        for (const Control& c : controls)
+            *c.opt = 0.0f;
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    HelpMarker(
+        "Quick picture adjustments, applied after the LUTs above as one more layer (also with no LUT loaded), "
+        "so they run wherever the LUT stack runs: with Neural Rendering on, on the picture it returns; with it "
+        "off, on the OptiScaler upscaler's output. At 0 a control does nothing, and with all at 0 nothing "
+        "extra runs. Enable LUTs on the LUT stack card switches them off and on together with the LUTs.\n"
+        "On HDR pictures Contrast, Gamma, Blacks, Whites and Brightness shape the picture up to the game's paper "
+        "white and leave brighter highlights alone; Exposure moves those too. On HDR10 (PQ) pictures the "
+        "adjustments, like the LUTs, reach up to paper white; anything brighter is graded as paper white.");
+}
+
 void RenderF5LutCard(Config* config, float menuResScale)
 {
     // Its own page, so the card starts open.
     if (NrCard card("LUT stack##f5lut", menuResScale); card.IsOpen())
         RenderPostLutSection(config);
+
+    if (NrCard card("Adjustments##f5lutadjust", menuResScale); card.IsOpen())
+        RenderPostAdjustSection(config);
 }
 
 void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
