@@ -13,6 +13,7 @@
 
 #include <set>
 #include <deque>
+#include <algorithm>
 #include <mutex>
 #include <atomic>
 #include <sl_dlss_g.h>
@@ -221,6 +222,7 @@ class State
     bool gameFsrFgSeen = false;
 
     ankerl::unordered_dense::map<void*, CapturedHudlessInfo> capturedHudlesses;
+    std::mutex capturedHudlessesMutex; // Changes and the menu, lookups also rely on the hudfix check lock
     bool clearCapturedHudlesses = false;
 
     // NVNGX init parameters
@@ -228,8 +230,6 @@ class State
     std::wstring NVNGX_ApplicationDataPath;
     std::string NVNGX_ProjectId;
     NVSDK_NGX_Version NVNGX_Version {};
-    const NVSDK_NGX_FeatureCommonInfo* NVNGX_FeatureInfo = nullptr;
-    std::vector<std::wstring> NVNGX_FeatureInfo_Paths;
     NVSDK_NGX_LoggingInfo NVNGX_Logger { nullptr, NVSDK_NGX_LOGGING_LEVEL_OFF, false };
     NVSDK_NGX_EngineType NVNGX_Engine = NVSDK_NGX_ENGINE_TYPE_CUSTOM;
     std::string NVNGX_EngineVersion;
@@ -362,6 +362,11 @@ class State
     // Spoofing
     // For DXVK, it calls DXGI which cause softlock
     bool skipDxgiLoadChecks = false;
+    // The same for this thread only (ScopedSkipDxgiLoadChecksThisThread), for background work: the global flag above is
+    // saved and restored without locks by the game's threads, so a background thread must not touch it
+    static inline thread_local int skipDxgiLoadChecksThisThread = 0;
+
+    bool SkipDxgiLoadChecks() const { return skipDxgiLoadChecks || skipDxgiLoadChecksThisThread > 0; }
     bool skipParentWrapping = false;
 
     // quirks
@@ -426,12 +431,15 @@ class State
     float screenHeight = 450.0;
     bool realExclusiveFullscreen = false;
     bool SCExclusiveFullscreen = false;
+    // Requested by the swapchain being created, applied when it gets the FG swapchain
+    bool SCExclusiveFullscreenRequested = false;
     bool SCAllowTearing = false;
     UINT SCLastFlags = 0;
 
     // HDR
     OutputColorSpace outputColorSpace {};
     bool hdrOutputActive = false;
+    bool menuTargetSrgb = false;
 
     std::optional<ApiUpscalerInput> setInputApiName;
     ApiUpscalerInput currentInputApiName;
@@ -462,8 +470,70 @@ class State
     VkDevice currentVkDevice = nullptr;
     DXGI_SWAP_CHAIN_DESC currentSwapchainDesc {};
 
-    std::vector<ID3D12Device*> d3d12Devices;
-    std::vector<ID3D11Device*> d3d11Devices;
+    // D3D12 devices that are alive: added at creation, removed when the last reference goes (hkD3D12DeviceRelease).
+    // Devices are created and destroyed on any thread, so every access goes through these helpers.
+    void AddD3D12Device(ID3D12Device* device)
+    {
+        std::lock_guard<std::mutex> lock(_d3d12DevicesMutex);
+        _d3d12Devices.push_back(device);
+    }
+
+    void RemoveD3D12Device(ID3D12Device* device)
+    {
+        std::lock_guard<std::mutex> lock(_d3d12DevicesMutex);
+        _d3d12Devices.erase(std::remove(_d3d12Devices.begin(), _d3d12Devices.end(), device), _d3d12Devices.end());
+    }
+
+    bool HasD3D12Devices()
+    {
+        std::lock_guard<std::mutex> lock(_d3d12DevicesMutex);
+        return !_d3d12Devices.empty();
+    }
+
+    bool ContainsD3D12Device(const void* device)
+    {
+        std::lock_guard<std::mutex> lock(_d3d12DevicesMutex);
+        return std::find(_d3d12Devices.begin(), _d3d12Devices.end(), device) != _d3d12Devices.end();
+    }
+
+    // The most recently created live device, or nullptr
+    ID3D12Device* LastD3D12Device()
+    {
+        std::lock_guard<std::mutex> lock(_d3d12DevicesMutex);
+        return _d3d12Devices.empty() ? nullptr : _d3d12Devices.back();
+    }
+
+    // The game's D3D11 devices: added at creation, removed when the last reference goes (hkD3D11DeviceRelease)
+    void AddD3D11Device(ID3D11Device* device)
+    {
+        std::lock_guard<std::mutex> lock(_d3d11DevicesMutex);
+        _d3d11Devices.push_back(device);
+    }
+
+    void RemoveD3D11Device(IUnknown* device)
+    {
+        std::lock_guard<std::mutex> lock(_d3d11DevicesMutex);
+        _d3d11Devices.erase(std::remove(_d3d11Devices.begin(), _d3d11Devices.end(), device), _d3d11Devices.end());
+    }
+
+    bool IsD3D11Device(IUnknown* device)
+    {
+        std::lock_guard<std::mutex> lock(_d3d11DevicesMutex);
+        return std::find(_d3d11Devices.begin(), _d3d11Devices.end(), device) != _d3d11Devices.end();
+    }
+
+    // The most recently created live device, or nullptr
+    ID3D11Device* LastD3D11Device()
+    {
+        std::lock_guard<std::mutex> lock(_d3d11DevicesMutex);
+        return _d3d11Devices.empty() ? nullptr : _d3d11Devices.back();
+    }
+
+    // use the helpers above, not these
+    std::mutex _d3d12DevicesMutex;
+    std::vector<ID3D12Device*> _d3d12Devices;
+    std::mutex _d3d11DevicesMutex;
+    std::vector<ID3D11Device*> _d3d11Devices;
 
     // The FG output of whichever API the game uses
     IFGFeature* CurrentFG() const
@@ -529,7 +599,7 @@ class State
         if (_serveOwner == 0 || _serveOwner == owner)
         {
             _serveOriginal = false;
-            _skipOwner = 0;
+            _serveOwner = 0;
         }
     };
 
@@ -539,7 +609,7 @@ class State
         if (_serveOwner == 0 || _serveOwner == owner)
         {
             _serveOriginal = true;
-            _skipOwner = owner;
+            _serveOwner = owner;
         }
     };
 
@@ -613,6 +683,16 @@ class ScopedSkipDxgiLoadChecks
     }
 
     ~ScopedSkipDxgiLoadChecks() { State::Instance().skipDxgiLoadChecks = previousState; }
+};
+
+// ScopedSkipDxgiLoadChecks for the calling thread only (a worker thread: see State::skipDxgiLoadChecksThisThread)
+class ScopedSkipDxgiLoadChecksThisThread
+{
+  public:
+    ScopedSkipDxgiLoadChecksThisThread() { ++State::skipDxgiLoadChecksThisThread; }
+    ~ScopedSkipDxgiLoadChecksThisThread() { --State::skipDxgiLoadChecksThisThread; }
+    ScopedSkipDxgiLoadChecksThisThread(const ScopedSkipDxgiLoadChecksThisThread&) = delete;
+    ScopedSkipDxgiLoadChecksThisThread& operator=(const ScopedSkipDxgiLoadChecksThisThread&) = delete;
 };
 
 class ScopedSkipParentWrapping

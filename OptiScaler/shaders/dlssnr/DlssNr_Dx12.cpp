@@ -30,6 +30,7 @@
 #include <dlssnr/DlssNr_ExposureScan.h>
 
 #include "DlssNr_Dx12.h"
+#include "DlssNr_CrossQueueGate.h"
 #include "DlssNr_SurfaceFormats.h"
 #include "DlssNr_ActiveColor.h"
 #include "DlssNr_Views.h"
@@ -52,6 +53,7 @@
 #include "DlssNr_ExposureFoundBlend.h"
 #include "DlssNr_ExposureMeter.h"
 #include "DlssNr_FinishedReady.h"
+#include <dlssnr/DlssNr_OpticalMotion.h>
 #include <native/NativeLowLatencyRule.h>
 #include <dlssnr/DlssNr_StreamlinePicture.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
@@ -274,6 +276,12 @@ struct NrState
     bool isPort = false;
     void* feature = nullptr;
     bool superiorMainOnlyGains = false; // actual selected NR runtime, cached at feature creation
+    // How Superior Scaling resolves, for the composition log line and its menu line (DlssNr_Dx12::Dispatch), held
+    // over ResolveHold::kFrames frames; and the private DLSS preset that runs (the runtime's default when it lacks the
+    // chosen one)
+    DlssNr::SuperiorScaling::ResolveHold superiorResolveHold;
+    DlssNr::SuperiorScaling::Resolve superiorResolve = DlssNr::SuperiorScaling::Resolve::None;
+    unsigned superiorPreset = 0;
     bool featurePendingSubmission = false;
     unsigned long long featureCreateEpoch = 0;
 
@@ -1008,6 +1016,11 @@ struct NrRetired
     // everything parked in one Dispatch; null when the command list hooks were not on (the item waits for
     // kStuckFrames).
     std::shared_ptr<std::atomic_bool> gpuDone;
+    // A resize shader (filter change, view reset, Compress screen edges going off): its PSO, root signature,
+    // descriptor heaps and constant buffer are bound by lists still in flight, so it waits like a texture. Deleting
+    // it on the spot reset the GPU when the NR downscaler was changed in the menu (2026-11-22, NBA 2K27).
+    OS_Dx12* scaler = nullptr;
+    SGSR1_Dx12* sgsr1 = nullptr;
 };
 
 // When they are freed: DlssNr_Retire.h.
@@ -1101,6 +1114,21 @@ void ParkNrFeature(void*& feature, void (*releaseFn)(void*) = nullptr,
     ParkNr(r);
 }
 
+// A resize shader the frame may still be using on the GPU: parked like a texture (NrRetired::scaler).
+template <typename Shader> void ParkNrShader(Shader*& shader)
+{
+    if (shader == nullptr)
+        return;
+
+    NrRetired r;
+    if constexpr (std::is_same_v<Shader, OS_Dx12>)
+        r.scaler = shader;
+    else
+        r.sgsr1 = shader;
+    shader = nullptr;
+    ParkNr(r);
+}
+
 void ParkNrResource(ID3D12Resource*& res)
 {
     if (res == nullptr)
@@ -1161,6 +1189,9 @@ void FreeNrRetiredNow(const NrRetired& r)
 
     if (r.resource != nullptr)
         r.resource->Release();
+
+    delete r.scaler;
+    delete r.sgsr1;
 }
 
 void FreeNrRetired(const NrRetired& r, bool gpuConfirmed)
@@ -1171,7 +1202,9 @@ void FreeNrRetired(const NrRetired& r, bool gpuConfirmed)
     {
         said = true;
         LOG_WARN("DLSS-NR: a parked {} was freed by time, its command lists were never reported finished",
-                 r.feature != nullptr ? "model" : "texture");
+                 r.feature != nullptr    ? "model"
+                 : r.resource != nullptr ? "texture"
+                                         : "resize shader");
     }
 
     FreeNrRetiredNow(r);
@@ -2632,13 +2665,10 @@ void ParkLoadedView()
            &g_nr.activeColorSpare, &g_nr.lutScratchSpare })
         ParkNrResource(*r);
 
-    // The scalers are deleted on the spot wherever this module drops them (a filter change); the same here.
-    delete g_nr.superUp;
-    g_nr.superUp = nullptr;
-    delete g_nr.superDown;
-    g_nr.superDown = nullptr;
-    delete g_nr.sgsr1UpAnswer;
-    g_nr.sgsr1UpAnswer = nullptr;
+    // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
+    ParkNrShader(g_nr.superUp);
+    ParkNrShader(g_nr.superDown);
+    ParkNrShader(g_nr.sgsr1UpAnswer);
 
     EdgeCompression::Release();
     EdgeCompression::ReleaseDown();
@@ -3235,6 +3265,7 @@ bool DlssNr_Dx12::DispatchLutWith(ID3D12GraphicsCommandList* InCmdList, ID3D12Re
     constants.DomainMaxB = Lut.domainMax[2];
     constants.LutSize = (uint32_t) Lut.size;
     constants.LatticeCoord = (uint32_t) Lut.latticeCoord;
+    constants.OutputsLight = Lut.outputsLight ? 1u : 0u;
     constants.InputEncoding = InputEncoding;
     constants.ColourIsLinearHdr = ColourIsLinearHdr ? 1u : 0u;
     CopyLiveWhitePoint(constants, White);
@@ -3262,7 +3293,7 @@ bool DlssNr_Dx12::DispatchPostLut(ID3D12GraphicsCommandList* InCmdList, ID3D12Re
                                   uint32_t InputEncoding, bool ColourIsLinearHdr, const DlssNrConstants& White,
                                   ID3D12Resource* ExposureTex, const std::vector<DlssNr::ChainEntry>& Entries)
 {
-    if (!DlssNr_LutChainEnsure(&_postLut, Entries, DlssNr::FrameDecodeFor(InputEncoding, ColourIsLinearHdr)))
+    if (!_postLut.Ensure(Entries, DlssNr::FrameDecodeFor(InputEncoding, ColourIsLinearHdr)))
         return false;
 
     if (InCmdList == nullptr || _device == nullptr || InSource == nullptr || OutTarget == nullptr || Width == 0 ||
@@ -3286,7 +3317,7 @@ void DlssNr_Dx12::ReleasePostLut()
         ParkNrResource(_postLutTexture);
     _postLutTextureSize = 0;
     _postLutTextureKey.clear();
-    DlssNr_LutChainEnsure(&_postLut, {});
+    _postLut.Ensure({});
 }
 
 bool DlssNr_Dx12::DispatchDetailStats(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
@@ -4139,10 +4170,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         superiorPacked = false;
     }
     // [DlssNr] SuperiorAtNative: the private DLSS at 100% and above. Above 100% it works at native, on the pair after
-    // the supersample down-leg, while NR itself keeps its supersampled raster and its ordinary guides.
+    // the supersample down-leg, while NR itself keeps its supersampled raster and its ordinary guides. With Compress
+    // screen edges that pair is the unpacked one compression's own down-leg averages to native (pairDownOk below);
+    // the private DLSS's guides are then matched from the game's, as without compression.
     const bool superiorAtNative =
         superior && DlssNr::SuperiorScaling::StabilizeAtNative(
                         cfg.DlssNrSuperiorAtNative.value_or_default(), workScale, spatial,
+                        DlssNr::SuperiorScaling::StabilizeSupersampled(true, width, height, workWidth, workHeight),
                         cfg.DlssNrSuperiorScalingPreset.value_or_default(), superiorState.srUnavailable);
     const bool superiorSupersample =
         DlssNr::SuperiorScaling::StabilizeSupersampled(superiorAtNative, width, height, workWidth, workHeight);
@@ -5579,8 +5613,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             const Scaler nrScaler = cfg.DlssNrScalingDownscaler.value_or_default();
             if (g_nr.nrScaler != nrScaler)
             {
-                if (g_nr.superUp != nullptr)   { delete g_nr.superUp;   g_nr.superUp = nullptr; }
-                if (g_nr.superDown != nullptr) { delete g_nr.superDown; g_nr.superDown = nullptr; }
+                // Parked, not deleted: the last frames' lists still use them on the GPU (ParkNrShader)
+                ParkNrShader(g_nr.superUp);
+                ParkNrShader(g_nr.superDown);
                 g_nr.nrScaler = nrScaler;
             }
             if (g_nr.superUp == nullptr)
@@ -6501,6 +6536,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             unsigned int workH;
             unsigned int passes;
             float passFeedback;
+            // The setting and, one frame late (the log runs before this frame's resolve), what Superior did
+            uint32_t transferSetting;
+            DlssNr::SuperiorScaling::Resolve superiorResolve;
+            unsigned superiorPreset;
         };
 
         static ComposeReport loggedCompose {};
@@ -6520,17 +6559,21 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                                          g_nr.workWidth,
                                          g_nr.workHeight,
                                          effectivePasses,
-                                         std::clamp(cfg.DlssNrPassFeedback.value_or_default(), 0.0f, 1.0f) };
+                                         std::clamp(cfg.DlssNrPassFeedback.value_or_default(), 0.0f, 1.0f),
+                                         cfg.DlssNrTransfer.value_or_default(),
+                                         g_nr.superiorResolve,
+                                         g_nr.superiorPreset };
 
         if (!loggedCompose.valid || loggedCompose.whitePoint != composeNow.whitePoint ||
             loggedCompose.transfer != composeNow.transfer || loggedCompose.colour != composeNow.colour ||
-            loggedCompose.maxRatio != composeNow.maxRatio ||
-            loggedCompose.passthrough != composeNow.passthrough ||
-            loggedCompose.debugView != composeNow.debugView ||
-            loggedCompose.compareMode != composeNow.compareMode ||
+            loggedCompose.maxRatio != composeNow.maxRatio || loggedCompose.passthrough != composeNow.passthrough ||
+            loggedCompose.debugView != composeNow.debugView || loggedCompose.compareMode != composeNow.compareMode ||
             loggedCompose.residual != composeNow.residual || loggedCompose.workW != composeNow.workW ||
             loggedCompose.workH != composeNow.workH || loggedCompose.passes != composeNow.passes ||
-            loggedCompose.passFeedback != composeNow.passFeedback)
+            loggedCompose.passFeedback != composeNow.passFeedback ||
+            loggedCompose.transferSetting != composeNow.transferSetting ||
+            loggedCompose.superiorResolve != composeNow.superiorResolve ||
+            loggedCompose.superiorPreset != composeNow.superiorPreset)
         {
             loggedCompose = composeNow;
             LOG_INFO("DLSS-NR composition: paper white {:.2f}x, detail {:.2f}, colour {:.2f}, guard "
@@ -6538,9 +6581,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                      "debug view {}, compare {}",
                      composeNow.whitePoint, composeNow.transfer, composeNow.colour, composeNow.maxRatio,
                      composeNow.passthrough != 0 ? "off (frame already tone mapped)" : "on (linear HDR)",
-                     composeNow.residual == 1 ? "matched residual" : "classic", composeNow.workW,
-                     composeNow.workH, composeNow.passes, composeNow.passFeedback, composeNow.debugView,
-                     composeNow.compareMode);
+                     DlssNr::SuperiorScaling::TransferLogName(composeNow.transferSetting, composeNow.superiorResolve,
+                                                              composeNow.superiorPreset),
+                     composeNow.workW, composeNow.workH, composeNow.passes, composeNow.passFeedback,
+                     composeNow.debugView, composeNow.compareMode);
         }
 
         // Supersampling down-leg. Average the Nx model answer back to native with the chosen filter, so
@@ -6558,8 +6602,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             const Scaler nrScaler = cfg.DlssNrScalingDownscaler.value_or_default();
             if (g_nr.nrScaler != nrScaler)
             {
-                if (g_nr.superUp != nullptr)   { delete g_nr.superUp;   g_nr.superUp = nullptr; }
-                if (g_nr.superDown != nullptr) { delete g_nr.superDown; g_nr.superDown = nullptr; }
+                ParkNrShader(g_nr.superUp);
+                ParkNrShader(g_nr.superDown);
                 EdgeCompression::ReleaseDown();
                 g_nr.nrScaler = nrScaler;
             }
@@ -6595,6 +6639,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             superDownOk = true;
         }
+        // Supersampling under SuperiorAtNative without the native pair: the private DLSS skips this frame, so its
+        // history starts over on the next one instead of bridging the gap.
+        if (superiorGeneration && superiorSupersample && !superDownOk)
+            superiorGeneration->reset = true;
 
         // Reduced up-leg (mirrors the down-leg above). DlssNrReducedUpscaleMethod: 0 = Bilinear
         // (not SGSR1-enlarged), 1 = SGSR1 answer. The proxy side used to be independently
@@ -6700,7 +6748,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             const bool modelPair = g.shaping && !superiorSupersample;
             auto* shapingProxy = g.packed ? modelInput : modelPair ? ordinaryProxy : resolveProxy;
             auto* answer = g.packed ? finalAnswer : modelPair ? ordinaryAnswer : resolveAnswer;
-            auto* residual = g.PrivateReady() && depth && guides.depth.valid()
+            // The private DLSS steadies NR only with the game's depth. Without it (Optical F5Low before its depth
+            // finder has a buffer, or a game that hands none) the raw answer is resolved, the same picture as No DLSS:
+            // the menu and the log say so instead of naming a DLSS model that does not run.
+            const bool stabilizable = depth && guides.depth.valid();
+            auto* residual = g.PrivateReady() && stabilizable
                                  ? SuperiorRun::Stabilize(g, *this, cmdList, shapingProxy, answer, motionIn, guides,
                                                           frame, superiorReset, g_nr.heldActive,
                                                           g.packed ? EdgeCompression::depth : nullptr,
@@ -6731,6 +6783,19 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 SuperiorRun::Fail("Superior reconstruction failed; keeping the game frame.", frame.SubmissionEpoch);
             else
                 SuperiorRun::Composed(frame.SubmissionEpoch);
+            using DlssNr::SuperiorScaling::Resolve;
+            const Resolve resolved = !composed                           ? Resolve::None
+                                     : signedResidual                    ? Resolve::PrivateDlss
+                                     : g.PrivateReady() && !stabilizable ? Resolve::NoDepth
+                                                                         : Resolve::Raw;
+            g_nr.superiorResolve = g_nr.superiorResolveHold.Update(resolved);
+            g_nr.superiorPreset = g.actualPreset;
+            constexpr const char* kNoDepth =
+                "Temporal stabilization is off: no depth from the game here, so Superior runs without DLSS.";
+            if (g_nr.superiorResolve == Resolve::NoDepth)
+                SuperiorRun::Say(kNoDepth);
+            else if (SuperiorRun::GetState().status == kNoDepth)
+                SuperiorRun::Say("");
         }
         else
         {
@@ -6740,6 +6805,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 resolveTarget, nullptr, (resolveParams.DepthFade.Flags & DlssNrDepthFade::kActive) ? depthIn : nullptr);
             // Without Superior the frame counts as composed whatever the dispatch says, exactly as before.
             composed = dispatched || !superior;
+            g_nr.superiorResolve = g_nr.superiorResolveHold.Update(DlssNr::SuperiorScaling::Resolve::None);
         }
         if (cached)
             composed = true;
@@ -6963,6 +7029,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             static_assert(std::size(decltype(status.inputs) {}) == DlssNr::kMaxLutChainLayers);
             std::copy(std::begin(chain.inputs), std::end(chain.inputs), status.inputs);
             status.endsIn = chain.endsIn;
+            status.preparing = postLutWanted && chain.preparing;
             if (postLutWanted && !chain.error.empty())
             {
                 status.failedPath = chain.failedLayer >= 0 ? chain.failedPath : std::string();

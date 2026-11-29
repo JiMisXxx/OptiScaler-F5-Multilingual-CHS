@@ -92,6 +92,7 @@ bool DLSSFeatureDx12::InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_N
         if (nvResult != NVSDK_NGX_Result_Success)
         {
             LOG_ERROR("_CreateFeature result: {0:X}", (unsigned int) nvResult);
+            _p_dlssHandle = nullptr; // NGX never issued it
             return false;
         }
         else
@@ -149,12 +150,21 @@ void DLSSFeatureDx12::Shutdown(ID3D12Device* InDevice)
     // Custom NGX runtimes that were inited (custom\<name>\dlss)
     NVNGXProxy::ShutdownAllCustomDx12(InDevice);
 
-    if (_dlssInitedDx12)
+    // Inputs share the same NGX instance, it is shut down once. Skipped on exit like the inputs do
+    if (_dlssInitedDx12 && NVNGXProxy::IsDx12Inited() && !State::Instance().isShuttingDown)
     {
-        if (NVNGXProxy::D3D12_Shutdown() != nullptr)
+        // Same choice as the inputs' shutdown (inputs/NVNGX_DLSS_Dx12.cpp): the device entry point when a device was
+        // given and the runtime has it
+        unsigned int remaining = 0;
+
+        if (InDevice != nullptr && NVNGXProxy::D3D12_Shutdown1() != nullptr)
+            NVNGXProxy::D3D12_Shutdown1()(InDevice, &remaining);
+        else if (NVNGXProxy::D3D12_Shutdown() != nullptr)
             NVNGXProxy::D3D12_Shutdown()();
         else if (NVNGXProxy::D3D12_Shutdown1() != nullptr)
-            NVNGXProxy::D3D12_Shutdown1()(InDevice);
+            NVNGXProxy::D3D12_Shutdown1()(InDevice, &remaining);
+
+        NVNGXProxy::SetDx12Inited(false);
     }
 
     DLSSFeature::Shutdown();

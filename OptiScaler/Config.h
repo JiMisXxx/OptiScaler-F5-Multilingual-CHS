@@ -53,6 +53,20 @@ template <class T, HasDefaultValue defaultState = WithDefault> class CustomOptio
         std::optional<T>::operator=(value);
     }
 
+    // Prevents the reset from being saved to ini
+    constexpr void reset_volatile()
+    {
+        if (!_volatile)
+        {
+            if (this->has_value())
+                _configIni = this->value();
+            else
+                _configIni = std::nullopt;
+        }
+        _volatile = true;
+        std::optional<T>::reset();
+    }
+
     // Use this when first setting a CustomOptional
     constexpr void set_from_config(const std::optional<T>& opt)
     {
@@ -255,7 +269,7 @@ class Config
     CustomOptional<bool, NoDefault>
         LogGpuMemory; // [Log] "GPU memory by module" lines; unset (auto) = on with LogToFile (read once)
     CustomOptional<bool> D3D12Dred { false }; // [Log] D3D12 device-removed breadcrumbs on the D3D11 bridge's device
-    CustomOptional<bool> CrashDump { false }; // [Log] write OptiScaler_crash.dmp when the game crashes (read once at start)
+    CustomOptional<bool> CrashDump { false }; // [Log] crash and error-exit dumps next to the log (read once at start)
     CustomOptional<bool> OpenConsole { false };
     CustomOptional<bool> DebugWait { false }; // not in ini
     CustomOptional<int> LogLevel { 0 };
@@ -283,6 +297,14 @@ class Config
     // post-SR placement regardless of this setting.
     CustomOptional<bool> DlssNrRunBeforeSr { false };
     CustomOptional<bool> DlssNrFinishedPicture { false };
+    // [DlssNr] MotionSource=auto|game|optical (auto = game): true takes Optical F5Low's flow as NR's motion at the
+    // Finished Picture while the game's own upscaler keeps running (native D3D12; dlssnr/DlssNr_OpticalMotion.h).
+    CustomOptional<bool> DlssNrMotionSourceOptical { false };
+    // Finished Picture on a game that renders on another queue than it presents on: how the present waits for the
+    // frame (DlssNr_CrossQueueGate.h). 0 never (skip frames still rendering, as 0.1.39), 1 always, 2 always except
+    // for a short settle after frame generation or the upscaler changes, 3 only while OptiScaler's frame generation
+    // is not attached.
+    CustomOptional<uint32_t> DlssNrFinishedGpuWait { 2 };
     // Generate NR before SR, upscale its signed contribution with a private DLSS feature,
     // and apply it after the game's upscaler. Takes precedence over RunBeforeSR; opt-in.
     CustomOptional<bool> DlssNrDeferredDlss { false };
@@ -478,6 +500,16 @@ class Config
     CustomOptional<bool> DlssNrPostLutEnabled[kPostLutLayers] { true, true, true, true };
     // The whole stack on/off: off is every layer off, each layer's own setting kept.
     CustomOptional<bool> DlssNrPostLutStackEnabled { true };
+    // Picture adjustments (PR #370, dlssnr/DlssNr_LutCustom.h): one more layer after the files, made from these
+    // controls. 0 is neutral for each; all at 0 is no layer at all. Exposure in EV (-3..+3), the rest -1..+1.
+    CustomOptional<float> DlssNrPostLutExposure { 0.0f };
+    CustomOptional<float> DlssNrPostLutBrightness { 0.0f };
+    CustomOptional<float> DlssNrPostLutGamma { 0.0f };
+    CustomOptional<float> DlssNrPostLutBlacks { 0.0f };
+    CustomOptional<float> DlssNrPostLutWhites { 0.0f };
+    CustomOptional<float> DlssNrPostLutContrast { 0.0f };
+    CustomOptional<float> DlssNrPostLutTemperature { 0.0f };
+    CustomOptional<float> DlssNrPostLutSaturation { 0.0f };
 
     // Whether the model's edit is applied. Off keeps the pass running (so Hold frame works) but shows
     // the clean upscaler frame -- for A/B'ing NR on/off on a frozen frame. Default true.
@@ -665,7 +697,7 @@ class Config
     // This is how DLSS itself is called. The forwarder exists only because driving the model
     // directly trips its caller check, and a probe showed the driver dispatches feature 18 already:
     // asking for 18 answers differently from asking for a feature that does not exist. OptiScaler
-    // also already tells the driver where to look, since NVNGX_FeatureInfo_Paths carries the game
+    // also already tells the driver where to look, since the NGX feature path list carries the game
     // and OptiScaler folders into Init_Ext.
     //
     // Off until it is shown to produce the same picture. If it does, the forwarder can go.
@@ -1012,7 +1044,7 @@ class Config
     // RCAS
     CustomOptional<bool> RcasEnabled { false };
     CustomOptional<bool> ContrastEnabled { false };
-    CustomOptional<float> Contrast { -0.3f };
+    CustomOptional<float> Contrast { 0.0f };
 
     // DA Sharpening
     CustomOptional<float, NoDefault> DADepthScale;
@@ -1057,6 +1089,14 @@ class Config
     CustomOptional<int> FpsCycleShortcutKey { VK_NEXT };
     CustomOptional<bool> FpsOverlayHorizontal { false };
     CustomOptional<bool> FpsOverlayShowRatio { false };
+    // Extra hardware rows in the FPS overlay (Simple and above)
+    CustomOptional<bool> FpsOverlayShowGpuTemp { false };
+    CustomOptional<bool> FpsOverlayShowGpuHotspot { false };
+    CustomOptional<bool> FpsOverlayShowGpuPower { false };
+    CustomOptional<bool> FpsOverlayShowGpuUsage { false };
+    CustomOptional<bool> FpsOverlayShowCpuTemp { false };
+    CustomOptional<bool> FpsOverlayShowCpuHotspot { false };
+    CustomOptional<bool> FpsOverlayShowCpuUsage { false };
     CustomOptional<float> FpsOverlayAlpha { 0.4f };
     CustomOptional<float, NoDefault> FpsScale; // No value means same as MenuScale
     CustomOptional<bool> UseHQFont { true };
@@ -1267,6 +1307,11 @@ class Config
     bool RemovedAdaMfgUnlockSet = false;
     bool RemovedAmpereMfgUnlockSet = false;
     CustomOptional<FGOutput> FGOutput { FGOutput::NoFG };
+    // [FrameGen] MotionSource=auto|game|optical (auto = game): true feeds frame generation Optical F5Low's flow,
+    // measured on the finished picture, instead of the game's motion vectors while the game's own upscaler keeps
+    // running (native D3D12, FGInput=upscaler, XeFG or F5Low output; framegen/OpticalMotionFg_Dx12.h). Apart from
+    // [DlssNr] MotionSource.
+    CustomOptional<bool> FGMotionSourceOptical { false };
     // [F5Low] FrameGenerator: who makes the frames in FG Output F5Low
     CustomOptional<F5Low::Generator> F5LowGenerator { F5Low::kDefaultGenerator };
     // [F5Low] KeepGameDlssg: with the DLSS-G generator the game's own nvngx_dlssg.dll is kept from loading (two DLSS-G

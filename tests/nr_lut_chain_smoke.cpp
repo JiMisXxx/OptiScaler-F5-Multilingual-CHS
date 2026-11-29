@@ -39,6 +39,10 @@ struct FakePostLutConfig
     Opt<int> DlssNrPostLutInput[4] { { -1 }, { 3 }, { -1 }, { -1 } };
     Opt<bool> DlssNrPostLutEnabled[4] { { true }, { false }, { true }, { true } };
     Opt<bool> DlssNrPostLutStackEnabled { true };
+    // the adjustments (DlssNr_LutCustom.h), neutral: no entry of their own
+    Opt<float> DlssNrPostLutExposure { 0.0f }, DlssNrPostLutBrightness { 0.0f }, DlssNrPostLutGamma { 0.0f },
+        DlssNrPostLutBlacks { 0.0f }, DlssNrPostLutWhites { 0.0f }, DlssNrPostLutContrast { 0.0f },
+        DlssNrPostLutTemperature { 0.0f }, DlssNrPostLutSaturation { 0.0f };
 };
 
 // A lattice from a per-point function, with an optional domain.
@@ -218,7 +222,9 @@ int main(int argc, char** argv)
         CHECK(BakeChain({ { &big, 1.0f }, { &tiny, 1.0f } }, &out, &err, &ps));
         CHECK(out.size == kChainMaxSize);
         CHECK(BakeChain({ { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f } }, &out, &err, &ps));
-        CHECK(!BakeChain({ { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f } }, &out, &err, &ps));
+        // four files and the adjustments are the most a stack bakes
+        CHECK(BakeChain({ { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f } }, &out, &err, &ps));
+        CHECK(!BakeChain({ { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f }, { &tiny, 1.0f } }, &out, &err, &ps));
         CHECK(out.size == 0 && !err.empty());
     }
 

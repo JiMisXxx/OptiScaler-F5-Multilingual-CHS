@@ -5,7 +5,17 @@ using Microsoft::WRL::ComPtr;
 struct Slot
 {
     ComPtr<ID3D12Resource> depth, motion, linear, encoded, residual;
+    // Optical F5Low's guides the slot's list read in place of `motion` (MotionSource=optical): held until it records again
+    ComPtr<ID3D12Resource> flowMotion, flowMask;
+    // MotionSource=optical with a depth-stencil depth (NBA 2K27: D32_FLOAT_S8X24_UINT): `depth` keeps that format, which
+    // NR reads but a compute shader cannot view (only a typeless resource is cast), so the flow gets its own copy in the
+    // typeless family, read as `flowDepthView`. Null when the flow can read `depth` itself or nothing asks for it.
+    ComPtr<ID3D12Resource> flowDepth;
+    DXGI_FORMAT flowDepthView = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Fence> fence;
+    // Signalled to `ready` on the producer queue right after `fence`; a present on another queue waits on it on the GPU.
+    // Apart from `fence` because the watchdog may signal it from the CPU (DlssNr_CrossQueueGate.h).
+    ComPtr<ID3D12Fence> gate;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
     ComPtr<ID3D12CommandQueue> producerQueue; // real queue that signals `ready`; held so its identity stays valid
@@ -13,6 +23,7 @@ struct Slot
     DlssNrFrameInfo frame {};
     uint64_t ready = 0, done = 0, serial = 0;
     bool pending = false, submitted = false, expired = false, residualOnly = false, sceneLinear = true;
+    bool gated = false; // the producer queue signalled `gate` for this capture
 };
 std::array<Slot, 4> slots;
 ComPtr<ID3D12Device> device;
@@ -28,6 +39,23 @@ bool nativeReset = true;
 // Capture epoch of the last picture NR ran on with a Vulkan game's own guides (ApplyFinishedGameGuides); 0: none yet
 // (FinishedHistoryGap), and again after a frame NR did not run on.
 uint64_t gameGuidesApplied = 0;
+
+// What the native producer offered for one present (DlssNr::PublishOpticalMotion), and the source the last finished
+// picture was given (DlssNr_OpticalMotion.h). Held: the producer may replace its guides while a list still reads them.
+struct OpticalOffer
+{
+    ComPtr<ID3D12Resource> motion, mask;
+    OpticalMotion::Present present; // identities only
+    // The flow's history broke (scene cut, queue change): kept until a picture takes the flow, so a fallback present
+    // in between does not lose it
+    bool reset = false;
+    // Published by this present's producer run and not taken yet. With frame generation, F5Low's own present thread
+    // moves State::frameCount between the producer and this pass inside one FGPresent (NBA 2K27, 2026-11-28), so the
+    // present is matched by this token plus the queue, picture and size, not by the count; taken once.
+    bool fresh = false;
+};
+OpticalOffer optical;
+bool lastMotionWanted = false;
 
 // Native input's HDR10 scratch pair (no slot to keep it in): NR's linear scRGB picture and the PQ result in the picture's
 // own format. Recreated when the picture's size or format changes. A replaced buffer is kept until the frame number has
@@ -59,6 +87,92 @@ void Say(const char* message)
         status = message;
         LOG_INFO("DLSS-NR finished picture: {}", message);
     }
+}
+
+// Never destroyed: its thread may still be watching at unload, and joining it there would hold the loader lock.
+CrossQueueGate::Watchdog& Gate()
+{
+    static auto* watchdog = new CrossQueueGate::Watchdog(std::chrono::milliseconds(1500));
+    return *watchdog;
+}
+
+// [DlssNr] FinishedGpuWait: may this present queue a GPU wait on the game's render queue? Called on every present
+// that reaches ApplyFinishedColor with Finished Picture on; `captured` = a capture of the game's frame is waiting.
+// Skyrim (v0.1.40-pre1 tester): the device was reset on the first frames of a DLSS-G context made again after the
+// upscaler was rebuilt, with the present waiting on the gate. Mode 2 keeps the wait off for a settle after frame
+// generation turns on/off/pauses or the upscaler changes; mode 3 keeps it off while OptiScaler's frame generation is
+// attached. Without the wait, frames still rendering at present are skipped, as before #362.
+bool GpuWaitAllowed(bool captured)
+{
+    const auto mode = Config::Instance()->DlssNrFinishedGpuWait.value_or_default();
+    if (mode == 0)
+        return false;
+    if (mode == 1)
+        return true;
+    auto& state = State::Instance();
+    auto* fg = state.currentFG;
+    if (mode == 3)
+        return fg == nullptr;
+    struct Seen
+    {
+        const void* fg = nullptr;
+        uint32_t upscaler = 0; // the upscaler object's serial, not its address (a rebuild can reuse the address)
+        bool generating = false;
+    };
+    static Seen seen {};
+    static uint32_t presentsSince = 0;
+    static uint32_t uncaptured = 0; // presents in a row with nothing captured (loading screen, upscaler gone)
+    static bool settleLogged = false;
+    static std::chrono::steady_clock::time_point changedAt {};
+    const Seen now { fg, state.currentFeature != nullptr ? state.currentFeature->CreatedSerial() : 0u,
+                     fg && fg->IsActive() && !fg->IsPaused() };
+    // A long stretch without captures counts as a change for as long as it lasts, so the settle starts when captures
+    // come back: frame generation and the upscaler can both be rebuilt inside it without this function seeing either
+    constexpr uint32_t kGapPresents = 30;
+    uncaptured = captured ? 0 : (uncaptured < UINT32_MAX ? uncaptured + 1 : uncaptured);
+    if (now.fg != seen.fg || now.upscaler != seen.upscaler || now.generating != seen.generating ||
+        uncaptured >= kGapPresents)
+    {
+        // Once per settle: a state that flips often keeps the wait off without a line each time
+        if (!settleLogged && (presentsSince != 0 || seen.fg || seen.upscaler))
+        {
+            settleLogged = true;
+            LOG_INFO("DLSS-NR finished picture: frame generation or the upscaler changed; the present stops waiting "
+                     "on the GPU for a moment (frames still rendering are skipped meanwhile)");
+        }
+        seen = now;
+        presentsSince = 0;
+        changedAt = std::chrono::steady_clock::now();
+    }
+    if (presentsSince < UINT32_MAX)
+        ++presentsSince;
+    constexpr uint32_t kSettlePresents = 120;
+    constexpr auto kSettleTime = std::chrono::seconds(2);
+    const bool settled = presentsSince > kSettlePresents && std::chrono::steady_clock::now() - changedAt >= kSettleTime;
+    if (settled)
+        settleLogged = false;
+    return settled;
+}
+
+// Slots whose gate the watchdog freed: their guide copy may still be pending and their fence now runs out of order, so
+// they are never used again (pending without a submission: Acquire, Cancel, the reset hook and the resize wait skip
+// them). Costs one of the four slots, once per session.
+void QuarantineAbandoned()
+{
+    for (const auto serial : Gate().TakeAbandoned())
+        for (auto& slot : slots)
+            if (slot.serial == serial)
+            {
+                slot.pending = true;
+                slot.submitted = false;
+                slot.expired = true;
+                slot.gated = false;
+                slot.producer = nullptr;
+                reset = true;
+                LOG_WARN("DLSS-NR finished picture: the game's render queue did not finish a frame within 1.5 s of its "
+                         "present; the present no longer waits for it this session (frames still rendering at present "
+                         "are skipped)");
+            }
 }
 
 bool Finished(const Slot& slot)
@@ -158,6 +272,7 @@ Slot* Acquire(ID3D12GraphicsCommandList* cmd)
     }
     device = currentDevice;
     tracking.store(true);
+    QuarantineAbandoned(); // before a slot whose gate the watchdog freed can look finished
     // Only the lightweight submission hook is needed, including when FG is disabled.
     ResTrack_Dx12::HookLateNrQueue(device.Get());
     Slot* next = nullptr;
@@ -183,17 +298,74 @@ Slot* Acquire(ID3D12GraphicsCommandList* cmd)
     if (!slot.commands)
     {
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slot.fence))) ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slot.gate))) ||
             FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator))) ||
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
                                             IID_PPV_ARGS(&slot.commands))) || FAILED(slot.commands->Close()))
         {
-            slot.commands.Reset(); slot.allocator.Reset(); slot.fence.Reset();
+            slot.commands.Reset(); slot.allocator.Reset(); slot.fence.Reset(); slot.gate.Reset();
             Say("Could not prepare the finished-picture option.");
             return nullptr;
         }
         slot.commands->SetName(L"DLSS-NR finished picture"); // named for the D3D12 device-removed report
     }
     return next;
+}
+
+// The typeless family a depth-stencil format is copied into for a compute shader, and the view that reads its depth.
+// False: not a depth-stencil format (the guide clone's typed format is read directly).
+bool FlowDepthFormats(DXGI_FORMAT format, DXGI_FORMAT& typeless, DXGI_FORMAT& view)
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_D32_FLOAT:
+        typeless = DXGI_FORMAT_R32_TYPELESS;
+        view = DXGI_FORMAT_R32_FLOAT;
+        return true;
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        typeless = DXGI_FORMAT_R32G8X24_TYPELESS;
+        view = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        return true;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        typeless = DXGI_FORMAT_R24G8_TYPELESS;
+        view = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        return true;
+    case DXGI_FORMAT_D16_UNORM:
+        typeless = DXGI_FORMAT_R16_TYPELESS;
+        view = DXGI_FORMAT_R16_UNORM;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The flow's copy of a depth-stencil depth (Slot::flowDepth): the game's size, top level only, resting in COPY_DEST.
+// Reused while the size and format stay (the caller checked the slot's previous GPU fence, as for Clone).
+bool EnsureFlowDepth(Slot& slot, const D3D12_RESOURCE_DESC& want, DXGI_FORMAT typeless, DXGI_FORMAT view)
+{
+    if (slot.flowDepth)
+    {
+        const auto have = slot.flowDepth->GetDesc();
+        if (have.Width != want.Width || have.Height != want.Height || have.Format != typeless)
+            slot.flowDepth.Reset(); // a list still reading the old one holds its own reference (NativeDriver)
+    }
+    if (!slot.flowDepth)
+    {
+        D3D12_RESOURCE_DESC desc = want;
+        desc.Format = typeless;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        desc.MipLevels = 1;
+        desc.DepthOrArraySize = 1;
+        desc.Alignment = 0;
+        D3D12_HEAP_PROPERTIES heap {};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&slot.flowDepth))))
+            return false;
+        slot.flowDepth->SetName(L"DLSS-NR finished picture: depth for the Optical F5Low flow");
+    }
+    slot.flowDepthView = view;
+    return true;
 }
 
 void Arm(Slot& slot, ID3D12GraphicsCommandList* cmd)
@@ -208,6 +380,7 @@ void Arm(Slot& slot, ID3D12GraphicsCommandList* cmd)
     slot.submitted = false;
     slot.expired = false;
     slot.pending = true;
+    slot.gated = false;
 }
 
 void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool rr)
@@ -305,6 +478,18 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
         // The copy returns to COPY_DEST after the late dispatch.
     };
     copy(depth, slot.depth.Get(), depthDesc, regions.depth);
+    // MotionSource=optical (either user): a depth-stencil depth also goes into the flow's own typeless copy
+    DXGI_FORMAT flowTypeless = DXGI_FORMAT_UNKNOWN, flowView = DXGI_FORMAT_UNKNOWN;
+    const bool flowWants = Config::Instance()->DlssNrMotionSourceOptical.value_or_default() ||
+                           Config::Instance()->FGMotionSourceOptical.value_or_default();
+    if (depth && flowWants && FlowDepthFormats(depthDesc.Format, flowTypeless, flowView) &&
+        EnsureFlowDepth(slot, depthDesc, flowTypeless, flowView))
+        copy(depth, slot.flowDepth.Get(), depthDesc, regions.depth);
+    else
+    {
+        slot.flowDepth.Reset();
+        slot.flowDepthView = DXGI_FORMAT_UNKNOWN;
+    }
     copy(motion, slot.motion.Get(), motionDesc, regions.motion);
     Arm(slot, cmd);
 }
@@ -351,6 +536,8 @@ void Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* 
                         slot.pending = false;
                         Say("The graphics queue stopped. Restart the game to retry.");
                     }
+                    else
+                        slot.gated = slot.gate && SUCCEEDED(queue->Signal(slot.gate.Get(), slot.ready));
                     break;
                 }
 }
@@ -529,7 +716,7 @@ static FinishedPick SelectFinishedInput(ID3D12CommandQueue* queue, const D3D12_R
                       slot.serial, slot.submitted && slot.producerQueue.Get() == presentQueue,
                       slot.submitted ? slot.fence->GetCompletedValue() : 0, slot.ready };
     }
-    // Never queue a cross-queue wait here: the producer's signal can depend on this present.
+    // No wait is queued here: a present on another queue waits on the slot's gate, under the watchdog (ApplyFinishedColor).
     return PickFinishedInput(inputs.data(), inputs.size(), index);
 }
 
@@ -546,11 +733,15 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
     }
     if (!picture || !queue || State::Instance().swapchainInteropApi != SwapchainInteropApi::None)
         return;
+    Late::QuarantineAbandoned();
     // Nothing captured from the game's own upscaler is waiting: leave the history alone. With native input the
     // picture is owned by ApplyNativeInput, and rejecting a swapchain format here (B8G8R8A8 in World of Warcraft)
     // would Cancel() and reset the shared history on every present.
-    if (std::none_of(Late::slots.begin(), Late::slots.end(),
-                     [](const auto& slot) { return slot.pending && slot.submitted; }))
+    const bool captured =
+        std::any_of(Late::slots.begin(), Late::slots.end(), [](const auto& slot) { return slot.pending && slot.submitted; });
+    // Before the early returns, so the settle sees every present, also those with nothing captured
+    const bool gpuWaitAllowed = Late::GpuWaitAllowed(captured);
+    if (!captured)
         return;
     Late::ComPtr<ID3D12Resource> color = picture;
     Late::ComPtr<ID3D12Device> currentDevice;
@@ -583,12 +774,30 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
     const auto epoch = State::Instance().frameCount;
     const bool residualOnly = Config::Instance()->DlssNrRunBeforeSr.value_or_default() ||
                               Config::Instance()->DlssNrDeferredDlss.value_or_default();
+    // MotionSource=optical: the motion Optical F5Low measured on this very picture, in this present, on this queue
+    const bool opticalWanted = OpticalMotion::Wanted({ Config::Instance()->DlssNrMotionSourceOptical.value_or_default(),
+                                                       true, true, residualOnly });
     std::array<FinishedInput, std::tuple_size_v<decltype(Late::slots)>> inputs {};
     size_t index = 0;
     const auto pick = SelectFinishedInput(queue, desc, residualOnly, gameFrameHandoff, snapshot, index, inputs);
     if (pick == FinishedPick::None)
         return; // loading screen, another swapchain, or this real frame was already consumed
-    if (pick == FinishedPick::NotReady)
+    // Rendered on another queue and not finished yet: the present queue waits for it on the GPU (DlssNr_CrossQueueGate.h)
+    // The wait is watched before it is queued (a wait the watchdog could not watch is never queued), and queued before
+    // anything is recorded: a later failure below leaves only a wait the gate's own signal ends.
+    auto& waiting = Late::slots[index];
+    if (pick == FinishedPick::NotReady && !inputs[index].sameQueue && inputs[index].completed != UINT64_MAX &&
+        waiting.gated && gpuWaitAllowed && Late::Gate().Enabled() && Late::Gate().Watch(waiting.gate.Get(), waiting.ready, waiting.serial) &&
+        SUCCEEDED(queue->Wait(waiting.gate.Get(), waiting.ready)))
+    {
+        if (!Late::loggedCrossQueue)
+        {
+            Late::loggedCrossQueue = true;
+            LOG_INFO("DLSS-NR finished picture: the game renders on a different queue than it presents on; "
+                     "the present waits on the GPU for the frame's render work");
+        }
+    }
+    else if (pick == FinishedPick::NotReady)
     {
         // Ordinary presents may retry within their epoch window. App handoffs expire at EndStreamlinePicture.
         // Sustained skips are the history gap rule's; a removed device resets as before
@@ -616,7 +825,7 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
                 Late::reset |= other.frame.Reset; // the game's reset flag outlives the capture it came with
             other.pending = false;
         }
-    // Same queue: orders after the producer's signal. Another queue: already complete, so this never blocks.
+    // Same queue: orders after the producer's signal. Another queue: already complete, or the GPU wait below.
     if (FAILED(slot.allocator->Reset()) ||
         FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr)))
     {
@@ -679,6 +888,45 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
                                                                               slot.frame.SubmissionEpoch,
                                                                               Late::PresentsPerGameFrame()));
         frame.SubmissionEpoch = epoch;
+        // The flow in place of the game's motion (DlssNr_OpticalMotion.h): picture-sized, in picture pixels, measured on
+        // this picture; the depth stays the game's (its own subrect and flags). A switch of the setting starts NR over.
+        const OpticalMotion::Present thisPresent { queue, picture, Late::optical.present.epoch, (uint32_t) desc.Width,
+                                                   desc.Height };
+        const bool flowMatches = Late::optical.motion && Late::optical.fresh &&
+                                 OpticalMotion::SamePresent(Late::optical.present, thisPresent);
+        Late::optical.fresh = false;
+        if (opticalWanted && !flowMatches)
+        {
+            // Why this present took the game's motion (first few only): which part of the offer did not match
+            static uint32_t refused = 0;
+            if (refused++ < 16)
+            {
+                const auto& o = Late::optical.present;
+                LOG_INFO("DLSS-NR finished picture: no Optical F5Low flow for this present ({}), the game's motion "
+                         "for it (offer: present {} {}x{}, this: present {} {}x{}, queue {}, picture {})",
+                         !Late::optical.motion ? "none offered" : !flowMatches && o.queue == queue && o.picture == picture ? "already taken" : "other target",
+                         o.epoch, o.width, o.height, epoch, desc.Width, desc.Height,
+                         o.queue == queue ? "same" : "other", o.picture == picture ? "same" : "other");
+            }
+        }
+        const auto source = OpticalMotion::Choose(opticalWanted, flowMatches, Late::lastMotionWanted);
+        ID3D12Resource* motion = slot.motion.Get();
+        slot.flowMotion.Reset();
+        slot.flowMask.Reset();
+        if (source.optical)
+        {
+            slot.flowMotion = Late::optical.motion;
+            slot.flowMask = Late::optical.mask;
+            motion = slot.flowMotion.Get();
+            frame.MvScaleX = frame.MvScaleY = 1.0f;
+            frame.MotionVectorsLowResolution = false;
+            frame.MotionSubrectBaseX = frame.MotionSubrectBaseY = 0;
+            frame.MotionMatchesPicture = true;
+            frame.HistoryDistrust = slot.flowMask.Get();
+            frame.Reset |= Late::optical.reset;
+            Late::optical.reset = false;
+        }
+        frame.Reset |= source.reset;
         if (slot.depth) Barrier(cmd, slot.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Barrier(cmd, slot.motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         DlssNrNative::SetPrecision(Config::Instance()->DlssNrPrecision.value_or_default());
@@ -705,7 +953,7 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
             }
         }
         if (colorReady)
-            g_compose->Dispatch(cmd, nrColor, slot.depth.Get(), slot.motion.Get(), nrColor, frame, queue);
+            g_compose->Dispatch(cmd, nrColor, slot.depth.Get(), motion, nrColor, frame, queue);
         if (pq && colorReady && g_nr.successfulDispatches > before && Config::Instance()->DlssNrApplyModel.value_or_default())
         {
             RecordPqEncode(cmd, slot.linear.Get(), color.Get(), D3D12_RESOURCE_STATE_PRESENT, slot.encoded.Get(),
@@ -738,6 +986,7 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
         Late::lastAppliedEpoch = slot.frame.SubmissionEpoch;
     Late::Say(!Config::Instance()->DlssNrApplyModel.value_or_default() ? "NR changes are hidden."
               : ran ? (slot.residualOnly  ? "Applying the pre-SR changes to the finished picture."
+                       : slot.flowMotion  ? "Applying Neural Rendering to the finished picture (motion: Optical F5Low)."
                        : gameFrameHandoff ? "Applying NR before Streamline interpolation."
                                           : "Applying NR to the finished picture.")
                     : "Preparing NR for the finished picture.");
@@ -1059,6 +1308,112 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
         LOG_INFO("DLSS-NR {}: {} frames, {}x{}", fromVirtualUpscaler ? "on the virtual upscaler's picture" : "native input",
                  Late::successes, desc.Width, desc.Height);
     return ran;
+}
+
+void PublishOpticalMotion(ID3D12CommandQueue* queue, ID3D12Resource* picture, ID3D12Resource* motion,
+                          ID3D12Resource* mask, uint32_t width, uint32_t height, unsigned long long epoch, bool reset)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
+    Late::optical.motion = motion;
+    Late::optical.mask = mask;
+    Late::optical.present = { queue, picture, epoch, width, height };
+    Late::optical.reset = Late::optical.reset || reset;
+    Late::optical.fresh = true;
+}
+
+void ClearOpticalMotion()
+{
+    std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
+    Late::optical = Late::OpticalOffer {};
+}
+
+bool GameDepthForOpticalMotion(ID3D12CommandQueue* queue, uint32_t width, uint32_t height, OpticalGameDepth& out)
+{
+    out = OpticalGameDepth {};
+    if (!Late::tracking.load() || queue == nullptr) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
+    auto* presentQueue = Late::RealQueue(queue);
+    const auto epoch = State::Instance().frameCount;
+    const Late::Slot* newest = nullptr;
+    // Read only, and whether or not the Finished Picture pass has taken the capture yet: under frame generation it
+    // usually has by the time the producer runs (NBA 2K27, 2026-11-29: every capture "taken"). The copy stays valid
+    // until the game's next upscaler call writes the slot again, on the game's list on this queue, so after the
+    // producer's list on the GPU; the caller holds a reference against a re-created copy. Only a capture submitted on
+    // this queue (ordered before the producer's list without a wait across queues), and only the newest one: an older
+    // capture when the newest is elsewhere would be another frame's depth.
+    const uint32_t perGameFrame = Late::PresentsPerGameFrame();
+    // The present count moves between a capture and this call by more than the Finished Picture pass's window (2 at one
+    // present per game frame in NBA 2K27); a depth a few presents old is still this game frame's or the one before.
+    const uint64_t window = 2 * FinishedPresentWindow(perGameFrame) + 2;
+    const Late::Slot* newestAny = nullptr;
+    for (const auto& slot : Late::slots)
+        if (slot.submitted && !slot.expired && !slot.residualOnly &&
+            (newestAny == nullptr || slot.serial > newestAny->serial))
+            newestAny = &slot;
+    const char* reason = newestAny == nullptr                                            ? "no capture"
+                         : !newestAny->depth                                             ? "no depth in the call"
+                         : newestAny->producerQueue.Get() != presentQueue                ? "captured on another queue"
+                         : newestAny->frame.OutputWidth != width ||
+                                 newestAny->frame.OutputHeight != height                 ? "another size"
+                         : newestAny->frame.SubmissionEpoch > epoch + perGameFrame ||
+                                 epoch > newestAny->frame.SubmissionEpoch + window      ? "too old"
+                                                                                         : nullptr;
+    if (reason == nullptr)
+        newest = newestAny;
+    static uint64_t misses = 0;
+    if (newest == nullptr)
+    {
+        if (misses++ % 600 == 0)
+            LOG_INFO("DLSS-NR finished picture: no game depth for the Optical F5Low flow (present {}, {}x{}, {} presents "
+                     "per game frame): {} (capture {}, {}x{})",
+                     epoch, width, height, perGameFrame, reason,
+                     newestAny != nullptr ? newestAny->frame.SubmissionEpoch : 0,
+                     newestAny != nullptr ? newestAny->frame.OutputWidth : 0,
+                     newestAny != nullptr ? newestAny->frame.OutputHeight : 0);
+        return false;
+    }
+    misses = 0;
+    // The flow's own typeless copy of a depth-stencil depth, when the capture made one
+    if (newest->flowDepth && newest->flowDepthView != DXGI_FORMAT_UNKNOWN)
+    {
+        const auto flowDesc = newest->flowDepth->GetDesc();
+        out.depth = newest->flowDepth.Get();
+        out.depth->AddRef();
+        out.view = newest->flowDepthView;
+        out.rect = { (uint32_t) flowDesc.Width, flowDesc.Height, newest->frame.DepthSubrectBaseX,
+                     newest->frame.DepthSubrectBaseY, newest->frame.RenderSubrectWidth, newest->frame.RenderSubrectHeight };
+        out.reversed = newest->frame.DepthInverted;
+        return true;
+    }
+    // Else the guide clone, typed already (TypedGuideFormat); only the depth formats a compute shader reads as one channel
+    const auto desc = newest->depth->GetDesc();
+    switch (desc.Format)
+    {
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        out.view = desc.Format;
+        break;
+    default:
+    {
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            LOG_INFO("DLSS-NR finished picture: the game's depth copy (format {}) cannot be read by the Optical F5Low "
+                     "flow; it runs without depth",
+                     (int) desc.Format);
+        }
+        return false;
+    }
+    }
+    out.depth = newest->depth.Get();
+    out.depth->AddRef();
+    out.rect = { (uint32_t) desc.Width, desc.Height, newest->frame.DepthSubrectBaseX, newest->frame.DepthSubrectBaseY,
+                 newest->frame.RenderSubrectWidth, newest->frame.RenderSubrectHeight };
+    out.reversed = newest->frame.DepthInverted;
+    return true;
 }
 
 void NativeInputSkipped()

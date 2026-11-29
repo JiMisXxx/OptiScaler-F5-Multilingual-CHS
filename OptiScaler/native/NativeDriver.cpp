@@ -6,6 +6,8 @@
 #include <Config.h>
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <dlssnr/DlssNr_NativeMode.h>
+#include <dlssnr/DlssNr_OpticalMotion.h>
+#include <framegen/OpticalMotionFg_Dx12.h>
 
 #include <imgui/imgui.h>
 #include "../i18n/OptiI18n.h"
@@ -41,9 +43,29 @@ bool NativeDriver::MotionUsed()
           cfg->DlssNrNativeDebugView.value_or_default() });
 }
 
+bool NativeDriver::OpticalForNrWanted()
+{
+    auto* cfg = Config::Instance();
+    return DlssNr::OpticalMotion::Wanted(
+        { cfg->DlssNrMotionSourceOptical.value_or_default(), cfg->DlssNrEnabled.value_or_default(),
+          cfg->DlssNrFinishedPicture.value_or_default(),
+          cfg->DlssNrRunBeforeSr.value_or_default() || cfg->DlssNrDeferredDlss.value_or_default() });
+}
+
+bool NativeDriver::OpticalForFgWanted() { return FGOpticalMotion::Wanted(); }
+
+bool NativeDriver::OpticalForGameWanted() { return OpticalForNrWanted() || OpticalForFgWanted(); }
+
+// Who takes the flow beside the game's upscaler, for the log and the status line
+static const char* OpticalUsers()
+{
+    const bool nr = NativeDriver::OpticalForNrWanted(), fg = NativeDriver::OpticalForFgWanted();
+    return nr && fg ? "Neural Rendering and frame generation" : fg ? "frame generation" : "Neural Rendering";
+}
+
 bool NativeDriver::Enabled()
 {
-    if (!Config::Instance()->DlssNrNativeMotion.value_or_default())
+    if (!Config::Instance()->DlssNrNativeMotion.value_or_default() && !(_opticalForGame && OpticalForGameWanted()))
     {
         ReleaseVirtualUpscaler();
         _status = Status::Off;
@@ -76,7 +98,11 @@ void NativeDriver::LogDiagnostics()
              _diagNative, _cuts, _virtualUpscaler != nullptr && _virtualUpscaler->Active() ? "active" : "not active");
 
     if (_producer != nullptr && _producer->GpuStats().Frames() > 0)
-        LOG_INFO("{}: {}", _tag, _producer->GpuStats().Report());
+        LOG_INFO("{}: {}{}{}{}", _tag, _producer->GpuStats().Report(),
+                 _opticalRan
+                     ? (_opticalDepth ? " (motion only, with the game's depth, for " : " (motion only, no depth, for ")
+                     : "",
+                 _opticalRan ? OpticalUsers() : "", _opticalRan ? " beside the game's upscaler)" : "");
 }
 
 NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPreview, int flowPreviewView)
@@ -86,10 +112,21 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     // Nothing reads the motion this frame (NR only with Neural Rendering or Finished Picture off, the motion-only
     // keys): none of it runs. The frame source still does its per-present part (Skip: the Vulkan bridge copies the
     // picture in, held back buffers are let go), the motion history is dropped once, so it starts clean when something
-    // wants it, and the hold on a game upscaler starts over.
-    if (!MotionUsed())
+    // wants it, and the hold on a game upscaler starts over. Optical F5Low's own modes need NativeMotion on;
+    // MotionSource=optical (this adapter's, beside the game's upscaler) is a user of its own.
+    const bool optical = _opticalForGame && OpticalForGameWanted();
+    const bool nativeModes = Config::Instance()->DlssNrNativeMotion.value_or_default() && MotionUsed();
+
+    if (!nativeModes && !optical)
     {
         source.Skip();
+
+        if (_opticalRan)
+        {
+            _opticalRan = false;
+            DlssNr::ClearOpticalMotion();
+            FGOpticalMotion::Clear();
+        }
 
         if (_status != Status::Idle)
         {
@@ -119,11 +156,26 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     FrameInput input;
     const auto acquired = source.Acquire(input);
 
+    // MotionSource=optical beside the game's upscaler: the picture, no depth, the flow only (Finished Picture takes it)
+    const bool forGame = acquired == AcquireStatus::ReadyForGameUpscaler;
+
+    // Back to the game's motion, or the game no longer calls its upscaler: the flow's history is that picture's
+    if (_opticalRan && !forGame)
+    {
+        _opticalRan = false;
+        DlssNr::ClearOpticalMotion();
+        FGOpticalMotion::Clear();
+
+        if (_producer)
+            _producer->Reset();
+    }
+
     ++_diagPresents;
-    _diagReady += acquired == AcquireStatus::Ready ? 1 : 0;
+    _diagReady += acquired == AcquireStatus::Ready || forGame ? 1 : 0;
     _diagWaiting += acquired == AcquireStatus::WaitingForUpscaler ? 1 : 0;
 
-    const bool gameTookOver = _takeover.Update(acquired == AcquireStatus::WaitingForUpscaler, Util::MillisecondsNow());
+    const bool gameTookOver =
+        _takeover.Update(acquired == AcquireStatus::WaitingForUpscaler || forGame, Util::MillisecondsNow());
 
     if (acquired == AcquireStatus::WaitingForUpscaler)
     {
@@ -144,10 +196,33 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
         return out;
     }
 
-    if (acquired != AcquireStatus::Ready)
+    // Only MotionSource=optical let this present through and the game makes no upscaler call: Optical F5Low's own
+    // modes are off, so nothing runs and the picture is left alone.
+    if (acquired == AcquireStatus::Ready && !nativeModes)
+    {
+        source.Return(input, FrameOutput {});
+        ReleaseVirtualUpscaler();
+        DlssNr::NativeInputSkipped();
+        _nativeRan = false;
+        _status = Status::OpticalNoGameUpscaler;
+        LogDiagnostics();
+        return out;
+    }
+
+    if (acquired != AcquireStatus::Ready && !forGame)
     {
         LogDiagnostics();
         return out;
+    }
+
+    // The game's upscaler runs: ours pauses, and goes once the game's calls have run for a while, as when standing
+    // aside
+    if (forGame)
+    {
+        if (gameTookOver)
+            ReleaseVirtualUpscaler();
+        else
+            PauseVirtualUpscaler();
     }
 
     ID3D12Device* device = source.Device();
@@ -183,15 +258,16 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     // Presents the picture to an upscaler backend as a synthetic call instead of running DLSS-NR on it. Takes priority
     // when both are on. Under a D3D11 game's frame generation swap chain (Dx11wDx12SC) it runs from OnFGPresent instead
     // of the menu's present.
-    const bool useVirtualUpscaler = Config::Instance()->DlssNrNativeUpscaler.value_or_default();
+    const bool useVirtualUpscaler = !forGame && Config::Instance()->DlssNrNativeUpscaler.value_or_default();
 
     if (useVirtualUpscaler && _virtualUpscaler == nullptr)
         _virtualUpscaler = new VirtualUpscalerDriver();
-    else if (!useVirtualUpscaler)
+    else if (!useVirtualUpscaler && !forGame)
         ReleaseVirtualUpscaler();
 
     NativeProducer::Options options;
-    options.apply = useVirtualUpscaler || Config::Instance()->DlssNrNativeInput.value_or_default();
+    options.apply = !forGame && (useVirtualUpscaler || Config::Instance()->DlssNrNativeInput.value_or_default());
+    options.guidesOnly = forGame;
     options.flowPreview = flowPreview;
     options.previewMaxSpeed = kPreviewMaxSpeed;
     options.previewView = flowPreviewView;
@@ -205,6 +281,51 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     options.depthTransform[1] = finite(config->DlssNrNativeDepthScaleY.value_or_default(), 1.0f);
     options.depthTransform[2] = finite(config->DlssNrNativeDepthOffsetX.value_or_default(), 0.0f);
     options.depthTransform[3] = finite(config->DlssNrNativeDepthOffsetY.value_or_default(), 0.0f);
+    // MotionSource=optical: the game's own depth from its upscaler call (the Finished Picture pass's copy), so the flow
+    // and the trust mask see where a character ends. Without it, the pixels on either side of an outline take the other
+    // side's motion, and the error grows with the motion per frame (tests/nr_flow_genres_gpu.cpp speed=2.5: the
+    // background a player uncovers 29.8 px off without depth, 6.1 with). The menu's alignment is for the depth finder's
+    // buffer; the call's subrect places this one.
+    if (forGame)
+    {
+        options.gameDepth = true;
+        DlssNr::OpticalGameDepth gameDepth;
+
+        if (DlssNr::GameDepthForOpticalMotion(source.Queue(), input.width, input.height, gameDepth))
+        {
+            _gameDepthHeld[_gameDepthNext].Attach(gameDepth.depth);
+            _gameDepthNext = (_gameDepthNext + 1) % kGameDepthHeld;
+
+            input.depth[0] = gameDepth.depth;
+            input.depthCount = 1;
+            input.depthView = gameDepth.view;
+            input.depthWidth = gameDepth.rect.allocationWidth;
+            input.depthHeight = gameDepth.rect.allocationHeight;
+            input.depthReversed = gameDepth.reversed;
+            input.depthState = D3D12_RESOURCE_STATE_COPY_DEST;
+            DlssNr::OpticalMotion::DepthTransformForRect(gameDepth.rect, input.width, input.height,
+                                                         options.depthTransform);
+        }
+        else
+        {
+            options.depthTransform[0] = options.depthTransform[1] = 1.0f;
+            options.depthTransform[2] = options.depthTransform[3] = 0.0f;
+        }
+
+        if (input.depthCount > 0 && !_opticalDepth)
+            LOG_INFO(
+                "{}: the flow beside the game's upscaler now uses the game's depth ({}x{}, subrect {}x{} at {},{})",
+                _tag, input.depthWidth, input.depthHeight, gameDepth.rect.width, gameDepth.rect.height,
+                gameDepth.rect.x, gameDepth.rect.y);
+        else if (input.depthCount == 0 && _opticalDepth)
+            LOG_INFO(
+                "{}: the flow beside the game's upscaler runs without depth (no depth from the game's call on this "
+                "queue)",
+                _tag);
+
+        _opticalDepth = input.depthCount > 0;
+    }
+
     auto& look = _producer->Flow()->DebugTuning();
     look.depthLinearize = config->DlssNrNativeDepthLinearize.value_or_default();
     look.depthMultiplier = config->DlssNrNativeDepthMultiplier.value_or_default();
@@ -234,6 +355,32 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     FrameOutput output;
     const auto result = _producer->Run(source.Queue(), input, options, apply, output);
     source.Return(input, output);
+
+    // The flow for this present's Finished Picture pass, which runs after this list on the same queue and takes it
+    // only for this present (DlssNr_OpticalMotion.h). The guides stay the producer's; the pass holds them while read.
+    if (forGame)
+    {
+        _opticalRan = true;
+
+        const uint64_t epoch = PresentEpoch(source.GetApi(), State::Instance().frameCount,
+                                            State::Instance().vulkanPresentCount.load(std::memory_order_relaxed));
+
+        // Frame generation takes the same guides at this present (framegen/OpticalMotionFg_Dx12.h), when its own
+        // setting asks for them
+        if (result.submitted && result.guidesBuilt)
+        {
+            DlssNr::PublishOpticalMotion(source.Queue(), input.picture, _producer->Trust()->GuideMotion(),
+                                         _producer->Trust()->Mask(), input.width, input.height, epoch,
+                                         result.guidesReset);
+            FGOpticalMotion::Publish(source.Queue(), input.picture, _producer->Trust()->GuideMotion(), input.width,
+                                     input.height, epoch, result.guidesReset);
+        }
+        else
+        {
+            DlssNr::ClearOpticalMotion();
+            FGOpticalMotion::Clear();
+        }
+    }
 
     // Nothing ran on native input this frame (no NR mode, or the producer was not ready): NR's history must not reach across
     if (!result.nativeRan)
@@ -292,7 +439,7 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     if (result.submitted)
     {
         ++_frame;
-        _status = Status::Running;
+        _status = forGame ? Status::OpticalForGame : Status::Running;
     }
 
     out.ran = true;
@@ -325,6 +472,16 @@ void NativeDriver::DrawStatus()
         return;
     case Status::Failed:
         ImGui::TextDisabled("Could not start: %s", _failure.c_str());
+        return;
+    case Status::OpticalForGame:
+        ImGui::TextDisabled(OptiI18n::Text("Optical F5Low motion goes to %s, measured on the finished picture; the "
+                                          "game's upscaler keeps running."),
+                            OpticalUsers());
+        return;
+    case Status::OpticalNoGameUpscaler:
+        ImGui::TextDisabled(OptiI18n::Text("Optical F5Low motion for %s waits for the game's upscaler (DLSS, FSR or "
+                                          "XeSS on in the game)."),
+                            OpticalUsers());
         return;
     case Status::Running:
         break;

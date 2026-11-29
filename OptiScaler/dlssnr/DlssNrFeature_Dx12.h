@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "DlssNr_FinishedGameFrame.h"
+#include "DlssNr_OpticalMotion.h"
 #include <shaders/dlssnr/DlssNr_Common.h>
 #include <shaders/dlssnr/DlssNr_Spatial.h>
 #include <shaders/dlssnr/DlssNr_Views.h>
@@ -196,6 +197,28 @@ bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoc
 // starts its history over instead of blending with the picture from before the gap. The two entries above do this
 // themselves for a frame they did not run on.
 void NativeInputSkipped();
+// [DlssNr] MotionSource=optical on a native D3D12 game that calls its own upscaler (dlssnr/DlssNr_OpticalMotion.h):
+// Optical F5Low's guides for this present, measured on `picture` in a list already submitted to `queue`. The Finished
+// Picture pass of the same present on the same queue takes `motion` (RGBA16F at the picture's size, .xy in pixels,
+// current to previous, resting in NON_PIXEL_SHADER_RESOURCE) and `mask` (the trust mask) instead of the game's motion;
+// any other present keeps the game's. `reset`: the flow does not continue the last frame's. Clear drops what was
+// offered (the flow stopped).
+void PublishOpticalMotion(ID3D12CommandQueue* queue, ID3D12Resource* picture, ID3D12Resource* motion,
+                          ID3D12Resource* mask, uint32_t width, uint32_t height, unsigned long long epoch, bool reset);
+void ClearOpticalMotion();
+// MotionSource=optical: the game's depth for the flow, from the newest capture of its upscaler call that the Finished
+// Picture pass holds for a picture of width x height and that was submitted on `queue` (so it is ordered before any
+// list this queue runs next). The copy rests in COPY_DEST, typed (`view` reads it), with the game's subrect in `rect`;
+// `depth` carries a reference the caller releases once its list has run. False: none (Finished Picture off, nothing
+// captured yet, another queue or size, no depth in the call, a format the flow cannot read).
+struct OpticalGameDepth
+{
+    ID3D12Resource* depth = nullptr;
+    DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
+    OpticalMotion::DepthRect rect;
+    bool reversed = false;
+};
+bool GameDepthForOpticalMotion(ID3D12CommandQueue* queue, uint32_t width, uint32_t height, OpticalGameDepth& out);
 // The colour space of a swap chain's picture, from what the game set (SDR when it set nothing), for a native-input frame.
 DXGI_COLOR_SPACE_TYPE NativeInputColourSpace(IDXGISwapChain* swapchain, DXGI_FORMAT format);
 void FinishedPictureColorSpace(IDXGISwapChain* swapchain, DXGI_COLOR_SPACE_TYPE colorSpace);
