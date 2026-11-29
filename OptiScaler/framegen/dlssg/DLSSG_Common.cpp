@@ -29,6 +29,17 @@ void DLSSG_Common::Activate()
 
     if (!_isActive)
     {
+        // Deactivate turned Streamline's Reflex off, and present markers sent while it is off are dropped: the first
+        // dispatch comes after the present start, which sets it again only from then on. Same options as each
+        // dispatch (DLSSG_Dx12), so Boost and the markers follow the player's and the game's choice.
+        sl::ReflexOptions reflexConst = {};
+        reflexConst.mode = native::lowlatency::WantsBoostForFrameGeneration() ? sl::ReflexMode::eLowLatencyWithBoost
+                                                                               : sl::ReflexMode::eLowLatency;
+        reflexConst.useMarkersToOptimize = ReflexHooks::gameIsSendingMarkers();
+
+        if (StreamlineProxy::ReflexSetOptions() != nullptr)
+            StreamlineProxy::ReflexSetOptions()(reflexConst);
+
         UpdateTarget();
         _isActive = true;
     }
