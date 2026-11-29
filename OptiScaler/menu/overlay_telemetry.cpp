@@ -963,8 +963,8 @@ inline std::optional<double> QueryUsagePercent()
 }
 } // namespace PdhCpu
 
-// The GPU's usage as Task Manager shows it: the "GPU Engine" counters of the adapter's engines summed over the
-// processes, the busiest engine is the usage. Any vendor.
+// The busiest "GPU Engine" counter, like Task Manager's GPU Engine column. Used only as a fallback: when work is
+// spread across engines, this reads much lower than the driver's whole-GPU utilization (what RTSS shows).
 namespace PdhGpu
 {
 struct PdhCounterItem
@@ -1124,11 +1124,18 @@ inline GpuMetrics PollGpu(const GpuInformation& gpuInfo)
         SharedSensors::QueryAfterburner(&out, nullptr);
     }
 
-    // Task Manager's busiest engine, else the driver's (Wine has no GPU Engine counters)
-    if (auto usage = PdhGpu::QueryUsagePercent(gpuInfo.luid); usage.has_value())
-        out.usagePercent = usage;
-    else if (out.usagePercent.has_value())
+    // Prefer the driver's whole-GPU utilization (NVML / NVAPI or amdgpu hwmon), which is what RTSS reports. The busiest
+    // PDH engine is only a fallback when no driver-wide reader exists (e.g. AMD on Windows). Under Wine the PDH
+    // counters are unavailable, so the usage row stays hidden instead of showing a misleading number.
+    if (out.usagePercent.has_value())
+    {
         LogSource("GPU usage", gpuInfo.vendorId == VendorId::Nvidia ? "NVML / NVAPI" : "hwmon amdgpu");
+    }
+    else if (auto usage = PdhGpu::QueryUsagePercent(gpuInfo.luid); usage.has_value())
+    {
+        out.usagePercent = usage;
+        LogSource("GPU usage", "PDH GPU Engine");
+    }
 
     return out;
 }
