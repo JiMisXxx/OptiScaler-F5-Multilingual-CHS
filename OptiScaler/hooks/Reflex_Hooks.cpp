@@ -1014,8 +1014,10 @@ void ReflexHooks::streamlineCap(uint32_t intervalUs)
 
     LOG_INFO("Frame cap in the Streamline Reflex of the DLSS frame generation output: {} us", intervalUs);
 
+    // Without OptiScaler's cap the interval its Streamline asked for applies again (0 wrote no cap over it)
     NV_SET_SLEEP_MODE_PARAMS temp = _lastSleepParams;
-    temp.minimumIntervalUs = intervalUs;
+    if (intervalUs != 0)
+        temp.minimumIntervalUs = intervalUs;
     temp = ForOutput(temp); // unchanged unless the Framerate page's Input is Off
     o_NvAPI_D3D_SetSleepMode(_lastSleepDev, &temp);
 }
