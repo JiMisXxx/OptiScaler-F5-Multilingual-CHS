@@ -115,7 +115,7 @@ class NativeDriver
     const char* _tag;
     const char* _readyNote;
     const bool _opticalForGame;
-    bool _opticalRan = false; // the last frame measured the flow for the game's upscaler (MotionSource=optical)
+    bool _opticalRan = false;   // the last frame measured the flow for the game's upscaler (MotionSource=optical)
     bool _opticalDepth = false; // ... and with the game's own depth (for the log line)
 
     // The game's depth copies handed to the producer (MotionSource=optical), held until its list has run: one is let go
