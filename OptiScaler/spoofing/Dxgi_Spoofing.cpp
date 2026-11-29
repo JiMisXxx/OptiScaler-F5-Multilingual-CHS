@@ -164,7 +164,7 @@ HRESULT DxgiSpoofing::hkGetDesc1(IDXGIAdapter1* This, DXGI_ADAPTER_DESC1* pDesc)
         // amdxcffx64 and FFX's FSR4 / ML FG support checks need to see AMD vendor id
         const bool isFfxDriver = caller.starts_with("amdxcffx64");
         const bool isFfxUpscaler = isFfxDriver || caller.starts_with("amd_fidelityfx_upscaler_dx12") ||
-                             FfxApiProxy::IsCustomUpscalerModule(Util::GetCallerModule(_ReturnAddress()));
+                                   FfxApiProxy::IsCustomUpscalerModule(Util::GetCallerModule(_ReturnAddress()));
         const bool isFfxFg = caller.starts_with("amd_fidelityfx_framegeneration_dx12");
         const bool keepRealAmd = (isFfxUpscaler || isFfxFg) && pDesc->VendorId == VendorId::AMD;
 

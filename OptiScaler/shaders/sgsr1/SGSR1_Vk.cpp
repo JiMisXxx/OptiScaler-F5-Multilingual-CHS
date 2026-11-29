@@ -92,7 +92,6 @@ bool SGSR1_Vk::Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResource
     constants.EdgeThreshold = edgeThreshold;
     constants.EdgeSharpness = edgeSharpness;
 
-
     // Advance Frame Index
     _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
     VkDescriptorSet currentSet = _descriptorSets[_currentSetIndex];

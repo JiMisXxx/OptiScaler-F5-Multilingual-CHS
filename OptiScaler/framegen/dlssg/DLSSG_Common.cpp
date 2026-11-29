@@ -35,7 +35,7 @@ void DLSSG_Common::Activate()
         // dispatch (DLSSG_Dx12), so Boost and the markers follow the player's and the game's choice.
         sl::ReflexOptions reflexConst = {};
         reflexConst.mode = native::lowlatency::WantsBoostForFrameGeneration() ? sl::ReflexMode::eLowLatencyWithBoost
-                                                                               : sl::ReflexMode::eLowLatency;
+                                                                              : sl::ReflexMode::eLowLatency;
         reflexConst.useMarkersToOptimize = ReflexHooks::gameIsSendingMarkers();
 
         if (StreamlineProxy::ReflexSetOptions() != nullptr)

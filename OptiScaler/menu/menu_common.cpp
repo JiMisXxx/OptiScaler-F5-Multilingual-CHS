@@ -8971,16 +8971,17 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
                 ImGui::EndCombo();
             }
 
-            ShowHelpMarker("Overrides the game's Vulkan present mode; the game makes its swapchain again to apply it.\n\n"
-                           "Immediate: no V-Sync, tears.\n"
-                           "Mailbox: no tearing, the newest frame replaces the waiting one.\n"
-                           "FIFO: V-Sync.\n"
-                           "FIFO Relaxed: V-Sync, tears when below the refresh rate.\n"
-                           "FIFO Latest Ready: V-Sync, shows the newest ready frame at each refresh.\n\n"
-                           "Mailbox and FIFO Latest Ready can drop generated frames above the refresh rate.\n"
-                           "While it is set, F5Low keeps this mode (its V-Sync Off tearing rule stands aside).\n"
-                           "Only modes the display supports are listed. Not used on the Vulkan bridge: there\n"
-                           "the D3D12 V-Sync settings apply.");
+            ShowHelpMarker(
+                "Overrides the game's Vulkan present mode; the game makes its swapchain again to apply it.\n\n"
+                "Immediate: no V-Sync, tears.\n"
+                "Mailbox: no tearing, the newest frame replaces the waiting one.\n"
+                "FIFO: V-Sync.\n"
+                "FIFO Relaxed: V-Sync, tears when below the refresh rate.\n"
+                "FIFO Latest Ready: V-Sync, shows the newest ready frame at each refresh.\n\n"
+                "Mailbox and FIFO Latest Ready can drop generated frames above the refresh rate.\n"
+                "While it is set, F5Low keeps this mode (its V-Sync Off tearing rule stands aside).\n"
+                "Only modes the display supports are listed. Not used on the Vulkan bridge: there\n"
+                "the D3D12 V-Sync settings apply.");
 
             if (state.vkGamePresentMode >= 0)
                 ImGui::Text("Game's present mode: %s", VulkanHooks::PresentModeName(state.vkGamePresentMode));

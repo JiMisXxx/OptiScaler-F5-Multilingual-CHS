@@ -1746,8 +1746,8 @@ static void ApplyPresentModeOverride(VkDevice device, VkPhysicalDevice physicalD
         }
     }
 
-    const auto entry =
-        std::ranges::find(VulkanHooks::PresentModes, (VkPresentModeKHR) mode.value(), &VulkanHooks::PresentModeEntry::mode);
+    const auto entry = std::ranges::find(VulkanHooks::PresentModes, (VkPresentModeKHR) mode.value(),
+                                         &VulkanHooks::PresentModeEntry::mode);
     const auto index = entry - std::begin(VulkanHooks::PresentModes);
 
     if (entry == std::end(VulkanHooks::PresentModes) || (mask & (1u << index)) == 0)
