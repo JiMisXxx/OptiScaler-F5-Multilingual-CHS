@@ -33,6 +33,24 @@ namespace
 {
 thread_local const sl::Preferences* gamePluginPreferences = nullptr;
 
+// The sl.interposer image we hooked: a later load at the same address is a fresh image when its path changed or our
+// jump at slInit is gone
+struct InterposerHook
+{
+    HMODULE module = nullptr;
+    void* init = nullptr;
+    std::wstring path;
+    uint8_t patch[8] {};
+};
+InterposerHook g_interposerHook;
+
+std::wstring ModulePathOf(HMODULE module)
+{
+    wchar_t path[MAX_PATH] {};
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    return length == 0 || length >= MAX_PATH ? std::wstring() : std::wstring(path, length);
+}
+
 // Detours supports only one in-flight transaction per process at a time (its own docs: only one
 // thread may perform DetourTransactionBegin/Attach/Detach/Commit at once). hookDlss/hookDlssg/
 // hookInterposer/etc. each run their own complete Begin...Commit sequence synchronously from
@@ -2265,13 +2283,21 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
         return;
     }
 
-    // Interposer needs this or it might end in an infinite loop calling itself
-    static HMODULE last_slInterposer = nullptr;
+    // Interposer needs this or it might end in an infinite loop calling itself. The same module handle can also be a
+    // fresh image: the game (or an overlay) unloaded sl.interposer and loaded it again at the same address, and the old
+    // detours went with the old image. Its path and the bytes we wrote at slInit tell the two apart.
+    const bool hookedBefore = g_interposerHook.module != nullptr;
+    const bool oldImageGone = hookedBefore && ModulePathOf(g_interposerHook.module) != g_interposerHook.path;
 
-    if (last_slInterposer == slInterposer)
+    if (g_interposerHook.module == slInterposer && !oldImageGone &&
+        (g_interposerHook.init == nullptr ||
+         std::memcmp(g_interposerHook.init, g_interposerHook.patch, sizeof(g_interposerHook.patch)) == 0))
+    {
         return;
+    }
 
-    last_slInterposer = slInterposer;
+    if (g_interposerHook.module == slInterposer)
+        LOG_DEBUG("sl.interposer was loaded again at the same address, hooking the new image");
 
     // Looks like when reading DLL version load methods are called
     // To prevent loops disabling checks for sl.interposer.dll
@@ -2280,7 +2306,16 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
 
     if (o_slSetTag || o_slInit || o_slInit_sl1 || o_slSetTag_sl1 || o_slSetConstants_interposer_sl1 ||
         o_slEvaluateFeature_sl1)
-        unhookInterposer();
+    {
+        // Detaching from an image that is gone (or was replaced at the same address) would write into the new one
+        if (g_interposerHook.module == slInterposer || oldImageGone)
+            forgetInterposer();
+        else
+            unhookInterposer();
+    }
+
+    g_interposerHook = {};
+    g_interposerHook.module = slInterposer;
 
     {
         char dllPath[MAX_PATH];
@@ -2458,7 +2493,42 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
         }
     }
 
+    // What a later call with the same module compares against: our jump at slInit and the image's path
+    g_interposerHook.path = ModulePathOf(slInterposer);
+    if (o_slInit != nullptr || o_slInit_sl1 != nullptr)
+    {
+        g_interposerHook.init = KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit");
+        if (g_interposerHook.init != nullptr)
+            std::memcpy(g_interposerHook.patch, g_interposerHook.init, sizeof(g_interposerHook.patch));
+    }
+
     State::EnableChecks(owner);
+}
+
+// The image and its detours are gone (or were replaced), nothing to detach
+void StreamlineHooks::forgetInterposer()
+{
+    o_slInit = nullptr;
+    o_slInit_sl1 = nullptr;
+    o_slSetTag = nullptr;
+    o_slSetTagForFrame = nullptr;
+    o_slEvaluateFeature = nullptr;
+    o_slSetConstants = nullptr;
+    o_slSetTag_sl1 = nullptr;
+    o_slSetConstants_interposer_sl1 = nullptr;
+    o_slEvaluateFeature_sl1 = nullptr;
+    o_slGetNativeInterface = nullptr;
+    o_slSetD3DDevice = nullptr;
+    o_slGetNewFrameToken = nullptr;
+    o_slIsFeatureSupported = nullptr;
+    o_slIsFeatureLoaded = nullptr;
+    o_slGetFeatureRequirements = nullptr;
+    o_slGetFeatureVersion = nullptr;
+    o_slGetFeatureFunction = nullptr;
+    o_slSetFeatureLoaded = nullptr;
+    o_slAllocateResources = nullptr;
+    o_logCallback = nullptr;
+    o_logCallback_sl1 = nullptr;
 }
 
 // Streamline plugins (sl.dlss, sl.dlss_g, sl.reflex, sl.pcl, sl.common): one detour on each plugin's
