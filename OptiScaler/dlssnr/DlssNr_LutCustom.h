@@ -15,14 +15,15 @@
 //    grey keeps its luminance). Saturation scales chroma in Oklab, so the hue angle stays; a colour pushed outside the
 //    primaries is only taken as far as it stays inside them, so no channel is clipped (which would turn the hue).
 //  - The tone controls (contrast, gamma, blacks, whites, brightness down) are curves on one tone value per pixel: its
-//    brightest channel (HSV's value), sRGB-encoded (gamma 2.2 on such frames), 0 black and 1 white (display white on
-//    SDR, paper white on PQ and Linear HDR), applied as one ratio on all three channels, so hue and saturation hold.
-//    Every curve keeps 0 and 1 (brightness alone moves the black level), so no channel is ever taken past white, and a
-//    pixel whose brightest channel is above white is left alone: on Linear HDR they shape the picture up to paper white
-//    and never push a highlight; exposure is the only control that scales light above white. Brightness up raises the
-//    black level of each channel's own tone value instead, as a TV's brightness does: black becomes grey and faint
-//    colour noise near black stays faint (one ratio would blow it up into vivid colour). Each channel's output rises
-//    with the input on any ramp of one colour.
+//    luminance, sRGB-encoded (gamma 2.2 on such frames), 0 black and 1 white (display white on SDR, paper white on PQ
+//    and Linear HDR), so a colour and a grey of the same luminance move together. The result is one ratio on all three
+//    channels (hue and saturation hold), capped where brightening would take a channel past white (a channel already
+//    above paper white on Linear HDR is not brightened), so nothing is clipped: on a ramp of one colour every channel
+//    rises, flat where the cap holds it at white. Every curve keeps 0 and 1 (brightness alone moves the black level),
+//    and a pixel whose luminance is above white is left alone; on Linear HDR the curves also ease into identity just
+//    below paper white (ToneRoll), so they meet the untouched highlights with slope 1. Exposure is the only control
+//    that scales light above white. Brightness up raises the black level of each channel's own tone value instead, as
+//    a TV's brightness does: black becomes grey and faint colour noise near black stays faint.
 //  - Back to the display value: Linear HDR through Neutwo on the peak channel (no clip at any light); SDR / PQ scaled
 //    down by the peak channel when it is above white (one scalar: the hue holds where a per-channel clip would turn
 //    it).
@@ -309,6 +310,20 @@ inline float ToneCurve(const CustomLutParams& p, float t, float pivot)
     return std::clamp(t, 0.0f, 1.0f);
 }
 
+// How much of a tone curve's change a tone value keeps. 1 on SDR / PQ, where white is the end of the picture. On Linear
+// HDR it eases to 0 between kHdrToneRoll and white (smoothstep), so every curve meets the light above white (left
+// alone) with the same value AND slope 1: no crease or flat band where an HDR sky passes through paper white. Every
+// curve stays monotonic with it (checked over each control's range: the least slope stays >= 0).
+constexpr float kHdrToneRoll = 0.6f; // tone value (sRGB of light), about 0.32x white
+
+inline float ToneRoll(FrameDecode decode, float t)
+{
+    if (decode != FrameDecode::LinearHdr)
+        return 1.0f;
+    const float s = std::clamp((t - kHdrToneRoll) / (1.0f - kHdrToneRoll), 0.0f, 1.0f);
+    return 1.0f - s * s * (3.0f - 2.0f * s);
+}
+
 // Brightness up: the black level raised by up to 0.2 on each channel's tone value, white kept, as a TV's brightness
 // does: black becomes grey and faint colour near black stays faint (one ratio on all channels would blow it up).
 inline float BrightnessLift(float brightness, float t) { return t >= 1.0f ? t : t + 0.2f * brightness * (1.0f - t); }
@@ -355,13 +370,20 @@ inline void CustomLutAdjustLight(const CustomLutParams& params, FrameDecode deco
 
     if (p.contrast != 0.0f || p.gamma != 0.0f || p.blacks != 0.0f || p.whites != 0.0f || p.brightness < 0.0f)
     {
-        // The tone value is the pixel's brightest channel (HSV's value) and the result one ratio on all channels: hue
-        // and saturation hold, and a curve that keeps 0..1 in 0..1 never takes a channel past white.
-        const float v = std::max({ light[0], light[1], light[2] });
-        const float t = ToneFromLuma(decode, v);
-        if (t < 1.0f && v > 1e-7f) // white and above: left alone
+        // The tone value is the pixel's luminance, so a colour and a grey of the same luminance move together; the
+        // result is one ratio on all channels (hue and saturation hold), capped where brightening would take a channel
+        // past white (on Linear HDR: a channel already above paper white is not brightened at all).
+        const float y = Luma(light);
+        const float t = ToneFromLuma(decode, y);
+        if (t < 1.0f && y > 1e-7f) // luminance at white and above: left alone
         {
-            const float ratio = LumaFromTone(decode, ToneCurve(p, t, ToneFromLuma(decode, kMidGrey))) / v;
+            const float t2 = t + (ToneCurve(p, t, ToneFromLuma(decode, kMidGrey)) - t) * ToneRoll(decode, t);
+            float ratio = LumaFromTone(decode, t2) / y;
+            if (ratio > 1.0f)
+            {
+                const float m = std::max({ light[0], light[1], light[2] });
+                ratio = std::min(ratio, m > 1.0f ? 1.0f : 1.0f / m);
+            }
             for (float& c : light)
                 c *= ratio;
         }
@@ -369,7 +391,10 @@ inline void CustomLutAdjustLight(const CustomLutParams& params, FrameDecode deco
 
     if (p.brightness > 0.0f)
         for (float& c : light)
-            c = LumaFromTone(decode, BrightnessLift(p.brightness, ToneFromLuma(decode, c)));
+        {
+            const float t = ToneFromLuma(decode, c);
+            c = LumaFromTone(decode, t + (BrightnessLift(p.brightness, t) - t) * ToneRoll(decode, t));
+        }
 
     for (int c = 0; c < 3; ++c)
         io[c] = std::isfinite(light[c]) ? light[c] : 0.0f;
@@ -403,11 +428,13 @@ inline void CustomLutApply(const CustomLutParams& params, FrameDecode decode, co
 // over log light (kLatticeLinearHdr) and hold light (Lut3D::outputsLight), so highlights get lattice points of their
 // own.
 constexpr int kAdjustLutSize = 33;
+// A Linear HDR lattice of light spans ~15 stops: 65 points (a quarter stop a step), as a baked stack with files has.
+constexpr int kAdjustLutSizeLinearHdr = 65;
 
 inline Lut3D BuildCustomLut(const CustomLutParams& params, FrameDecode decode)
 {
     Lut3D lut;
-    const int n = kAdjustLutSize;
+    const int n = decode == FrameDecode::LinearHdr ? kAdjustLutSizeLinearHdr : kAdjustLutSize;
     lut.size = n;
     lut.latticeCoord = decode == FrameDecode::LinearHdr ? kLatticeLinearHdr : kLatticeEven;
     // Linear HDR: a lattice of light (indexed by and holding each channel's light in a log coordinate), written by the
