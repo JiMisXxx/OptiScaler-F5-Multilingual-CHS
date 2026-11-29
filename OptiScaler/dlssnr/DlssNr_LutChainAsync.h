@@ -28,10 +28,13 @@
 // with no match shows nothing until its bake lands, never the stack it graded before it stood aside.
 //
 // Lifetime: no thread exists until the stack first holds something; the worker sleeps on a condition variable and ends
-// on its own after a short idle time or once it has cleared an emptied stack, so it is usually gone; the destructor
-// joins it. While the DLL detaches (State::isShuttingDown, NoteProcessDetach) a join could wait on the loader lock, so
-// a worker still running then is detached instead (on process exit the OS has stopped it already). A worker that cannot
-// be started (std::thread throws) is replaced by baking on the render thread, as before this header existed.
+// on its own after 2 s with nothing to do or once it has cleared an emptied stack. While a stack is in use it is not
+// idle (the once-a-second file check wakes it), so it can be alive at any time: it holds a reference on this module
+// for as long as it runs (taken before it starts, dropped by FreeLibraryAndExitThread as its last act), so the DLL
+// cannot be unmapped under it by a FreeLibrary; the destructor joins it. While the DLL detaches (NoteProcessDetach,
+// from DllMain) a join could wait on the loader lock, so a worker still running then is detached instead: that only
+// happens on process exit (the module reference rules out an unload with a live worker), where the OS has stopped it
+// already. A worker that cannot be started (std::thread throws) is replaced by baking on the render thread.
 
 #include "DlssNr_LutChain.h"
 
@@ -45,6 +48,16 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 class DlssNr_LutChainAsync : public DlssNr_LutChainState
 {
@@ -221,6 +234,36 @@ class DlssNr_LutChainAsync : public DlssNr_LutChainState
         std::shared_ptr<const Result> result; // always with its lattice
     };
 
+    // A reference on the module this code lives in, held by a running worker (Lifetime above). Null off Windows.
+    static void* PinModule()
+    {
+#ifdef _WIN32
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&PinModule), &module))
+            return module;
+#endif
+        return nullptr;
+    }
+    static void UnpinModule(void* pin)
+    {
+#ifdef _WIN32
+        if (pin != nullptr)
+            FreeLibrary(static_cast<HMODULE>(pin));
+#else
+        (void) pin;
+#endif
+    }
+    // The worker's last act: drops its reference and ends the thread without returning into this module.
+    static void UnpinModuleAndExit(void* pin)
+    {
+#ifdef _WIN32
+        if (pin != nullptr)
+            FreeLibraryAndExitThread(static_cast<HMODULE>(pin), 0);
+#else
+        (void) pin;
+#endif
+    }
+
     static std::atomic<bool>& Detaching()
     {
         static std::atomic<bool> detaching { false };
@@ -386,12 +429,20 @@ class DlssNr_LutChainAsync : public DlssNr_LutChainState
                 _exited = false;
                 _stop = false;
             }
+            void* pin = PinModule();
             try
             {
-                _thread = std::thread([this] { WorkerLoop(); });
+                _thread = std::thread(
+                    [this, pin]
+                    {
+                        WorkerLoop();
+                        // nothing of this object or module is touched after this: the module may unload right here
+                        UnpinModuleAndExit(pin);
+                    });
             }
             catch (const std::system_error&)
             {
+                UnpinModule(pin);
                 _noThread = true;
                 std::optional<Request> queued;
                 {

@@ -313,7 +313,7 @@ int main()
             p.exposure = s * 3.0f;
             p.brightness = p.gamma = p.blacks = p.whites = p.contrast = p.temperature = p.saturation = s;
             const Lut3D lut = BuildCustomLut(p, d);
-            bool ok = lut.size == kAdjustLutSize;
+            bool ok = lut.size == (d == FrameDecode::LinearHdr ? kAdjustLutSizeLinearHdr : kAdjustLutSize);
             for (float v : lut.rgb)
                 ok = ok && std::isfinite(v) && v >= 0.0f && v <= 1.0f;
             CHECK(ok);
@@ -389,7 +389,7 @@ int main()
 
         DlssNr_LutChainState chain;
         CHECK(DlssNr_LutChainEnsure(&chain, PostLutEntries(cfg), FrameDecode::LinearHdr));
-        CHECK(chain.wanted && chain.Loaded() && chain.baked.size == kAdjustLutSize &&
+        CHECK(chain.wanted && chain.Loaded() && chain.baked.size == kAdjustLutSizeLinearHdr &&
               chain.baked.latticeCoord == kLatticeLinearHdr && chain.strength == 1.0f);
         CHECK(chain.baked.rgb == chain.adjust.lut.rgb);
         CHECK(chain.description.find(kAdjustmentsName) != std::string::npos);
@@ -656,16 +656,41 @@ int main()
                                                                                                      : p.brightness) = v;
                 const Lut3D lut = BuildCustomLut(p, FrameDecode::LinearHdr);
                 float worstAbove = 0.0f;
-                for (float m : { 1.5f, 4.0f, 10.0f, 50.0f })
+                for (float m : { 1.0f, 1.05f, 1.1f, 1.2f, 1.5f, 4.0f, 10.0f, 50.0f })
                 {
                     const float in[3] = { m, m, m };
                     float out[3];
                     TailLinearHdr(lut, in, out);
                     worstAbove = std::max(worstAbove, std::fabs(out[0] / m - 1.0f));
                 }
-                if (worstAbove > 0.03f)
-                    printf("   tone control %d at %+.0f moves light above white by %.3f\n", which, v, worstAbove);
-                CHECK(worstAbove <= 0.03f);
+                if (worstAbove > 0.01f)
+                    printf("   tone control %d at %+.0f moves light at or above white by %.3f\n", which, v, worstAbove);
+                CHECK(worstAbove <= 0.01f);
+
+                // across white: the exact curve meets the untouched light with slope 1 (no crease, no flat band), and
+                // through the lattice the light keeps rising with a slope near 1
+                float worstSlope = 0.0f, prevOut = -1.0f;
+                bool rising = true;
+                for (int i = 0; i <= 40; ++i)
+                {
+                    const float m = 0.8f + 0.4f * (float) i / 40.0f; // 0.8x .. 1.2x white
+                    float a[3] = { m * 0.999f, m * 0.999f, m * 0.999f }, b[3] = { m * 1.001f, m * 1.001f, m * 1.001f };
+                    CustomLutAdjustLight(p, FrameDecode::LinearHdr, a);
+                    CustomLutAdjustLight(p, FrameDecode::LinearHdr, b);
+                    const float slope = (b[0] - a[0]) / (0.002f * m);
+                    if (m >= 0.97f && m <= 1.03f)
+                        worstSlope = std::max(worstSlope, std::fabs(slope - 1.0f));
+                    const float in[3] = { m, m, m };
+                    float out[3];
+                    TailLinearHdr(lut, in, out);
+                    if (out[0] < prevOut)
+                        rising = false;
+                    prevOut = out[0];
+                }
+                if (worstSlope > 0.1f || !rising)
+                    printf("   tone control %d at %+.0f across white: slope off by %.3f, rising %d\n", which, v,
+                           worstSlope, rising);
+                CHECK(worstSlope <= 0.1f && rising);
             }
         {
             CustomLutParams p {};
@@ -766,7 +791,9 @@ int main()
                             worst = std::max(worst, std::fabs(exact[c] - got[c]));
                     }
                     // Saturation up eases colours into the edge of the primaries: steep there, so its lattice is looser
-                    const float bound = std::strcmp(cc.name, "saturation") == 0 ? 0.12f : 0.04f;
+                    // (measured worst 0.030 SDR at 33^3, 0.081 Linear HDR at 65^3)
+                    const bool sat = std::strcmp(cc.name, "saturation") == 0;
+                    const float bound = sat ? (d == FrameDecode::LinearHdr ? 0.09f : 0.035f) : 0.04f;
                     CHECK(worst < bound);
                     worstAll = std::max(worstAll, worst);
                     if (worst > 0.03f)
@@ -788,14 +815,73 @@ int main()
                     float out[3];
                     CustomLutApply(p, d, in, out);
                     const float spread = std::max({ out[0], out[1], out[2] }) - std::min({ out[0], out[1], out[2] });
-                    // Brightness: grey, the colour stays faint; Gamma: no more than gamma on each channel would give
-                    const float bound = which == 0 ? 0.05f : std::sqrt(r) * 1.05f + 1e-3f;
+                    // Brightness: grey, the colour stays faint. Gamma works from luminance (a dark red is darker than a
+                    // grey of the same display value, so it is lifted more, as that grey would be): it stays a dark red
+                    const float bound = which == 0 ? 0.05f : 0.25f;
                     if (spread > bound)
                         printf("   %s +1 on (%.3f,0,0) decode %d: (%.3f %.3f %.3f)\n",
                                which == 0 ? "brightness" : "gamma", r, (int) d, out[0], out[1], out[2]);
                     CHECK(spread <= bound);
                 }
             }
+
+        // Luminance tone: a colour and a grey of the same luminance get the same ratio unless the cap (no channel past
+        // white) holds the colour back; printed as a table.
+        printf("  colour vs grey of the same luminance (ratio of light), SDR and Linear HDR:\n");
+        const float colours[][3] = { { 0.0f, 0.0f, 0.5f }, { 0.5f, 0.0f, 0.0f }, { 0.0f, 0.25f, 0.0f },
+                                     { 0.2f, 0.4f, 0.6f }, { 0.9f, 0.1f, 0.05f } };
+        for (FrameDecode d : { FrameDecode::Srgb, FrameDecode::LinearHdr })
+            for (int which = 0; which < 3; ++which)
+                for (const auto& col : colours)
+                {
+                    CustomLutParams p {};
+                    (which == 0 ? p.contrast : which == 1 ? p.contrast : p.gamma) = which == 1 ? -1.0f : 1.0f;
+                    const float y = Luma(col);
+                    float c[3] = { col[0], col[1], col[2] }, g[3] = { y, y, y };
+                    CustomLutAdjustLight(p, d, c);
+                    CustomLutAdjustLight(p, d, g);
+                    const float rc = c[2] > 0.0f && col[2] > 0.0f ? c[2] / col[2] : c[0] > 0.0f && col[0] > 0.0f ? c[0] / col[0] : c[1] / col[1];
+                    const float rg = g[0] / y;
+                    const float peak = std::max({ col[0], col[1], col[2] });
+                    const bool capped = rg * peak > 1.0f;
+                    printf("   %s %s (%.2f %.2f %.2f) y %.4f: colour x%.3f grey x%.3f%s\n",
+                           d == FrameDecode::Srgb ? "SDR" : "HDR", which == 0 ? "contrast +1" : which == 1 ? "contrast -1" : "gamma +1",
+                           col[0], col[1], col[2], y, rc, rg, capped ? " (capped: colour held at white)" : "");
+                    if (capped)
+                        CHECK(std::fabs(rc * peak - 1.0f) < 1e-3f); // held exactly at white
+                    else
+                        CHECK(std::fabs(rc / rg - 1.0f) < 1e-4f);
+                    // one ratio on all channels: the hue holds
+                    for (int k = 0; k < 3; ++k)
+                        CHECK(std::fabs(c[k] - col[k] * rc) <= 1e-5f + 1e-4f * c[k]);
+                }
+
+        // No channel past white from the tone controls (SDR / PQ: out of 0..1; Linear HDR: a channel never brightened past
+        // max(its pixel's peak, white))
+        for (FrameDecode d : kDecodes)
+            for (int which = 0; which < 5; ++which)
+                for (float v : { -1.0f, 1.0f })
+                {
+                    CustomLutParams p {};
+                    (which == 0 ? p.contrast : which == 1 ? p.gamma : which == 2 ? p.whites : which == 3 ? p.blacks
+                                                                                                         : p.brightness) = v;
+                    float worst = 0.0f;
+                    for (int i = 0; i < 400; ++i)
+                    {
+                        float l[3] = { (float) ((i * 37) % 101) / 100.0f, (float) ((i * 53) % 97) / 96.0f,
+                                       (float) ((i * 71) % 89) / 88.0f };
+                        if (d == FrameDecode::LinearHdr)
+                            for (float& c : l)
+                                c *= 3.0f;
+                        const float bound = d == FrameDecode::LinearHdr ? std::max({ l[0], l[1], l[2], 1.0f }) : 1.0f;
+                        CustomLutAdjustLight(p, d, l);
+                        worst = std::max(worst, std::max({ l[0], l[1], l[2] }) / bound - 1.0f);
+                    }
+                    if (worst > 1e-5f)
+                        printf("   tone control %d at %+.0f decode %d: a channel goes %.4f past its bound\n", which, v,
+                               (int) d, worst);
+                    CHECK(worst <= 1e-5f);
+                }
 
         // coloured ramps: every channel's light keeps rising with the input's for every control at both ends
         const float tints[][3] = { { 0.9f, 0.5f, 0.2f }, { 0.1f, 0.3f, 1.0f }, { 1.0f, 0.05f, 0.05f }, { 0.4f, 1.0f, 0.3f } };
@@ -806,8 +892,8 @@ int main()
                     {
                         CustomLutParams p {};
                         cc.set(p, sign * cc.limit);
-                        float prev[3] = { -1.0f, -1.0f, -1.0f };
-                        bool rising = true;
+                        float prev[3] = { -1.0f, -1.0f, -1.0f }, prevY = -1.0f, worstStep = 0.0f, range = 1e-6f;
+                        bool rising = true, yRising = true;
                         for (int i = 0; i <= 128; ++i)
                         {
                             const float k = (float) i / 128.0f;
@@ -818,6 +904,17 @@ int main()
                             Adjust::LightToDisplay(d, lightIn, in);
                             CustomLutApply(p, d, in, out);
                             Adjust::DisplayToLight(d, out, lightOut);
+                            // luminance rises too (no dip where the cap holds the brightest channel at white), and no
+                            // channel jumps between neighbouring ramp steps (no cliff at the cap)
+                            const float peakOut = std::max({ lightOut[0], lightOut[1], lightOut[2], 1e-2f });
+                            const float yOut = Luma(lightOut);
+                            if (yOut < prevY - 1e-4f * peakOut)
+                                yRising = false;
+                            if (prevY >= 0.0f)
+                                for (int c = 0; c < 3; ++c)
+                                    worstStep = std::max(worstStep, std::fabs(lightOut[c] - prev[c]));
+                            range = std::max(range, peakOut);
+                            prevY = yOut;
                             for (int c = 0; c < 3; ++c)
                             {
                                 // (to float noise of the brightest channel: a channel saturation took to the edge sits at ~0)
@@ -826,10 +923,15 @@ int main()
                                 prev[c] = lightOut[c];
                             }
                         }
-                        if (!rising)
-                            printf("   coloured ramp falls: %s %+.1f decode %d tint (%.2f %.2f %.2f)\n", cc.name,
-                                   sign * cc.limit, (int) d, tint[0], tint[1], tint[2]);
-                        CHECK(rising);
+                        // a ramp step is 1/128 of the input; one step taking a fifth of the ramp's whole range is a cliff
+                        // (the steepest real curve, gamma +1 near black, takes about a tenth)
+                        const float worstJump = worstStep / range;
+                        if (!rising || !yRising || worstJump > 0.2f)
+                            printf("   coloured ramp: %s %+.1f decode %d tint (%.2f %.2f %.2f): channels rise %d, "
+                                   "luminance rises %d, largest step %.3f\n",
+                                   cc.name, sign * cc.limit, (int) d, tint[0], tint[1], tint[2], rising, yRising,
+                                   worstJump);
+                        CHECK(rising && yRising && worstJump <= 0.2f);
                     }
     }
 
