@@ -3950,7 +3950,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                 if (askedPresetIndex == 0)
                     ImGui::Text("Preset asked for: none (DLSS picks)");
                 else
-                    ImGui::Text("Preset asked for: %c", 64 + askedPresetIndex);
+                    ImGui::Text(OptiI18n::Text("Preset asked for: %c"), 64 + askedPresetIndex);
 
                 ShowHelpMarker("The preset OptiScaler or the game requested for this quality level.\n"
                                "DLSS does not report the one it runs, and it may use another one\n"

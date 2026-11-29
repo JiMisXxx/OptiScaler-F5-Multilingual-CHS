@@ -474,13 +474,13 @@ void NativeDriver::DrawStatus()
         ImGui::TextDisabled("Could not start: %s", _failure.c_str());
         return;
     case Status::OpticalForGame:
-        ImGui::TextDisabled("Optical F5Low motion goes to %s, measured on the finished picture; the game's upscaler "
-                            "keeps running.",
+        ImGui::TextDisabled(OptiI18n::Text("Optical F5Low motion goes to %s, measured on the finished picture; the "
+                                          "game's upscaler keeps running."),
                             OpticalUsers());
         return;
     case Status::OpticalNoGameUpscaler:
-        ImGui::TextDisabled("Optical F5Low motion for %s waits for the game's upscaler (DLSS, FSR or XeSS on in the "
-                            "game).",
+        ImGui::TextDisabled(OptiI18n::Text("Optical F5Low motion for %s waits for the game's upscaler (DLSS, FSR or "
+                                          "XeSS on in the game)."),
                             OpticalUsers());
         return;
     case Status::Running:

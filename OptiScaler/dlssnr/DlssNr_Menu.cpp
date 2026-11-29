@@ -2049,7 +2049,7 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
         if (fgOptical && refusal == nullptr && config->IsFGEnabled())
         {
             const auto counts = FGOpticalMotion::GetCounts();
-            ImGui::TextDisabled("Frames from Optical F5Low motion: %llu, from the game's (no flow for them): %llu",
+            ImGui::TextDisabled(OptiI18n::Text("Frames from Optical F5Low motion: %llu, from the game's (no flow for them): %llu"),
                                 (unsigned long long) counts.flow, (unsigned long long) counts.fallback);
         }
         else if (!fgOptical && FGOpticalMotion::MadeForFlow() && State::Instance().activeFgOutput == FGOutput::XeFG)
@@ -2654,7 +2654,7 @@ static void RenderStatusPage(Config* config, float /*menuResScale*/, const NrCom
 
         // The count the buttons set, with the way to the slider: it lives on Passes & Colour with the passes it
         // adds, the feedback between them and the pass limit.
-        ImGui::TextDisabled("Model passes: %u", std::max(1u, config->DlssNrPasses.value_or_default()));
+        ImGui::TextDisabled(OptiI18n::Text("Model passes: %u"), std::max(1u, config->DlssNrPasses.value_or_default()));
         ImGui::SameLine();
         if (ImGui::SmallButton("Set on Passes & Colour##passcount"))
             MenuPages::RequestPage(MenuPages::Page::NrPasses);

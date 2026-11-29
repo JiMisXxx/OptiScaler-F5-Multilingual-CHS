@@ -2674,5 +2674,12 @@
   "Hottest CPU core or CCD": "最热的 CPU 核心或 CCD",
   "No CPU hotspot source detected": "未检测到 CPU 热点温度来源",
   "CPU Usage": "CPU 占用",
-  "Total CPU utilization; appended to CPU temp when enabled": "CPU 总利用率；开启后附加到温度行。"
+  "Total CPU utilization; appended to CPU temp when enabled": "CPU 总利用率；开启后附加到温度行。",
+  "Model passes: %u": "模型遍数：%u",
+  "Frames from Optical F5Low motion: %llu, from the game's (no flow for them): %llu": "来自 Optical F5Low 运动信息的帧：%llu，来自游戏（这些帧无光流）：%llu",
+  "Preset asked for: %c": "请求的预设：%c",
+  "Optical F5Low motion goes to %s, measured on the finished picture; the game's upscaler keeps running.": "Optical F5Low 运动信息输出给 %s，在成品画面上测量；游戏超分器继续运行。",
+  "Optical F5Low motion for %s waits for the game's upscaler (DLSS, FSR or XeSS on in the game).": "给 %s 的 Optical F5Low 运动信息正在等待游戏超分器（游戏内开启 DLSS、FSR 或 XeSS）。",
+  "Finished Picture could not start on this device (a D3D12 command list).": "成品画面无法在此设备上启动（需要 D3D12 命令列表）。",
+  "Waiting for the game's depth and motion.": "正在等待游戏的深度与运动信息。"
 }
