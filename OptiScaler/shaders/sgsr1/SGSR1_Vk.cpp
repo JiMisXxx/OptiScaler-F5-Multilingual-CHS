@@ -92,15 +92,14 @@ bool SGSR1_Vk::Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResource
     constants.EdgeThreshold = edgeThreshold;
     constants.EdgeSharpness = edgeSharpness;
 
-    if (_mappedConstantBuffer)
-        memcpy(_mappedConstantBuffer, &constants, sizeof(Sgsr1Constants));
 
     // Advance Frame Index
     _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
     VkDescriptorSet currentSet = _descriptorSets[_currentSetIndex];
 
     // Build Descriptor Writes
-    VkDescriptorBufferInfo bufferInfo { _constantBuffer, 0, sizeof(Sgsr1Constants) };
+    // The current set's own slot: one shared slot was overwritten while earlier frames were in flight
+    const auto bufferInfo = WriteConstants(&constants, sizeof(Sgsr1Constants));
     VkDescriptorImageInfo sourceInfo { VK_NULL_HANDLE, InResourceView.ImageView,
                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo destInfo { VK_NULL_HANDLE, OutResourceView.ImageView, VK_IMAGE_LAYOUT_GENERAL };
