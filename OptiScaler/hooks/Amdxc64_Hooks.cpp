@@ -240,6 +240,18 @@ HRESULT STDMETHODCALLTYPE Amdxc64Hooks::hkAmdExtD3DCreateInterface(IUnknown* pOu
         if (amdExtAntiLagApi == nullptr)
             amdExtAntiLagApi = new AmdExtAntiLagApi();
 
+        // The game's device: Anti-Lag 2 is initialised before the swapchain sets currentD3D12Device, its calls never
+        // pass one (borrowed, the device outlives its extension interface)
+        if (pOuter != nullptr)
+        {
+            ID3D12Device* device = nullptr;
+            if (SUCCEEDED(pOuter->QueryInterface(IID_PPV_ARGS(&device))) && device != nullptr)
+            {
+                amdExtAntiLagApi->device = device;
+                device->Release();
+            }
+        }
+
         // Return custom one
         *ppvObject = amdExtAntiLagApi;
 
