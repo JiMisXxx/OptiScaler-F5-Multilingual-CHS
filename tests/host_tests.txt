@@ -1,0 +1,131 @@
+# Host tests that CI runs on every pull request (tools/run_host_tests.ps1).
+# One test per line: name, then extra sources or flags, then after -- its run arguments.
+# Shared command line: cl /std:c++20 /EHsc /W4 /O2 /I. /IOptiScaler /Iexternal\vulkan\include
+# Tests that make a device use WARP (no GPU on the runner). Run ./tools/run_host_tests.ps1 -All to
+# see which other tests already pass and can be added.
+
+deferred_module_scan_smoke
+drs_caller_rule_smoke
+dxvk_output_order_smoke
+exe_tls_callbacks_smoke
+f5low_dlssg_block_smoke
+f5low_fps_log_smoke
+f5low_gpu_stage_timing_smoke
+f5low_motion_users_smoke
+f5low_output_smoke
+f5low_vk_pacing_loop_smoke
+f5low_vk_rules_smoke
+f5low_vu_route_smoke
+f5lut_adjust_smoke
+fg_follow_game_smoke
+fg_status_rule_smoke
+fg_window_rule_smoke
+fsr4_asic_rule_smoke
+game_fsrfg_rule_smoke
+gpu_mem_tally_smoke
+ll_output_rule_smoke
+menu_header_banner_smoke
+menu_lifetime_smoke
+menu_pages_smoke
+notification_history_smoke
+no_tls_guard_smoke
+nr_active_color_smoke
+nr_auto_trim_smoke
+nr_colour_encoding_smoke
+nr_contexts_smoke
+nr_depth_fade_smoke
+nr_detail_reuse_smoke
+nr_edit_cache_smoke
+nr_exposure_adapt_smoke
+nr_exposure_auto_smoke
+nr_exposure_calibrate_smoke
+nr_exposure_default_smoke
+nr_exposure_found_blend_smoke
+nr_exposure_match_smoke
+nr_exposure_meter_smoke
+nr_exposure_scan_record_smoke
+nr_exposure_scan_shape_smoke
+nr_exposure_state_smoke
+nr_finished_gate_smoke
+nr_finished_queue_smoke
+nr_finished_vk_rules_smoke
+nr_follow_game_smoke
+nr_game_scale_smoke
+nr_generic_depth_smoke
+nr_gpu_time_smoke
+nr_guides_smoke
+nr_input_styles_smoke
+nr_look_presets_smoke
+nr_lut_chain_smoke
+nr_lut_cube_parse_smoke
+nr_lut_pack_smoke
+nr_lut_spaces_smoke
+nr_lut_state_smoke
+nr_motion_profiles_smoke
+nr_native_blend_smoke
+nr_native_low_latency_smoke
+nr_native_mode_smoke
+nr_optical_motion_smoke
+nr_present_epoch_smoke
+nr_present_stage_timing_smoke
+nr_proxy_curve_smoke
+nr_retire_gpu_safety_smoke
+nr_retry_request_smoke
+nr_reuse_depth_default_smoke
+nr_scene_cut_policy_smoke
+nr_seam_clock_smoke
+nr_shader_bytecode_smoke
+nr_spatial_dx12_gpu
+nr_spatial_mapping_smoke
+nr_status_steady_value_smoke
+nr_superior_at_native_smoke
+nr_superior_transfer_log_smoke
+nr_superior_vk_rule_smoke
+nr_surface_formats_smoke
+nr_tier_placement_smoke
+nr_views_smoke
+nr_virtual_upscaler_hold_smoke
+nr_vit_reuse_smoke
+nr_vk_copy_rule_smoke
+nr_vk_hidden_surface_rule_smoke
+nr_watched_lists_smoke
+nr_weights_per_model_smoke
+overlay_sensor_parsers_smoke
+path_under_smoke
+plugins_view_smoke
+plugin_registry_smoke
+present_rate_meter_smoke
+reframework_compat_smoke
+relative_path_rule_smoke
+retired_features_smoke
+sdr_to_hdr_plan_smoke
+sdr_to_hdr_rules_smoke
+status_page_rules_smoke
+swapchain_create_rule_smoke
+ue_low_latency_input_smoke
+vulkan_route_rule_smoke
+xefg_dynamic_count_smoke
+xess_ue_decode_smoke
+nr_profiles_smoke -- OptiScaler\Config.cpp
+
+# Shader tests: compile the live shader (D3DCompile, WARP) and check its answers
+nr_detail_reuse_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr_detail_reuse.hlsl
+nr_edit_cache_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr_edit_cache.hlsl
+nr_highlight_guard_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
+nr_input_style_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
+# nr_interpass_clamp_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
+# nr_multipass_feedback_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
+nr_native_blend_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
+nr_residual_compare_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
+# nr_skin_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
+nr_detail_stats_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr_detail_stats.hlsl
+
+# Not run yet (follow-ups):
+# - nr_interpass_clamp_smoke, nr_multipass_feedback_smoke, nr_skin_shader_smoke crash (0xC0000005) on
+#   the current dlssnr.hlsl: written for an older shader, need updating.
+# - Shader tests that compare with a reference shader from an old commit (nr_colour_encoding_shader_smoke,
+#   nr_depth_fade_shader_smoke, nr_proxy_curves_shader_smoke, nr_lut_white_point_shader_smoke): need a
+#   step that writes the reference with git show.
+# - Tests that need extra OptiScaler sources (most *_gpu tests, nr_native_producer_gpu, mfgunlock_core_smoke,
+#   nr_residual_*): add their sources from the build line at the top of each file.
+# - Tools, not tests: mfgunlock_*_probe/_survey/_refs, streamline_*_stress, streamline_dual_runtime_smoke.
