@@ -117,6 +117,7 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
         if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
         {
             LOG_ERROR("D3D12CreateContext error: {} ({})", magic_enum::enum_name(result), (UINT) result);
+            _swapChainContext = nullptr;
 
             if (f5low)
                 F5Low::ReportFailure("f5low.dll could not create its frame generation context");
@@ -147,18 +148,32 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
 
                 // No XeFG paces with it: it must not stay the output
                 InputCommon::release_xefg_xell();
-                return false;
+                break;
             }
         }
         else
         {
             LOG_ERROR("Couldn't create XeLL");
-            return false;
+            break;
         }
 
         createResult = true;
 
     } while (false);
+
+    // Callers take a context as created: a half initialised one (no XeLL linked) is destroyed, so the next try starts
+    // over instead of never creating it again. One its library refuses to destroy is parked like any other (#331).
+    if (!createResult && _swapChainContext != nullptr)
+    {
+        auto context = _swapChainContext;
+        _swapChainContext = nullptr;
+
+        auto result = XeFGProxy::Destroy()(context);
+        LOG_DEBUG("Destroyed the half initialised context: {} ({})", magic_enum::enum_name(result), (UINT) result);
+
+        if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            ParkSwapchainContext(context);
+    }
 
     return createResult;
 }
