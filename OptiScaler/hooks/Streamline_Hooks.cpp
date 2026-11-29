@@ -548,6 +548,27 @@ static void FillDlssgInputState(sl::DLSSGState& state)
 
 // FG Input DLSSG: record the game's own DLSS FG choice, which OptiScaler's FG follows while Enabled is auto.
 // mode and numFramesToGenerate are struct version 1 fields, safe to read from any version.
+// The game's options as a full current struct: a game built against an older sl_dlss_g.h passes a smaller one, so only
+// its own size is read (fields it does not have keep their defaults)
+static sl::DLSSGOptions CopyGameDlssgOptions(const sl::DLSSGOptions& options)
+{
+    sl::DLSSGOptions copy {};
+    const auto currentStructVersion = copy.structVersion;
+
+    if (options.structVersion == 1)
+        memcpy(&copy, &options, 104);
+    else if (options.structVersion == 2 || options.structVersion == 3)
+        memcpy(&copy, &options, 112);
+    else if (options.structVersion == 4 || options.structVersion == 5)
+        memcpy(&copy, &options, 120);
+    else
+        copy = options;
+
+    copy.structVersion = currentStructVersion;
+    return copy;
+}
+
+// options: a full struct (CopyGameDlssgOptions)
 static void RecordGameDlssgRequest(const sl::DLSSGOptions& options)
 {
     auto& state = State::Instance();
@@ -583,8 +604,9 @@ static sl::Result dummy_slDLSSGGetState(const sl::ViewportHandle& viewport, sl::
 
 static sl::Result dummy_slDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
-    State::Instance().slFGInputs.reportGameMode(options.mode);
-    RecordGameDlssgRequest(options);
+    const auto gameOptions = CopyGameDlssgOptions(options);
+    State::Instance().slFGInputs.reportGameMode(gameOptions.mode);
+    RecordGameDlssgRequest(gameOptions);
     return sl::Result::eOk;
 }
 
@@ -1475,23 +1497,17 @@ bool StreamlineHooks::hkcommon_slOnPluginLoad(sl::param::IParameters* params, co
 
 sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
+    if (o_slDLSSGSetOptions == nullptr)
+        return sl::Result::eErrorFeatureMissing;
+
     lastDlssgViewport = viewport;
-    lastDlssgOptions = options;
 
     // Avoid reading past the game's struct's size
-    sl::DLSSGOptions newOptions {};
-    auto newStructVer = newOptions.structVersion;
+    sl::DLSSGOptions newOptions = CopyGameDlssgOptions(options);
 
-    if (options.structVersion == 1)
-        memcpy(&newOptions, &options, 104);
-    else if (options.structVersion == 2 || options.structVersion == 3)
-        memcpy(&newOptions, &options, 112);
-    else if (options.structVersion == 4 || options.structVersion == 5)
-        memcpy(&newOptions, &options, 120);
-    else
-        newOptions = options;
-
-    newOptions.structVersion = newStructVer;
+    // The game's options as a full struct, before our changes (replayed by updateDlssgOptions). A copy of the game's
+    // struct itself read past a smaller, older one.
+    lastDlssgOptions = newOptions;
 
     // What the game asked for, before any override. A struct too old to carry the field reads as 1 (2X).
     const unsigned int requestedCount = newOptions.numFramesToGenerate;
@@ -1501,7 +1517,7 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
 
     // A game that reached the real plugin's SetOptions (not our slGetFeatureFunction stand-in) is followed the same way
     if (state.activeFgInput == FGInput::DLSSG)
-        RecordGameDlssgRequest(options);
+        RecordGameDlssgRequest(newOptions);
 
     // Disable game's DLSSG when we are trying to create our own instance of DLSSG
     if (state.activeFgInput != FGInput::DLSSG && state.activeFgOutput == FGOutput::DLSSG)
@@ -1571,7 +1587,8 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
         {
             sl::DLSSGState localState {};
             sl::DLSSGOptions localOptions {};
-            if (o_slDLSSGGetState(viewport, localState, &localOptions) == sl::Result::eOk)
+            if (o_slDLSSGGetState != nullptr &&
+                o_slDLSSGGetState(viewport, localState, &localOptions) == sl::Result::eOk)
             {
                 if (localState.numFramesToGenerateMax > 0 && localState.numFramesToGenerateMax < 6)
                 {
@@ -1627,6 +1644,9 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
 sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& state,
                                               const sl::DLSSGOptions* options)
 {
+    if (o_slDLSSGGetState == nullptr)
+        return sl::Result::eErrorFeatureMissing;
+
     sl::Result result {};
 
     const auto originalStructVersion = state.structVersion;
@@ -1841,6 +1861,10 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
     {
         o_slDLSSGSetOptions = (decltype(&slDLSSGSetOptions)) LoadOriginal(o_dlssg_slGetPluginFunction)(functionName);
 
+        // Keep the pair from the plugin in use: the fallback below fills only an empty one, so it can hold a
+        // superseded plugin copy's (MSFS 2020)
+        o_slDLSSGGetState = (decltype(&slDLSSGGetState)) LoadOriginal(o_dlssg_slGetPluginFunction)("slDLSSGGetState");
+
         // Give steam overlay the original as it seems to be hooking it
         auto steamOverlay = KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
         if (steamOverlay != nullptr)
@@ -1855,6 +1879,8 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
     if (strcmp(functionName, "slDLSSGGetState") == 0)
     {
         o_slDLSSGGetState = (decltype(&slDLSSGGetState)) LoadOriginal(o_dlssg_slGetPluginFunction)(functionName);
+        o_slDLSSGSetOptions =
+            (decltype(&slDLSSGSetOptions)) LoadOriginal(o_dlssg_slGetPluginFunction)("slDLSSGSetOptions");
 
         // Give steam overlay the original as it seems to be hooking it
         auto steamOverlay = KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
