@@ -27,6 +27,7 @@
 #include <native/VkPresentBridge.h>
 #include <resource_tracking/GenericDepth_Vk.h>
 #include <framegen/IFGFeature.h>
+#include <framegen/OpticalMotionFg_Dx12.h>
 #include <native/NativeLowLatency.h>
 #include <misc/IdentifyGpu.h>
 #include <upscalers/FeatureProvider_Vk.h>
@@ -54,6 +55,7 @@
 #include "DlssNr_TierPlacement.h"
 #include "DlssNr_LutStatus.h"
 #include "DlssNr_LutChain.h"
+#include "DlssNr_LutCustom.h"
 #include "DlssNrDetailReuseHost.h"
 
 #include <string>
@@ -1931,6 +1933,98 @@ static void RenderLowLatencySection()
 
 // Optical F5Low: NR for a game that makes no upscaler call of its own (the native modes). The mode selector sits at the
 // top, then the Advanced settings (depth, flow tuning).
+// The two motion choices for a game that runs its own upscaler, apart from Optical F5Low's own modes above: [DlssNr]
+// MotionSource (Neural Rendering at the Finished Picture, dlssnr/DlssNr_OpticalMotion.h) and [FrameGen] MotionSource
+// (frame generation fed from the game's upscaler, framegen/OpticalMotionFg_Dx12.h). Each greyed with the reason where
+// it cannot run; a saved "Optical F5Low" can still be switched back.
+static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
+{
+    const bool nrOptical = config->DlssNrMotionSourceOptical.value_or_default();
+    const bool fgOptical = config->FGMotionSourceOptical.value_or_default();
+    const bool dx12 = IsNativeDx12Game() && State::Instance().swapchainApi == API::DX12;
+
+    if (!dx12 && !nrOptical && !fgOptical)
+        return;
+
+    auto card = ScopedCollapsingHeader("Motion for the game's upscaler", ImGuiTreeNodeFlags_DefaultOpen);
+    if (!card.IsHeaderOpen())
+        return;
+
+    ImGui::TextWrapped("When the game runs its own DLSS, FSR or XeSS: the motion Neural Rendering and frame generation "
+                       "follow. The game's upscaler keeps the game's own.");
+
+    static const char* names[] = { "Game", "Optical F5Low" };
+    const char* const notNative = "Optical F5Low motion needs a native DirectX 12 game.";
+    const char* const noUpscaler = "Optical F5Low motion here is for a game that runs its own upscaler (DLSS, FSR or "
+                                   "XeSS on in the game). Without one, use the Mode card above.";
+    const bool gameUpscaler = GenericDepthDx12::GameCallsUpscaler();
+
+    // One combo: greyed with the reason while off and refused (`blocks`), the reason below it while on
+    const auto combo =
+        [](const char* label, CustomOptional<bool>& key, const char* refusal, bool blocks, const char* help)
+    {
+        const bool optical = key.value_or_default();
+        int value = optical ? 1 : 0;
+        ImGui::BeginDisabled(blocks && !optical);
+        if (ImGui::Combo(label, &value, names, IM_ARRAYSIZE(names)))
+            key = value == 1;
+        ImGui::EndDisabled();
+        if (blocks && !optical && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", refusal);
+        HelpMarker(help);
+        if (refusal != nullptr && (optical || !blocks))
+            ImGui::TextWrapped("%s", refusal);
+    };
+
+    {
+        const bool beforeSr =
+            config->DlssNrRunBeforeSr.value_or_default() || config->DlssNrDeferredDlss.value_or_default();
+        const char* refusal = !dx12 ? notNative
+                              : !nr.enabled || !nr.finishedPicture
+                                  ? "Optical F5Low motion for Neural Rendering needs Neural Rendering on at the "
+                                    "Finished Picture (NR Options)."
+                              : beforeSr ? "Optical F5Low motion for Neural Rendering does not work with \"Run the "
+                                           "model before Super Resolution\": the motion is measured on the finished "
+                                           "picture."
+                              : !gameUpscaler ? noUpscaler
+                                              : nullptr;
+        combo("Motion for Neural Rendering##nrmotionsource", config->DlssNrMotionSourceOptical, refusal,
+              refusal != nullptr,
+              "The motion Neural Rendering follows from frame to frame.\n"
+              "Game (default): the game's motion vectors.\n"
+              "Optical F5Low: measured on the finished picture (about 1 ms of GPU time); the game's upscaler and "
+              "depth stay. Try it when Neural Rendering smears or ghosts on moving things.");
+    }
+
+    {
+        using DlssNr::OpticalMotion::FgRefusal;
+        const auto refused = DlssNr::OpticalMotion::FgRefused(FGOpticalMotion::Keys());
+        const char* refusal = !dx12                        ? notNative
+                              : refused != FgRefusal::None ? FGOpticalMotion::RefusalText(refused)
+                              : !gameUpscaler              ? noUpscaler
+                                                           : nullptr;
+        // A restart is not a reason to keep it from being picked: it is how it starts
+        combo("Motion for frame generation##fgmotionsource", config->FGMotionSourceOptical, refusal,
+              refusal != nullptr && refused != FgRefusal::NeedsRestart,
+              "The motion frame generation follows to make the frames in between.\n"
+              "Game (default): the game's motion vectors.\n"
+              "Optical F5Low: measured on the finished picture; can show a halo around fast moving objects where the "
+              "game's vectors are good. Try it when generated frames tear or smear because the game's motion "
+              "vectors are wrong.\n"
+              "Frame generation fed from the game's upscaler (FG Input \"Upscaler\"), XeFG or F5Low output.");
+
+        if (fgOptical && refusal == nullptr && config->IsFGEnabled())
+        {
+            const auto counts = FGOpticalMotion::GetCounts();
+            ImGui::TextDisabled("Frames from Optical F5Low motion: %llu, from the game's (no flow for them): %llu",
+                                (unsigned long long) counts.flow, (unsigned long long) counts.fallback);
+        }
+        else if (!fgOptical && FGOpticalMotion::MadeForFlow() && State::Instance().activeFgOutput == FGOutput::XeFG)
+            ImGui::TextWrapped("XeFG was started for Optical F5Low motion: save the settings and restart the game for "
+                               "the game's motion.");
+    }
+}
+
 static void RenderF5LowPage(Config* config, const NrCommon& nr)
 {
     ImGui::SeparatorText("Optical F5Low (experimental)");
@@ -1945,6 +2039,8 @@ static void RenderF5LowPage(Config* config, const NrCommon& nr)
 
     if (auto card = ScopedCollapsingHeader("Mode", ImGuiTreeNodeFlags_DefaultOpen); card.IsHeaderOpen())
         RenderNativeMode(config, nr.enabled, finishedPicture);
+
+    RenderGameUpscalerMotion(config, nr);
 
     if (auto card = ScopedCollapsingHeader("Low latency", ImGuiTreeNodeFlags_DefaultOpen); card.IsHeaderOpen())
         RenderLowLatencySection();
@@ -2378,7 +2474,7 @@ static void RenderProfilesSection(Config* config)
     StatusSlotEnd(unsavedSlot, 1);
 }
 
-static void RenderStatusPage(Config* config, float menuResScale, const NrCommon& nr)
+static void RenderStatusPage(Config* config, float /*menuResScale*/, const NrCommon& nr)
 {
     const auto shown = DlssNrNativeMode::FromKeys(
         { config->DlssNrNativeDepthFinder.value_or_default(), config->DlssNrNativeMotion.value_or_default(),
@@ -2520,89 +2616,89 @@ static void RenderStatusPage(Config* config, float menuResScale, const NrCommon&
                        "preset replaced (the pass count stays). Gone once you change one of them yourself.");
         }
 
-        // Directly under the pass presets, since those buttons set this slider's value. This page
-        // has no page-wide item width, so this block pushes its own to keep the slider's width.
-        ImGui::PushItemWidth(220.0f * menuResScale);
-
-        // The checkbox that sets this lives under "Apply the model" on the NR Options page; read from config.
-        bool unlockPasses = config->DlssNrUnlockPasses.value_or_default();
-        const unsigned int passLimit = unlockPasses ? MaxPassCount : DefaultMaxPassCount;
-
-        {
-            int passes = (int) std::clamp(config->DlssNrPasses.value_or_default(), 1u, passLimit);
-            const ImVec4 colour = passes <= 1   ? ImVec4(0.35f, 0.88f, 0.38f, 1.0f)
-                                  : passes == 2 ? ImVec4(0.95f, 0.70f, 0.20f, 1.0f)
-                                                : ImVec4(0.92f, 0.30f, 0.25f, 1.0f);
-
-            ImGui::PushStyleColor(ImGuiCol_Text, colour);
-            ImGui::PushStyleColor(ImGuiCol_SliderGrab, colour);
-
-            if (ImGui::SliderInt("Model passes", &passes, 1, (int) passLimit,
-                                 passes == 1 ? "%d (normal)" : "%dx model cost"))
-                config->DlssNrPasses = (uint32_t) std::clamp(passes, 1, (int) passLimit);
-
-            ImGui::PopStyleColor(2);
-
-            // Reset's own label stays plain text -- placed after PopStyleColor so the
-            // passes-based warning colour above doesn't tint it too.
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Reset##modelpasses"))
-                config->DlssNrPasses = 1u;
-
-            HelpMarker("How often the model runs per frame. Higher: stronger effect, more GPU time. Default: 1.");
-        }
-
-        {
-            // Disabled rather than hidden at Passes == 1: the control exists, it just has nothing to
-            // do yet (there is no boundary between passes to damp), which is a clearer statement
-            // than making it vanish and reappear as Passes changes.
-            const bool noBoundary = config->DlssNrPasses.value_or_default() <= 1;
-            ImGui::BeginDisabled(noBoundary);
-            float feedback = config->DlssNrPassFeedback.value_or_default();
-            if (ImGui::SliderFloat("Pass feedback", &feedback, 0.0f, 1.0f,
-                                   feedback >= 1.0f ? "%.2f (full, current behaviour)" : "%.2f"))
-                config->DlssNrPassFeedback = std::clamp(feedback, 0.0f, 1.0f);
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Reset##passfeedback"))
-                config->DlssNrPassFeedback = 1.0f;
-            ImGui::EndDisabled();
-
-            HelpMarker("How much of each extra pass's change reaches the next. Higher (1.0): full effect. Lower: "
-                       "gentler, steadier extra passes. Default: 1.0. No effect with 1 pass.");
-        }
-
-        ImGui::PopItemWidth();
+        // The count the buttons set, with the way to the slider: it lives on Passes & Colour with the passes it
+        // adds, the feedback between them and the pass limit.
+        ImGui::TextDisabled("Model passes: %u", std::max(1u, config->DlssNrPasses.value_or_default()));
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Set on Passes & Colour##passcount"))
+            MenuPages::RequestPage(MenuPages::Page::NrPasses);
     }
 
-    // Both rows share the same button labels, so each gets its own ImGui ID scope.
-    const auto tierRow = [&](const char* id, bool beforeSuperResolution)
+    // One row of tiers and where they put NR, as the Look card's "Built on:" does for the looks
+    // (DlssNr_TierPlacement.h). It was two cards, Pre-SR and Post-SR, with the same four buttons.
+    if (auto card = ScopedCollapsingHeader("Quality tiers", ImGuiTreeNodeFlags_DefaultOpen); card.IsHeaderOpen())
     {
-        ImGui::PushID(id);
+        using namespace DlssNrTierPlacement;
+
+        const Placement now { config->DlssNrFinishedPicture.value_or_default(),
+                              config->DlssNrRunBeforeSr.value_or_default(),
+                              config->DlssNrDeferredDlss.value_or_default() };
+
+        // The tier in effect where NR runs now (at most one: their resolutions differ)
+        int inEffect = -1;
+        for (int i = 0; i < IM_ARRAYSIZE(ResolutionTiers); ++i)
+        {
+            if (ResolutionTierActive(config, ResolutionTiers[i], now.runBeforeSr))
+                inEffect = i;
+        }
+
+        // The player's last pick this session; while a tier is in effect the choice follows NR's placement
+        static std::optional<bool> sessionPick;
+        if (inEffect >= 0)
+            sessionPick.reset();
+
+        const bool pickedBefore = PickedBeforeSr(now, inEffect >= 0, sessionPick);
+
+        // Their own ID scope, as the two rows had: the labels are short words another card could also use
+        ImGui::PushID("tiers");
         for (int i = 0; i < IM_ARRAYSIZE(ResolutionTiers); ++i)
         {
             if (i > 0)
                 ImGui::SameLine();
-            if (PresetButton(ResolutionTiers[i].name,
-                             ResolutionTierActive(config, ResolutionTiers[i], beforeSuperResolution), presetWidth))
-                ApplyResolutionTier(config, pendingScale, ResolutionTiers[i], beforeSuperResolution);
+            if (PresetButton(ResolutionTiers[i].name, i == inEffect, presetWidth))
+            {
+                ApplyResolutionTier(config, pendingScale, ResolutionTiers[i], pickedBefore);
+                sessionPick.reset();
+            }
         }
         ImGui::PopID();
-    };
 
-    if (auto card = ScopedCollapsingHeader("Pre-SR Presets", ImGuiTreeNodeFlags_DefaultOpen); card.IsHeaderOpen())
-    {
-        tierRow("pre", true);
-        HelpMarker("Quality tiers for NR before SR, from High (full resolution, best) to Potato (50%, cheapest). Sets "
-                   "Upscale Mode and Method and Model resolution, and runs composed. The look is the Look presets'. "
-                   "Superior Scaling, if selected, is kept. Green and marked > = in effect; changing those clears it.");
-    }
+        HelpMarker("How much of the picture NR works on, from High (full resolution, best) to Potato (50%, cheapest). "
+                   "Sets Upscale Mode and Method and Model resolution, and runs composed; it also puts NR where Runs "
+                   "NR says. The look is the Look presets'. Superior Scaling, if selected, is kept. Green and marked "
+                   "> = in effect; changing those clears it.");
 
-    if (auto card = ScopedCollapsingHeader("Post-SR Presets", ImGuiTreeNodeFlags_DefaultOpen); card.IsHeaderOpen())
-    {
-        tierRow("post", false);
-        HelpMarker("Quality tiers for NR after SR, from High (full resolution, best) to Potato (50%, cheapest). Sets "
-                   "Upscale Mode and Method and Model resolution, and runs composed. The look is the Look presets'. "
-                   "Superior Scaling, if selected, is kept. Green and marked > = in effect; changing those clears it.");
+        if (PickerShown(now))
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Runs NR:");
+
+            const auto pick = [&](const char* label, bool before)
+            {
+                ImGui::SameLine();
+                if (!ImGui::RadioButton(label, pickedBefore == before) || pickedBefore == before)
+                    return;
+
+                // A tier in effect moves with the choice; with none it only sets where the next press puts NR
+                if (inEffect >= 0)
+                    ApplyResolutionTier(config, pendingScale, ResolutionTiers[inEffect], before);
+                else
+                    sessionPick = before;
+            };
+
+            pick("Before Super Resolution##tierplacement", true);
+            pick("After Super Resolution##tierplacement", false);
+
+            ImGui::SameLine();
+            HelpMarker("Where a tier puts NR. Before Super Resolution: on the smaller picture, cheaper. After: on the "
+                       "upscaled picture. With a tier in effect, picking the other side moves NR there right away; "
+                       "with none, it only sets what the next tier press does. The same choice as NR Pass at on NR "
+                       "Options.");
+        }
+        else
+        {
+            ImGui::TextDisabled("NR runs on the finished picture: a tier sets the model's size only.");
+        }
     }
 
     // Native presets: Native blend (DlssNr_NativeBlend.h), NR's answer written as it is. Read when the card draws, so a
@@ -3507,9 +3603,6 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
 {
     const bool enabled = nr.enabled;
     bool finishedPicture = nr.finishedPicture;
-    // Edited by the "Lift model pass limit" checkbox below.
-    bool unlockPasses = config->DlssNrUnlockPasses.value_or_default();
-
     bool detailReuse = config->DlssNrDetailReuse.value_or_default();
     const auto detailReuseStatus = !detailReuse            ? DlssNr::DetailReuseInfo {}
                                    : DlssNr::IsRunningVk() ? DlssNr::DetailReuseStatusVk()
@@ -3617,6 +3710,11 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
             }
             HelpMarker("Runs the model on the smaller input, upscales its changes with DLSS and applies them to the "
                        "final picture. Experimental; colours may differ. Needs DLSS SR, not RR.");
+
+            // [DlssNr] MotionSource is chosen on the Optical F5Low page (RenderGameUpscalerMotion); only its state here
+            if (config->DlssNrMotionSourceOptical.value_or_default())
+                ImGui::TextDisabled(beforeSr ? "Motion: the game's (Optical F5Low is not used before Super Resolution)"
+                                             : "Motion: Optical F5Low (set on the Optical F5Low page)");
         }
 
         bool deferredDlss = config->DlssNrDeferredDlss.value_or_default();
@@ -3651,7 +3749,7 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         lastHybridWarning.clear();
 
     // Everything that trades NR's GPU time against quality, in one card: Model precision, Reuse bottleneck, Reuse
-    // detail between frames, Compress screen edges and the pass limit.
+    // detail between frames and Compress screen edges.
     if (auto card = ScopedCollapsingHeader("Performance", ImGuiTreeNodeFlags_DefaultOpen); card.IsHeaderOpen())
     {
         int precisionChoice = config->DlssNrPrecision.value_or_default() == 4 ? 1 : 0;
@@ -3825,12 +3923,7 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         ImGui::PushItemWidth(220.0f * menuResScale);
         RenderEdgeCompression(config, menuResScale, nr);
         ImGui::PopItemWidth();
-
-        ImGui::Spacing();
-        if (ImGui::Checkbox("Lift model pass limit (up to 30; expensive)", &unlockPasses))
-            config->DlssNrUnlockPasses = unlockPasses;
-        HelpMarker("Allow up to 30 passes instead of 3. More passes use more GPU time and VRAM; high values may crash "
-                   "the game.");
+        // Lift model pass limit is on Passes & Colour, with the Model passes slider it raises.
     }
 
     if (auto card = ScopedCollapsingHeader("Behaviour", ImGuiTreeNodeFlags_DefaultOpen); card.IsHeaderOpen())
@@ -4195,7 +4288,7 @@ static void RenderPostLutSection(Config* config)
         // Each stage reports every frame it runs, so a report older than a second means neither ran (NR off and no
         // OptiScaler upscaler, or a frame NR did not compose).
         const bool current = status.seen && GetTickCount64() - status.reportedMs < 1000;
-        if (layers.empty())
+        if (layers.empty() && DlssNr::IsNeutralCustomLut(DlssNr::PostLutAdjustments(*config)))
             ImGui::TextWrapped("No LUT loaded.");
         else if (!stackOn)
             ImGui::TextWrapped("Switched off.");
@@ -4203,6 +4296,8 @@ static void RenderPostLutSection(Config* config)
             ImGui::TextWrapped("Not applied: needs Neural Rendering or an OptiScaler upscaler.");
         else if (!status.wanted)
             ImGui::TextWrapped("Waiting for a frame.");
+        else if (!status.loaded && status.preparing)
+            ImGui::TextWrapped("Preparing the LUTs...");
         else if (status.loaded)
         {
             ImGui::TextWrapped("Loaded: %s", status.chain.c_str());
@@ -4213,7 +4308,7 @@ static void RenderPostLutSection(Config* config)
             ImGui::TextWrapped("Not applied.");
 
         // The backend's reason (a mode or device that does not run it), or how it runs in this mode.
-        if (stackOn && !layers.empty() && status.wanted && !status.note.empty())
+        if (stackOn && status.wanted && !status.note.empty())
             ImGui::TextWrapped("%s", status.note.c_str());
         ImGui::PopStyleColor();
 
@@ -4881,8 +4976,10 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
                 "Off: the DLSS above steadies NR only while Model resolution is below 100%.\n"
                 "On: it also runs at 100% and above. Above 100% NR still works at the larger size; its result "
                 "is brought back to the screen's size first and the DLSS steadies that. Costs the DLSS's time at "
-                "full screen size. Not with Compress screen edges, which has its own rule. Like below 100%, "
-                "Superior's own composition then leaves out Depth fade. On native Vulkan too, in one NR pass.");
+                "full screen size. Above 100% this also works with Compress screen edges; at exactly 100% "
+                "compression keeps its own rule. Like below 100%, Superior's own composition then leaves out Depth "
+                "fade. On native "
+                "Vulkan too, in one NR pass and without Compress screen edges.");
 
             const auto unavailable = DlssNr::SuperiorScaling::Unavailable();
             if (nr.vulkan)
@@ -4979,7 +5076,36 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
         static_assert(IM_ARRAYSIZE(reversibleNames) == DlssNrProxyCurve::kCount, "one name per proxy curve");
         const uint32_t reversibleValue = config->DlssNrReversibleMode.value_or_default();
         const int reversible = DlssNrProxyCurve::Valid(reversibleValue) ? (int) reversibleValue : 0;
-        if (ImGui::BeginCombo("Final Image Composition (experimental)", reversibleNames[reversible]))
+
+        // On a tone-mapped frame the eight curves collapse to two outcomes: the composed ones give the same
+        // picture and the two Replace ones give the same picture. Offer just those two so the control does what
+        // it says instead of offering choices that cannot change an SDR frame. The full list is back on a linear
+        // HDR frame.
+        const auto finalImageEncoding = DlssNr::ReadColourEncodingStatus();
+        const bool toneMapped =
+            finalImageEncoding.seen && finalImageEncoding.exposureState == DlssNrExposureState::State::ToneMapped;
+        if (toneMapped)
+        {
+            static const char* sdrNames[] = { "Composed (curve skipped)", "Replace (model answer as is)" };
+            int sdrChoice = DlssNrProxyCurve::IsReplace((uint32_t) reversible) ? 1 : 0;
+            if (ImGui::Combo("Final Image Composition (SDR)", &sdrChoice, sdrNames, IM_ARRAYSIZE(sdrNames)))
+            {
+                // Only the composed / replace half changes; the curve stays for when the game sends HDR frames
+                // (Reversible and Balanced keep their twin; a curve without a replace twin goes to Reversible replace)
+                using namespace DlssNrProxyCurve;
+                uint32_t mode = (uint32_t) reversible;
+
+                if (sdrChoice == 1)
+                    mode = mode == kBalancedComposed ? kBalancedReplace : kNeutwoReplace;
+                else if (mode == kNeutwoReplace)
+                    mode = kNeutwoComposed;
+                else if (mode == kBalancedReplace)
+                    mode = kBalancedComposed;
+
+                config->DlssNrReversibleMode = mode;
+            }
+        }
+        else if (ImGui::BeginCombo("Final Image Composition (experimental)", reversibleNames[reversible]))
         {
             for (int i = 0; i < (int) DlssNrProxyCurve::kPickable; ++i)
             {
@@ -5000,6 +5126,20 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
                    "Composed: blended with the strength controls. Replace: NR's answer directly; lower Highlight guard "
                    "if it flickers.\n"
                    "Re-run Tune after changing.");
+
+        // The curve only acts on a linear HDR frame. On an already tone-mapped (SDR) one the encode copies the
+        // picture and the resolve does not decode through the curve, so every composed choice is the same image
+        // and the two Replace choices are the same image too. Say why the control is reduced here, as the Exposure
+        // card already does for its own settings.
+        if (toneMapped)
+        {
+            ImGui::TextColored(kWarnAmber, "This frame is already tone mapped: the curve is skipped here.");
+            HelpMarker("Neural Rendering gets this picture as it is, so every curve (soft knee, Reversible, Balanced, "
+                       "HLG, PQ, Linear) gives the same composed picture, and the two replace curves give the same "
+                       "replaced picture. Only Composed or Replace changes the result here. Your curve is kept for "
+                       "frames that are linear HDR, where the full list comes back. The Colour decoding card shows "
+                       "the detected format.");
+        }
 
         if (DlssNrProxyCurve::IsReplace((uint32_t) reversible))
         {
@@ -5141,7 +5281,63 @@ static void RenderPassesPage(Config* config, float menuResScale)
         "310.8 "
         "DLLs have only the main model, so the preset changes nothing there. Passes 4 and up use Pass 1's preset.";
 
+    // How many passes, how much each passes on and the limit, above the passes they add (the pass presets on Status &
+    // Presets set the same count). This page's item width (pushed above) keeps the slider at its width.
+    if (NrCard card("Passes", menuResScale); card.IsOpen())
+    {
+        int passes = (int) std::clamp(config->DlssNrPasses.value_or_default(), 1u, passLimit);
+        const ImVec4 colour = passes <= 1   ? ImVec4(0.35f, 0.88f, 0.38f, 1.0f)
+                              : passes == 2 ? ImVec4(0.95f, 0.70f, 0.20f, 1.0f)
+                                            : ImVec4(0.92f, 0.30f, 0.25f, 1.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_Text, colour);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, colour);
+
+        if (ImGui::SliderInt("Model passes", &passes, 1, (int) passLimit,
+                             passes == 1 ? "%d (normal)" : "%dx model cost"))
+            config->DlssNrPasses = (uint32_t) std::clamp(passes, 1, (int) passLimit);
+
+        ImGui::PopStyleColor(2);
+
+        // Reset's own label stays plain text: placed after PopStyleColor so the passes colour above does not tint it.
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##modelpasses"))
+            config->DlssNrPasses = 1u;
+
+        HelpMarker("How often the model runs per frame. Higher: stronger effect, more GPU time. Default: 1. Up to 3, "
+                   "or 30 with Lift model pass limit below. The pass presets on Status & Presets set it too.");
+
+        {
+            // Disabled rather than hidden at one pass: the control exists, it just has nothing to do yet (there is no
+            // boundary between passes to damp), which is clearer than making it vanish and reappear as Passes changes.
+            ImGui::BeginDisabled(passes <= 1);
+            float feedback = config->DlssNrPassFeedback.value_or_default();
+            if (ImGui::SliderFloat("Pass feedback", &feedback, 0.0f, 1.0f,
+                                   feedback >= 1.0f ? "%.2f (full, current behaviour)" : "%.2f"))
+                config->DlssNrPassFeedback = std::clamp(feedback, 0.0f, 1.0f);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset##passfeedback"))
+                config->DlssNrPassFeedback = 1.0f;
+            ImGui::EndDisabled();
+
+            HelpMarker("How much of each extra pass's change reaches the next. Higher (1.0): full effect. Lower: "
+                       "gentler, steadier extra passes. Default: 1.0. No effect with 1 pass.");
+        }
+
+        bool unlock = unlockPasses;
+        if (ImGui::Checkbox("Lift model pass limit (up to 30; expensive)", &unlock))
+            config->DlssNrUnlockPasses = unlock;
+        HelpMarker("Allow up to 30 passes instead of 3. More passes use more GPU time and VRAM; high values may crash "
+                   "the game.");
+    }
+
     ModelWeightsCard(config, menuResScale);
+
+    // Pass 2 and Pass 3 only while they run, as the passes after them; their settings are kept while hidden.
+    const unsigned int runningPasses = std::clamp(config->DlssNrPasses.value_or_default(), 1u, passLimit);
+
+    if (runningPasses < 2)
+        ImGui::TextDisabled("One pass: the settings for Pass 2 and up show when Model passes is 2 or more.");
 
     if (NrCard card("Pass 1", menuResScale); card.IsOpen())
     {
@@ -5164,52 +5360,43 @@ static void RenderPassesPage(Config* config, float menuResScale)
                    "colour mask below.");
     }
 
-    if (NrCard card("Pass 2", menuResScale); card.IsOpen())
+    // Pass 2 and Pass 3: the same controls on their own keys, each only while that pass runs
+    const auto laterPass = [&](const char* label, auto& style, auto& preset, auto& intensity, auto& structure,
+                               auto& tone, auto& skin, auto& autoMask)
     {
+        NrCard card(label, menuResScale);
+        if (!card.IsOpen())
+            return;
+
         ImGui::TextWrapped("Defaults: inherit Pass 1; Local tone = 0. Reset restores these defaults.");
-        InheritedProfileCombo("Style", &config->DlssNrPass2Style, inheritedStyles, IM_ARRAYSIZE(inheritedStyles));
-        InheritedProfileCombo("Preset", &config->DlssNrPass2Preset, inheritedPresets, IM_ARRAYSIZE(inheritedPresets));
+        InheritedProfileCombo("Style", &style, inheritedStyles, IM_ARRAYSIZE(inheritedStyles));
+        InheritedProfileCombo("Preset", &preset, inheritedPresets, IM_ARRAYSIZE(inheritedPresets));
         HelpMarker(presetHelp);
-        DeferredSlider("Intensity", &config->DlssNrPass2Intensity, 0.0f, 2.0f,
-                       config->DlssNrIntensity.value_or_default(), "%.2f", true);
-        DeferredSlider("Local structure", &config->DlssNrPass2LocalStructure, 0.0f, 2.0f,
-                       config->DlssNrLocalStructure.value_or_default(), "%.2f", true);
-        DeferredSlider("Local tone", &config->DlssNrPass2LocalTone, 0.0f, 2.0f, 0.0f, "%.2f", true);
-        DeferredSlider("Skin structure", &config->DlssNrPass2SkinStructure, -1.0f, 2.0f,
-                       config->DlssNrSkinStructure.value_or_default(), "%.2f", true);
-        bool mask = config->DlssNrPass2AutoMask.has_value() ? config->DlssNrPass2AutoMask.value()
-                                                            : config->DlssNrAutoMask.value_or_default();
+        DeferredSlider("Intensity", &intensity, 0.0f, 2.0f, config->DlssNrIntensity.value_or_default(), "%.2f", true);
+        DeferredSlider("Local structure", &structure, 0.0f, 2.0f, config->DlssNrLocalStructure.value_or_default(),
+                       "%.2f", true);
+        DeferredSlider("Local tone", &tone, 0.0f, 2.0f, 0.0f, "%.2f", true);
+        DeferredSlider("Skin structure", &skin, -1.0f, 2.0f, config->DlssNrSkinStructure.value_or_default(), "%.2f",
+                       true);
+        bool mask = autoMask.has_value() ? autoMask.value() : config->DlssNrAutoMask.value_or_default();
         if (ImGui::Checkbox("Auto skin mask", &mask))
-            config->DlssNrPass2AutoMask = mask;
+            autoMask = mask;
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##mask"))
-            config->DlssNrPass2AutoMask = std::optional<bool> {};
-    }
+            autoMask = std::optional<bool> {};
+    };
 
-    if (NrCard card("Pass 3", menuResScale); card.IsOpen())
-    {
-        ImGui::TextWrapped("Defaults: inherit Pass 1; Local tone = 0. Reset restores these defaults.");
-        InheritedProfileCombo("Style", &config->DlssNrPass3Style, inheritedStyles, IM_ARRAYSIZE(inheritedStyles));
-        InheritedProfileCombo("Preset", &config->DlssNrPass3Preset, inheritedPresets, IM_ARRAYSIZE(inheritedPresets));
-        HelpMarker(presetHelp);
-        DeferredSlider("Intensity", &config->DlssNrPass3Intensity, 0.0f, 2.0f,
-                       config->DlssNrIntensity.value_or_default(), "%.2f", true);
-        DeferredSlider("Local structure", &config->DlssNrPass3LocalStructure, 0.0f, 2.0f,
-                       config->DlssNrLocalStructure.value_or_default(), "%.2f", true);
-        DeferredSlider("Local tone", &config->DlssNrPass3LocalTone, 0.0f, 2.0f, 0.0f, "%.2f", true);
-        DeferredSlider("Skin structure", &config->DlssNrPass3SkinStructure, -1.0f, 2.0f,
-                       config->DlssNrSkinStructure.value_or_default(), "%.2f", true);
-        bool mask = config->DlssNrPass3AutoMask.has_value() ? config->DlssNrPass3AutoMask.value()
-                                                            : config->DlssNrAutoMask.value_or_default();
-        if (ImGui::Checkbox("Auto skin mask", &mask))
-            config->DlssNrPass3AutoMask = mask;
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Reset##mask"))
-            config->DlssNrPass3AutoMask = std::optional<bool> {};
-    }
+    if (runningPasses >= 2)
+        laterPass("Pass 2", config->DlssNrPass2Style, config->DlssNrPass2Preset, config->DlssNrPass2Intensity,
+                  config->DlssNrPass2LocalStructure, config->DlssNrPass2LocalTone, config->DlssNrPass2SkinStructure,
+                  config->DlssNrPass2AutoMask);
 
-    const unsigned int visiblePasses = std::clamp(config->DlssNrPasses.value_or_default(), 1u, passLimit);
-    for (unsigned int pass = 3; pass < visiblePasses; ++pass)
+    if (runningPasses >= 3)
+        laterPass("Pass 3", config->DlssNrPass3Style, config->DlssNrPass3Preset, config->DlssNrPass3Intensity,
+                  config->DlssNrPass3LocalStructure, config->DlssNrPass3LocalTone, config->DlssNrPass3SkinStructure,
+                  config->DlssNrPass3AutoMask);
+
+    for (unsigned int pass = 3; pass < runningPasses; ++pass)
     {
         auto& settings = config->DlssNrExtraPasses[pass - 3];
         const std::string passLabel = std::format("Pass {}", pass + 1);
@@ -5904,11 +6091,81 @@ void UpdateMultiViewHint(Config* config)
                                 views.count });
 }
 
+// The picture adjustments (PR #370): eight controls baked into one more layer after the LUT files
+// (DlssNr_LutCustom.h). Live, as the LUT strengths are; all at 0 is no layer.
+static void RenderPostAdjustSection(Config* config)
+{
+    struct Control
+    {
+        const char* label;
+        CustomOptional<float>* opt;
+        float limit;
+        const char* format;
+        const char* tip;
+    };
+    const Control controls[] = {
+        { "Exposure##postadjust", &config->DlssNrPostLutExposure, DlssNr::kAdjustExposureMax, "%+.2f EV",
+          "Brighter or darker overall, in stops: +1 doubles the light, highlights included. On an SDR picture what "
+          "goes past white turns white; an HDR picture keeps its brighter highlights apart." },
+        { "Contrast##postadjust", &config->DlssNrPostLutContrast, DlssNr::kAdjustControlMax, "%+.2f",
+          "More or less contrast around mid grey. Black and white stay where they are; on HDR, highlights above "
+          "paper white are left alone." },
+        { "Gamma##postadjust", &config->DlssNrPostLutGamma, DlssNr::kAdjustControlMax, "%+.2f",
+          "Brighter (+) or darker (-) midtones. Black and white stay where they are." },
+        { "Blacks##postadjust", &config->DlssNrPostLutBlacks, DlssNr::kAdjustControlMax, "%+.2f",
+          "Lifts (+) or deepens (-) the dark tones. Pure black stays black." },
+        { "Whites##postadjust", &config->DlssNrPostLutWhites, DlssNr::kAdjustControlMax, "%+.2f",
+          "Brightens (+) or dims (-) the bright tones. The brightest white stays where it is." },
+        { "Brightness##postadjust", &config->DlssNrPostLutBrightness, DlssNr::kAdjustControlMax, "%+.2f",
+          "Raises (+) or lowers (-) the black level, like a TV's brightness. White stays where it is; lowered, the "
+          "darkest shadows turn black." },
+        { "Temperature##postadjust", &config->DlssNrPostLutTemperature, DlssNr::kAdjustControlMax, "%+.2f",
+          "Warmer (+, more orange) or cooler (-, more blue) white balance. Mid tones keep their brightness; the "
+          "brightest whites of an SDR picture get a little dimmer, as they cannot go above white." },
+        { "Saturation##postadjust", &config->DlssNrPostLutSaturation, DlssNr::kAdjustControlMax, "%+.2f",
+          "More (+) or less (-) colour; -1 is black and white. Colours keep their hue." },
+    };
+
+    const bool stackOn = config->DlssNrPostLutStackEnabled.value_or_default();
+    if (!stackOn)
+        ImGui::TextDisabled("Switched off with Enable LUTs on the LUT stack card.");
+    ImGui::BeginDisabled(!stackOn);
+
+    for (const Control& c : controls)
+    {
+        float value = c.opt->value_or_default();
+        if (ImGui::SliderFloat(c.label, &value, -c.limit, c.limit, c.format, ImGuiSliderFlags_AlwaysClamp))
+            *c.opt = std::clamp(value, -c.limit, c.limit);
+        ImGui::SameLine();
+        const std::string reset = std::string("Reset##reset") + c.label;
+        if (ImGui::SmallButton(reset.c_str()))
+            *c.opt = 0.0f;
+        HelpMarker(c.tip);
+    }
+
+    if (ImGui::SmallButton("Reset all##postadjust"))
+        for (const Control& c : controls)
+            *c.opt = 0.0f;
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    HelpMarker(
+        "Quick picture adjustments, applied after the LUTs above as one more layer (also with no LUT loaded), "
+        "so they run wherever the LUT stack runs: with Neural Rendering on, on the picture it returns; with it "
+        "off, on the OptiScaler upscaler's output. At 0 a control does nothing, and with all at 0 nothing "
+        "extra runs. Enable LUTs on the LUT stack card switches them off and on together with the LUTs.\n"
+        "On HDR pictures Contrast, Gamma, Blacks, Whites and Brightness shape the picture up to the game's paper "
+        "white and leave brighter highlights alone; Exposure moves those too. On HDR10 (PQ) pictures the "
+        "adjustments, like the LUTs, reach up to paper white; anything brighter is graded as paper white.");
+}
+
 void RenderF5LutCard(Config* config, float menuResScale)
 {
     // Its own page, so the card starts open.
     if (NrCard card("LUT stack##f5lut", menuResScale); card.IsOpen())
         RenderPostLutSection(config);
+
+    if (NrCard card("Adjustments##f5lutadjust", menuResScale); card.IsOpen())
+        RenderPostAdjustSection(config);
 }
 
 void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)

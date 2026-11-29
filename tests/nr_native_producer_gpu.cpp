@@ -7,9 +7,15 @@
 //   - the picture is left exactly as it was (bit for bit) when NR does nothing, whatever state it came in,
 //   - the output's fence point completes, and a hard cut is reported and makes the next NR call a reset,
 //   - a cut hint from the adapter restarts the flow,
+//   - guides only (MotionSource=optical): the guides are built without a consumer, picture-sized, current to previous,
+//     with the reset handed over, and NR's guide regions for render-size depth + output-size motion (MVLowRes off),
 //   - the debug views (PR #232): nothing is made for them until one is asked for; each of the seven draws a picture;
 //     the depth view's look (multiplier, linearization) leaves the depth the consumer gets alone, and the depth
-//     alignment moves that depth the way the menu says (DepthAlign_Dx12.h).
+//     alignment moves that depth the way the menu says (DepthAlign_Dx12.h),
+//   - the game's own depth (MotionSource=optical): a render-size subrect inside a larger allocation, resting in
+//     COPY_DEST, placed by DlssNr::OpticalMotion::DepthTransformForRect, lines up with the picture, nothing outside the
+//     subrect is read, the copy is left in COPY_DEST, and a subrect change (dynamic resolution) keeps the trust mask.
+// Argument "debug": with the D3D12 debug layer (barrier states checked).
 //
 //   vcvars64, then from the repo root:
 //   cl /std:c++20 /EHsc /O2 tests\nr_native_producer_gpu.cpp OptiScaler\native\NativeProducer.cpp
@@ -27,11 +33,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include "../OptiScaler/dlssnr/DlssNr_OpticalMotion.h"
 #include "../OptiScaler/native/NativeProducer.h"
+#include "../OptiScaler/shaders/dlssnr/DlssNr_Guides.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -140,14 +149,15 @@ struct Gpu
 
     // A texture filled by fill(x, y, pixel), left in the non-pixel shader resource state.
     ComPtr<ID3D12Resource> Upload(DXGI_FORMAT format, uint32_t bytesPerPixel,
-                                  const std::function<void(uint32_t, uint32_t, uint8_t*)>& fill)
+                                  const std::function<void(uint32_t, uint32_t, uint8_t*)>& fill,
+                                  uint32_t width = kWidth, uint32_t height = kHeight)
     {
         D3D12_HEAP_PROPERTIES heap {};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC desc {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = kWidth;
-        desc.Height = kHeight;
+        desc.Width = width;
+        desc.Height = height;
         desc.DepthOrArraySize = desc.MipLevels = 1;
         desc.Format = format;
         desc.SampleDesc.Count = 1;
@@ -162,8 +172,8 @@ struct Gpu
 
         uint8_t* data = nullptr;
         upload->Map(0, nullptr, (void**) &data);
-        for (uint32_t y = 0; y < kHeight; ++y)
-            for (uint32_t x = 0; x < kWidth; ++x)
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
                 fill(x, y, data + (size_t) y * fp.Footprint.RowPitch + (size_t) x * bytesPerPixel);
         upload->Unmap(0, nullptr);
 
@@ -401,8 +411,20 @@ struct NrCalls
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1 && strcmp(argv[1], "debug") == 0)
+    {
+        ComPtr<ID3D12Debug> debug;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+        {
+            debug->EnableDebugLayer();
+            printf("D3D12 debug layer on\n");
+        }
+        else
+            printf("no D3D12 debug layer on this machine\n");
+    }
+
     Gpu gpu;
 
     if (!gpu.Init())
@@ -445,6 +467,7 @@ int main()
     ID3D12CommandQueue* runQueue = nullptr; // the queue a frame runs on (null: gpu.queue)
     bool waitDone = true;                   // wait for the frame's work before returning
     std::vector<ComPtr<ID3D12Resource>> keep; // a frame's textures, alive while its work may still run
+    std::function<void(native::FrameInput&)> changeInput; // set: changes the frame's input before it runs
 
     auto frame = [&](const Scene& s, D3D12_RESOURCE_STATES state, bool withDepth, bool applyOn, bool cutHint,
                      native::FrameOutput& output, std::vector<uint8_t>* before, std::vector<uint8_t>* after)
@@ -482,6 +505,9 @@ int main()
             input.depthHeight = kHeight;
             input.depthReversed = true;
         }
+
+        if (changeInput)
+            changeInput(input);
 
         native::NativeProducer::Options options = extra;
         options.apply = applyOn;
@@ -803,6 +829,109 @@ int main()
         readGuideDepth = false;
     }
 
+    // MotionSource=optical hands the flow the game's own depth: the Finished Picture pass's copy of the upscaler call's
+    // depth, the game's allocation with the render subrect where the game drew it, resting in COPY_DEST.
+    printf("the game's own depth: a render-size subrect, in COPY_DEST\n");
+    {
+        readGuideDepth = true;
+        const Scene scene { 7, 300, 20.0f, 5.0f };
+        frame(scene, kRead, true, true, false, output, nullptr, nullptr);
+        frame(scene, kRead, true, true, false, output, nullptr, nullptr);
+        const auto plain = guideDepth; // the picture-size depth's guide
+
+        constexpr float kOutside = 0.9f; // what the allocation holds outside the subrect: a near surface, never read
+        const auto gameDepth = [&](const DlssNr::OpticalMotion::DepthRect& rect)
+        {
+            auto tex = gpu.Upload(
+                DXGI_FORMAT_R32_FLOAT, 4,
+                [&](uint32_t x, uint32_t y, uint8_t* px)
+                {
+                    float d = kOutside;
+                    if (x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height)
+                    {
+                        // The render pixel's centre in the picture: the scene drawn at render size
+                        const float sx = ((float) (x - rect.x) + 0.5f) * kWidth / rect.width;
+                        const float sy = ((float) (y - rect.y) + 0.5f) * kHeight / rect.height;
+                        d = 0.1f / (InSquare(scene, (uint32_t) sx, (uint32_t) sy) ? scene.squareZ : scene.backgroundZ);
+                    }
+                    memcpy(px, &d, 4);
+                },
+                rect.allocationWidth, rect.allocationHeight);
+            Change(gpu, tex.Get(), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.Submit();
+            return tex;
+        };
+
+        // The share of the picture whose depth guide differs from the picture-size depth's, and whether any pixel took
+        // the allocation's outside
+        const auto compare = [&](double& differs, bool& outside)
+        {
+            size_t n = 0;
+            outside = false;
+            for (size_t i = 0; i < guideDepth.size() && i < plain.size(); ++i)
+            {
+                n += std::fabs(guideDepth[i] - plain[i]) > 1e-6f;
+                outside |= std::fabs(guideDepth[i] - kOutside) < 1e-6f;
+            }
+            differs = plain.empty() || guideDepth.size() != plain.size() ? 1.0 : (double) n / plain.size();
+        };
+
+        const auto run = [&](ID3D12Resource* tex, const DlssNr::OpticalMotion::DepthRect& rect)
+        {
+            changeInput = [&](native::FrameInput& in)
+            {
+                in.depth[0] = tex;
+                in.depthCount = 1;
+                in.depthView = DXGI_FORMAT_R32_FLOAT;
+                in.depthWidth = rect.allocationWidth;
+                in.depthHeight = rect.allocationHeight;
+                in.depthReversed = true;
+                in.depthState = D3D12_RESOURCE_STATE_COPY_DEST;
+            };
+            extra.gameDepth = true;
+            DlssNr::OpticalMotion::DepthTransformForRect(rect, kWidth, kHeight, extra.depthTransform);
+            auto r = frame(scene, kRead, true, true, false, output, nullptr, nullptr);
+            changeInput = nullptr;
+            return r;
+        };
+
+        // 2/3 of the picture (a Quality upscale) at (40, 24) in an allocation larger than both
+        const DlssNr::OpticalMotion::DepthRect quality { 1100, 700, 40, 24, 853, 480 };
+        auto tex = gameDepth(quality);
+        auto r = run(tex.Get(), quality);
+        double differs = 1.0;
+        bool outside = true;
+        compare(differs, outside);
+        printf("  quality subrect: %.4f of the guide differs from the picture-size depth's\n", differs);
+        ok &= Check("the game's depth at its subrect lines up with the picture (under 1% differs: the square's rim)",
+                    r.submitted && differs < 0.01);
+        ok &= Check("... nothing outside the subrect is read", !outside);
+
+        // The copy is left in COPY_DEST: a barrier from COPY_DEST is valid (the debug layer checks it)
+        Change(gpu, tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+        gpu.Submit();
+        Change(gpu, tex.Get(), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.Submit();
+
+        // Dynamic resolution: another subrect the next frame. The same scene: the trust mask carries on (no full
+        // distrust), unlike a change of the menu's alignment.
+        const DlssNr::OpticalMotion::DepthRect lower { 1100, 700, 0, 0, 640, 360 };
+        auto tex2 = gameDepth(lower);
+        r = run(tex2.Get(), lower);
+        compare(differs, outside);
+        printf("  half-size subrect: %.4f differs, distrusted %.3f\n", differs, r.distrustedShare);
+        ok &= Check("a subrect change lines up too and keeps the flow and the consumer",
+                    r.flowValid && r.nativeRan && differs < 0.015 && !outside);
+        ok &= Check("... and does not distrust the whole picture", r.distrustedShare < 0.5f);
+
+        extra.gameDepth = false;
+        extra.depthTransform[0] = extra.depthTransform[1] = 1.0f;
+        extra.depthTransform[2] = extra.depthTransform[3] = 0.0f;
+        keep.push_back(tex);
+        keep.push_back(tex2);
+        readGuideDepth = false;
+    }
+
     // The caller's queue changes between frames (NBA 2K27: frame generation's game queue comes and goes at a screen
     // change). Every list uses the same textures, so a list on another queue must not run while the last one still
     // does: the frame is skipped (a CPU check, no GPU wait across queues) until it has finished.
@@ -851,6 +980,158 @@ int main()
             ok &= Check("... and NR's history restarts after the skipped frame", nr.count != resetsBefore && nr.reset);
             keep.clear();
         }
+    }
+
+    printf("guides only, for the Finished Picture beside the game's upscaler (MotionSource=optical)\n");
+    {
+        // A producer of its own, as NativeDriver keeps it while the game calls its upscaler: no depth (the finder
+        // stands down), no consumer; the guides are built for the Finished Picture pass that runs after the list.
+        native::NativeProducer optical;
+        ok &= Check("made", optical.Init(gpu.device.Get()));
+
+        native::NativeProducer::Options guidesOnly;
+        guidesOnly.guidesOnly = true;
+        const int calls = nr.count;
+        native::NativeProducer::Result r;
+        int built = 0;
+
+        for (int k = 0; k < 8; ++k)
+        {
+            auto picture = Colour(gpu, Scene { 7, 300.0f + 12.0f * k, 20.0f, 5.0f });
+            Change(gpu, picture.Get(), kRead, kPresent);
+            gpu.Submit();
+
+            native::FrameInput input;
+            input.picture = picture.Get();
+            input.pictureFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            input.pictureState = kPresent;
+            input.width = kWidth;
+            input.height = kHeight;
+            r = optical.Run(gpu.queue.Get(), input, guidesOnly, applyNr, output);
+            built += r.guidesBuilt ? 1 : 0;
+
+            if (k == 0)
+                ok &= Check("first frame: no flow, no guides", r.submitted && !r.guidesBuilt);
+
+            output.done.fence->SetEventOnCompletion(output.done.value, gpu.event);
+            WaitForSingleObject(gpu.event, 5000);
+        }
+
+        ok &= Check("later frames: the guides are built and say so", r.submitted && r.guidesBuilt && built >= 5);
+        ok &= Check("the consumer is never called, nothing is processed", nr.count == calls && !output.processed);
+
+        ID3D12Resource* motion = optical.Trust()->GuideMotion();
+        const auto motionDesc = motion->GetDesc();
+        ok &= Check("the motion is RGBA16F at the picture's size", motionDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                                                                   motionDesc.Width == kWidth &&
+                                                                   motionDesc.Height == kHeight);
+        ok &= Check("the trust mask is there for the history distrust", optical.Trust()->Mask() != nullptr);
+
+        // In picture pixels, current to previous (the game's motion vector direction): the square moved 12 px right,
+        // so a pixel inside it came from 12 px to its left
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
+        UINT64 total = 0;
+        gpu.device->GetCopyableFootprints(&motionDesc, 0, 1, 0, &fp, nullptr, nullptr, &total);
+        auto readback = gpu.Buffer(total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        Change(gpu, motion, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dst {}, src {};
+        dst.pResource = readback.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = fp;
+        src.pResource = motion;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        gpu.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        Change(gpu, motion, D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+        gpu.Submit();
+
+        const auto half = [](uint16_t h)
+        {
+            const uint32_t sign = (h & 0x8000u) << 16, exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
+            uint32_t bits = exponent == 0 ? sign : sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
+            float f;
+            memcpy(&f, &bits, 4);
+            return f;
+        };
+        const float squareLeft = 300.0f + 12.0f * 7;
+        float sumX = 0, sumY = 0;
+        int samples = 0;
+        uint8_t* data = nullptr;
+        readback->Map(0, nullptr, (void**) &data);
+
+        for (uint32_t y = 300; y < 420; y += 8)
+            for (uint32_t x = (uint32_t) squareLeft + 40; x < (uint32_t) squareLeft + 160; x += 8)
+            {
+                const uint16_t* px = (const uint16_t*) (data + (size_t) y * fp.Footprint.RowPitch + (size_t) x * 8);
+                sumX += half(px[0]);
+                sumY += half(px[1]);
+                ++samples;
+            }
+
+        readback->Unmap(0, nullptr);
+        const float mvX = sumX / samples, mvY = sumY / samples;
+        printf("    guide motion inside the square: %.2f, %.2f px\n", mvX, mvY);
+        ok &= Check("the motion inside the moving square is -12, 0 picture pixels", std::fabs(mvX + 12.0f) < 1.5f &&
+                                                                                   std::fabs(mvY) < 1.0f);
+
+        // How the Finished Picture pass describes it to NR (DlssNr_Late.inl): the game's depth at its render size, this
+        // motion at the output (picture) size, MotionVectorsLowResolution false, no motion subrect base. The regions
+        // DlssNr_Dx12::Dispatch resolves from the real resources: the whole motion texture, the depth's render rect.
+        const auto regions = DlssNr::ResolveGuideRegions({ kWidth / 2, kHeight / 2 },
+                                                         { (unsigned) motionDesc.Width, motionDesc.Height },
+                                                         { kWidth / 2, kHeight / 2 }, { kWidth, kHeight }, false, 0,
+                                                         0, 0, 0);
+        ok &= Check("render-size depth + output-size motion: motion region is the whole picture",
+                    regions.motion.x == 0 && regions.motion.y == 0 && regions.motion.width == kWidth &&
+                        regions.motion.height == kHeight);
+        ok &= Check("... and the depth region the render size", regions.depth.width == kWidth / 2 &&
+                                                                regions.depth.height == kHeight / 2);
+
+        // A hard cut: the flow's reset reaches the reader of the guides once, as it would reach a consumer
+        int resets = 0;
+
+        for (int k = 0; k < 10; ++k)
+        {
+            Scene next { 91, -1, 4.0f, 4.0f };
+            next.darkTop = true;
+            auto picture = Colour(gpu, next);
+            native::FrameInput input;
+            input.picture = picture.Get();
+            input.pictureFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            input.pictureState = kRead;
+            input.width = kWidth;
+            input.height = kHeight;
+            r = optical.Run(gpu.queue.Get(), input, guidesOnly, applyNr, output);
+            resets += r.guidesBuilt && r.guidesReset ? 1 : 0;
+            output.done.fence->SetEventOnCompletion(output.done.value, gpu.event);
+            WaitForSingleObject(gpu.event, 5000);
+        }
+
+        ok &= Check("a hard cut hands the reader one reset", resets == 1);
+        ok &= Check("the consumer was still never called", nr.count == calls);
+    }
+
+    // With the debug layer: any error it stored (a barrier from the wrong state, a view of the wrong format) fails the run
+    if (ComPtr<ID3D12InfoQueue> info; argc > 1 && strcmp(argv[1], "debug") == 0 && SUCCEEDED(gpu.device.As(&info)))
+    {
+        UINT64 errors = 0;
+        for (UINT64 i = 0, n = info->GetNumStoredMessages(); i < n; ++i)
+        {
+            SIZE_T size = 0;
+            info->GetMessage(i, nullptr, &size);
+            std::vector<char> bytes(size);
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+            if (SUCCEEDED(info->GetMessage(i, message, &size)) &&
+                (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+                 message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION))
+            {
+                if (errors < 10)
+                    printf("  debug layer: %s\n", message->pDescription);
+                ++errors;
+            }
+        }
+        printf("  debug layer: %llu messages stored, %llu errors%s", (unsigned long long) info->GetNumStoredMessages(),
+               (unsigned long long) errors, "\n");
+        ok &= Check("the debug layer stored no error", errors == 0);
     }
 
     printf(ok ? "all passed\n" : "FAILED\n");

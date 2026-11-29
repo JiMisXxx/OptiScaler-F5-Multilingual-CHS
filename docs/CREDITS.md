@@ -4,6 +4,20 @@ This fork was itself forked from [wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass](htt
 
 Colour processing is derived from [RenoDX by clshortfuse](https://github.com/clshortfuse/renodx). See the [RenoDX attribution and licence](../Licenses/RenoDX_ATTRIBUTION.txt) for details.
 
+## Upstream fixes (late November 2026)
+
+Three rounds of fixes are ported from [upstream OptiScaler](https://github.com/optiscaler/OptiScaler) (GPL-3.0) and
+adapted to this fork: the release/0.9 port-back wave, COMDAT folding off and the Streamline loader-lock hang; device, NGX
+and feature lifetime, the upscaler and frame generation crash sweep and the HUD fix crashes; the DLSS file paths, the DXGI
+and DirectX 11 frame generation wave, ReShade and Special K loading, loading at the game's start, and RCAS. By cdozdil
+(`19dc6b89`, `19e61cf8`, `2db37a74`, `35bbbc5e`, `5f1682ef`, `80df3dda`, `ace69e3e`, `c406f0d4`, `d57e3eb9`, `e4b0d5fb`, `8c871fcf`, `89454148`, `9c233668`, `299f835b`, `567111a2`, `16511c09`, `1636f16c`, `c86091a9`, `b051ab74`, `8a72f5cf`, `c3b6009f`, `d1943a2f`, `7c261a8c`, `d57e3eb9`, `7a094c0f`, `bfe6fd6b`, `4fedfcc2`, `f216e787`, `10a3f9d6`, `d948ff83`, `da75a9b3`, `5f8af501`, `31d7ff67`, `5b23d086`, `6bcce9ca`, `4ef89e92`, `655924e1`, `8dda6985`, `fb380513`, `e5898939`, `2a40e206`, `b4a47344`, `ba62a6fa`, `52f2df0e`, `8fc1fdf0`, `75e04c3e`, `3e32aacd`, `291ac894`, `2c25fcfe`, `75e34d90`, `e110915f`, `7dd4c228`, `00f300f4`, `ce091cfc`, `82569a55`, `161669ae`, `09d401f9`, `3922d9f6`, `33c1ec0e`, `cb5bdc85`, `ceeafe35`, `c30e387b`, `24e1892d`, `559fca7e`, `7723b4f2`, `cf9dde54`), and the XeLL device selection with ReShade by williamstosh (`14f8e39a`, upstream #1333). The NGX client count,
+the single feature-path builder, the per-chain frame counter, the TLS-callback check before the exe entry hook and the
+host tests are this fork's own.
+
+## Optional FSR 4 shader overrides
+
+The optional `get_compatible_fsr4.ps1` downloader fetches precompiled DLLs from [zgauthier2000/fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides) (GPL-2.0-or-later). That project patches AMD's FidelityFX upscaler DLL (AMD's notice, MIT) with its own shader rewrites. No patched DLL is redistributed in this package; see [FSR4-OVERRIDES.md](FSR4-OVERRIDES.md).
+
 ## DLSS-NR exposure controls
 
 Automatic exposure from the HDR frame, the wider exposure Trim range and the Trim Anchor points are @mattjaas's work, from [wilsjo2's PR #77](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/pull/77), adapted onto this fork's code.
@@ -65,6 +79,18 @@ FakeMichau (`de2626f1`, `63463bde`, `760ae412`, `941ce6a1`, `e6a4c3e8`, `db646bc
 `a0161cd9`, `6febb35b`), cdozdil (`c2a40331`, `6ce1b1a4`) and Michael Robles (@dashdogy; `9302028e`, `91ab9fe3`,
 `5f69a25d`). The provider lookup, the menu pages and cards, and the hooks onto this fork's NGX, FFX and Streamline layers
 are this fork's own.
+
+## Contributions by @dacampsss (November 2026)
+
+Four features are @dacampsss's (Daltro Augusto) work, merged through take-over PRs that keep their commits and authorship:
+the realtime picture Adjustments of the F5LUT stack ([PR #370](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/370),
+merged as #384), the DLSS preset controls with DLSS w/Dx12
+([PR #369](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/369), merged as #381), and an honest Final Image
+Composition on SDR frames ([PR #371](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/371), merged as #380), and
+the GPU and CPU hardware rows of the FPS overlay ([PR #368](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/368),
+merged as #386), whose sensor readers come from Optiscaler-Venom by LorenzoKy.
+The integration into this fork's layers, the HDR colour rework of the Adjustments, the security rework of the hardware rows
+(bounded, read-only sensor readers; the AMD CPU metrics reader removed) and the review fixes are this fork's own.
 
 ## Inter font
 
