@@ -295,7 +295,10 @@ lloutput::OutputPlan InputCommon::plan_output(API api, IUnknown* pDevice)
     in.side = native::lowlatency::XefgSide();
     in.forceLatencyFlex = Config::Instance()->FN_ForceLatencyFlex.value_or_default();
     in.frameCapOnly = Config::Instance()->FramerateFrameCapOnly.value_or_default();
-    in.multiFrame = state.dlssgDetectedInterpolationCount > 1 || state.dlssgLastSetMode == sl::DLSSGMode::eDynamic;
+    // Another XeFG behind the game's DLSS-G (DLSS Enabler's) knows its frames and paces with XeLL: not multi frame for
+    // the plan, taking XeLL away under it hangs the GPU
+    in.multiFrame = (state.dlssgDetectedInterpolationCount > 1 || state.dlssgLastSetMode == sl::DLSSGMode::eDynamic) &&
+                    !xefg_sends_markers();
     in.inputFeedsXell = incompatibility(activeInput.load(), LowLatencyMode::XeLL) == nullptr;
     return lloutput::PlanOutput(in);
 }
@@ -1347,6 +1350,7 @@ void InputCommon::xefg_marker(void* xellContext, uint32_t frame_id, uint32_t mar
     }
 
     auto index = marker - 80860000;
+    xefg_marker_present = present_count + 1;
 
     if (!seen[index].exchange(true))
         LOG_INFO("XeFG sends XeLL marker {} ({}), frame id {}", marker, magic_enum::enum_name(type), frame_id);
@@ -1541,7 +1545,7 @@ void InputCommon::update()
         const bool playerForcedOn =
             config->FN_ForceReflex.value_for_config().value_or(ForceReflex::InGame) == ForceReflex::ForceEnable;
         const bool wanted = multiFrame && fakenvapi::isUsingAsMainNvapi() && !UsesXeFGApi(state.activeFgOutput) &&
-                            activeOutput != LowLatencyMode::FpsLimiter && !playerForcedOn;
+                            activeOutput != LowLatencyMode::FpsLimiter && !playerForcedOn && !xefg_sends_markers();
 
         if (wanted && !toldForceDisable)
         {

@@ -86,6 +86,9 @@ class InputCommon
     // it last marked
     inline static std::atomic<ID3D12CommandQueue*> xefg_present_queue = nullptr;
     inline static std::atomic_uint64_t xefg_frame_id = 0;
+    // The present any XeFG (also one OptiScaler doesn't own, DLSS Enabler's behind the game's DLSS-G) last sent its
+    // XeLL markers on, 0 = never
+    inline static std::atomic_uint64_t xefg_marker_present = 0;
     // Time the low latency output slept since XeFG's Dynamic MFG last asked (the frame time the game doesn't need)
     inline static std::atomic<double> slept_ms = 0.0;
 
@@ -97,6 +100,14 @@ class InputCommon
     static bool reports_frame_generation(LowLatencyInput input)
     {
         auto last = last_fg_present[static_cast<size_t>(input)].load();
+        return last != 0 && present_count + 1 - last < 20;
+    }
+
+    // An XeFG sent XeLL markers within the last 20 presents: its frames are paced with XeLL, so multi frame
+    // generation must not take the XeLL output or fakenvapi's low latency away under it (that hangs the GPU)
+    static bool xefg_sends_markers()
+    {
+        auto last = xefg_marker_present.load();
         return last != 0 && present_count + 1 - last < 20;
     }
 
