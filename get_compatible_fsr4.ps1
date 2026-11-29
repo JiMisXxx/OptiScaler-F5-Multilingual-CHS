@@ -29,6 +29,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# Windows PowerShell 5.1 can still default to TLS 1.0/1.1, which GitHub refuses: allow TLS 1.2 for the download
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+# The only place archives are downloaded from (on top of the pinned SHA-256 of every archive and DLL)
+$allowedUrlPrefix = 'https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/'
 $variantSpecified = $PSBoundParameters.ContainsKey('Variant')
 
 $manifestPath = Join-Path $PSScriptRoot 'redist/fsr4/manifest.json'
@@ -200,6 +206,9 @@ function Resolve-GpuFamily([string]$Override) {
 # ---- Manifest sanity: a broken manifest must fail before touching the game folder ------------------------------------
 foreach ($archive in $manifest.archives.PSObject.Properties) {
     if ($archive.Value.sha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "Bad archive SHA-256 in manifest: $($archive.Name)" }
+    if (-not ([string]$archive.Value.url).StartsWith($allowedUrlPrefix, [StringComparison]::Ordinal)) {
+        throw "Archive URL outside the upstream release downloads in manifest: $($archive.Name) ($($archive.Value.url))"
+    }
     foreach ($hash in $archive.Value.variants.PSObject.Properties) {
         if ($hash.Value -notmatch '^[0-9A-Fa-f]{64}$') { throw "Bad DLL SHA-256 in manifest: $($archive.Name)/$($hash.Name)" }
     }
@@ -221,9 +230,12 @@ $destinationPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPath
 if (-not (Test-Path -LiteralPath $destinationPath -PathType Container)) {
     throw "Destination is not a folder: $destinationPath"
 }
+# An installed OptiScaler: the extracted package still has OptiScaler.dll, an installed one has it renamed by the setup
+# (dxgi.dll, winmm.dll, ...) but always has OptiScaler.ini next to it
 $hostPath = Join-Path $destinationPath $manifest.target.hostFileName
-if (-not (Test-Path -LiteralPath $hostPath -PathType Leaf)) {
-    throw "Destination must be the game folder containing $($manifest.target.hostFileName): $destinationPath"
+$iniPath = Join-Path $destinationPath 'OptiScaler.ini'
+if (-not (Test-Path -LiteralPath $hostPath -PathType Leaf) -and -not (Test-Path -LiteralPath $iniPath -PathType Leaf)) {
+    throw "Destination must be the game folder with OptiScaler in it ($($manifest.target.hostFileName) or OptiScaler.ini): $destinationPath"
 }
 $relativeDir = $manifest.target.relativeDirectory -replace '/', [IO.Path]::DirectorySeparatorChar
 $targetDir = Join-Path $destinationPath $relativeDir

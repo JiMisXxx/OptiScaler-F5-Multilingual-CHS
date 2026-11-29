@@ -8,6 +8,7 @@ Manifest: [`redist/fsr4/manifest.json`](../redist/fsr4/manifest.json) — archiv
 
 ## Warnings — read before running
 
+- **Not tested by the OptiScaler-F5 team.** We have no Radeon RX 6000 / RX 7000 or RDNA 2/3 iGPU to try it on; the script's checks were tested, the DLLs in games were not. Report problems with your GPU, game, variant and `OptiScaler.log`, and use `-Restore` to undo.
 - **Single-player games only.** These are modified game binaries. Never use them in online games or games with anti-cheat; anti-cheat can treat the replacement as tampering.
 - **Not for Radeon RX 9000 / RDNA4.** The upstream builds do not support those cards; the script refuses them.
 - **The DLLs are not Authenticode-signed.** The patch removes AMD's signature. Integrity is verified only by SHA-256 against the pinned manifest. Do not disable antivirus to use them; check the hash instead.
@@ -18,13 +19,13 @@ Manifest: [`redist/fsr4/manifest.json`](../redist/fsr4/manifest.json) — archiv
 
 ## Usage
 
-Open PowerShell in the folder that contains `get_compatible_fsr4.ps1` (the package root, next to `OptiScaler.dll`):
+Run it either in the extracted package before you install it, or in a game folder where OptiScaler is already installed (the setup renames `OptiScaler.dll` to `dxgi.dll`, `winmm.dll` and so on; the script recognises the folder by `OptiScaler.ini`). Open PowerShell in the folder that contains `get_compatible_fsr4.ps1`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\get_compatible_fsr4.ps1
 ```
 
-`-Destination` is optional: when omitted it defaults to the folder containing the script (`$PSScriptRoot`), i.e. the extracted package root next to `OptiScaler.dll`. If you run the script from somewhere else, pass the game folder explicitly. That folder must contain `OptiScaler.dll` and an `OptiScaler` folder. The script writes `OptiScaler\amd_fidelityfx_upscaler_dx12.dll`, keeps `OptiScaler\amd_fidelityfx_upscaler_dx12.dll.orig`, and records what it installed in `OptiScaler\.fsr4-override.json`.
+`-Destination` is optional: when omitted it defaults to the folder containing the script (`$PSScriptRoot`), i.e. the extracted package root next to `OptiScaler.dll`. If you run the script from somewhere else, pass the game folder explicitly. That folder must contain `OptiScaler.dll` or `OptiScaler.ini`, and an `OptiScaler` folder. The script writes `OptiScaler\amd_fidelityfx_upscaler_dx12.dll`, keeps `OptiScaler\amd_fidelityfx_upscaler_dx12.dll.orig`, and records what it installed in `OptiScaler\.fsr4-override.json`.
 
 The script first asks `Variant [1/2/3/4] (Enter = 1):`; choose `1` for `exact`, `2` for `lossy`, `3` for `lite` or `4` for `lite-lossy`. Names are accepted too, including `exact-lossy` as an alias for `lossy`. Pressing Enter selects `exact`. It then prints the warnings and asks `Accept [y/N]:`. Type `Y` and press Enter to continue; just pressing Enter, `N`, or anything else cancels with no changes. Pass `-Variant` and `-AcceptThirdPartyDll` explicitly for unattended runs to skip both prompts.
 
@@ -56,7 +57,7 @@ Detection uses the PCI device ID first (`VEN_1002&DEV_xxxx`) and the adapter nam
 
 - `-Destination <folder>`: game folder to patch. Defaults to the script's own folder (`$PSScriptRoot`), so it can be omitted when running from the extracted package root.
 - `-Variant <name>`: `exact` (default), `lossy`, `lite` or `lite-lossy`; `exact-lossy` is accepted as an alias for `lossy`. Omit it to get the interactive chooser; pass it explicitly to skip that prompt.
-- `-ArchivePath <file.zip>`: use a previously downloaded pinned ZIP instead of downloading; its SHA-256 is still checked. Downloads are cached under `.dependencies\fsr4\<version>\` next to the script.
+- `-ArchivePath <file.zip>`: use a previously downloaded pinned ZIP instead of downloading; its SHA-256 is still checked. Downloads come only from the upstream project's GitHub release (the script refuses any other URL in the manifest). Downloads are cached under `.dependencies\fsr4\<version>\` next to the script.
 - `-Restore`: put the `.orig` backup back and remove the marker. No confirmation switch is needed for a restore.
 - `-AcceptThirdPartyDll`: optional shortcut for unattended installs. It acknowledges the warnings above without the `Accept [y/N]:` prompt; the warnings are still printed.
 
