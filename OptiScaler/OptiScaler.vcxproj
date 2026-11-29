@@ -767,6 +767,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dllmain.h" />
     <ClInclude Include="menu\menu_dx_base.h" />
     <ClInclude Include="menu\menu_common.h" />
+    <ClInclude Include="menu\overlay_sensor_parsers.h" />
+    <ClInclude Include="menu\overlay_telemetry.h" />
     <ClInclude Include="plugins\PluginApi.h" />
     <ClInclude Include="..\plugin_sdk\optiscaler_plugin.h" />
     <ClInclude Include="menu\menu_dx11.h" />
@@ -1161,6 +1163,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="hooks\D3D11_Hooks.cpp" />
     <ClCompile Include="hooks\Vulkan_Hooks.cpp" />
     <ClCompile Include="menu\menu_common.cpp" />
+    <ClCompile Include="menu\overlay_telemetry.cpp" />
     <ClCompile Include="menu\PluginsPage.cpp" />
     <ClCompile Include="menu\NotificationsPage.cpp" />
     <ClCompile Include="menu\StatusPage.cpp" />

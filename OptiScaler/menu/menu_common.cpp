@@ -8735,10 +8735,15 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
 
         ImGui::Spacing();
         ImGui::TextUnformatted("Hardware (Simple and above)");
-        MenuCommon::ShowHelpMarker("GPU: driver (temp, hotspot, power, usage). CPU: AMD/HWiNFO/Afterburner/Core Temp "
-                                   "(temp), PDH/hwmon (usage).");
+        MenuCommon::ShowHelpMarker(
+            "GPU: driver (temp, hotspot, power, usage). CPU temperature: HWiNFO, MSI Afterburner, "
+            "Core Temp or an AMD APU's driver. CPU usage: Windows (PDH) or hwmon under Proton.");
 
-        const auto cpuSensors = OverlayTelemetry::QueryCpuSensorAvailability(ctx.state);
+        // What the last CPU poll found; opening the menu polls nothing. Until a CPU row has been on once, the CPU
+        // options stay open: whether a sensor app is running is not known yet.
+        const auto cpuSensors = OverlayTelemetry::PeekCpuSensorAvailability();
+        const bool noCpuTemp = cpuSensors.known && !cpuSensors.temp;
+        const bool noCpuHotspot = cpuSensors.known && !cpuSensors.hotspot;
 
         bool gpuTemp = config->FpsOverlayShowGpuTemp.value_or_default();
         if (ImGui::Checkbox("GPU Temperature", &gpuTemp))
@@ -8762,24 +8767,27 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
 
         bool cpuTemp = config->FpsOverlayShowCpuTemp.value_or_default();
         // Keep an already enabled option editable so it can be turned off from the menu.
-        ImGui::BeginDisabled(!cpuSensors.temp && !cpuTemp);
+        ImGui::BeginDisabled(noCpuTemp && !cpuTemp);
         if (ImGui::Checkbox("CPU Temperature", &cpuTemp))
             config->FpsOverlayShowCpuTemp = cpuTemp;
         ImGui::EndDisabled();
-        ShowTooltip(cpuSensors.temp ? "CPU temperature, same colors as GPU" : "No CPU temp source detected");
-        if (!cpuSensors.temp)
+        ShowTooltip(noCpuTemp ? "No CPU temperature source: Windows has none without a sensor app. Run HWiNFO (Shared "
+                                "Memory Support on), MSI Afterburner or Core Temp."
+                              : "CPU temperature, same colors as GPU. Needs HWiNFO (Shared Memory Support on), MSI "
+                                "Afterburner or Core Temp running, or an AMD APU.");
+        if (noCpuTemp)
         {
             ImGui::SameLine();
             ImGui::TextDisabled("(no source)");
         }
 
         bool cpuHotspot = config->FpsOverlayShowCpuHotspot.value_or_default();
-        ImGui::BeginDisabled(!cpuSensors.hotspot && !cpuHotspot);
+        ImGui::BeginDisabled(noCpuHotspot && !cpuHotspot);
         if (ImGui::Checkbox("CPU Hotspot", &cpuHotspot))
             config->FpsOverlayShowCpuHotspot = cpuHotspot;
         ImGui::EndDisabled();
-        ShowTooltip(cpuSensors.hotspot ? "Hottest CPU core or CCD" : "No CPU hotspot source detected");
-        if (!cpuSensors.hotspot)
+        ShowTooltip(noCpuHotspot ? "No CPU hotspot source detected" : "Hottest CPU core or CCD");
+        if (noCpuHotspot)
         {
             ImGui::SameLine();
             ImGui::TextDisabled("(no source)");
