@@ -1,9 +1,9 @@
 #pragma once
 
-// Parsers for the shared memory blocks other programs publish (HWiNFO64, MSI Afterburner), kept free of Windows calls so
-// tests/overlay_sensor_parsers_smoke.cpp can feed them broken data. The blocks belong to other processes and can be any
-// version, half written or cut short: every element and every string is read through a View that checks it lies inside
-// the mapped bytes, and strings are only read within their own field (they need not end in a NUL).
+// Parsers for the shared memory blocks other programs publish (HWiNFO64, MSI Afterburner), kept free of Windows calls
+// so tests/overlay_sensor_parsers_smoke.cpp can feed them broken data. The blocks belong to other processes and can be
+// any version, half written or cut short: every element and every string is read through a View that checks it lies
+// inside the mapped bytes, and strings are only read within their own field (they need not end in a NUL).
 
 #include "overlay_telemetry.h"
 
@@ -45,7 +45,8 @@ inline bool FieldContains(const char* field, size_t fieldSize, const char* needl
     for (size_t start = 0; start + needleLength <= length; ++start)
     {
         size_t i = 0;
-        while (i < needleLength && std::tolower((unsigned char) field[start + i]) == std::tolower((unsigned char) needle[i]))
+        while (i < needleLength &&
+               std::tolower((unsigned char) field[start + i]) == std::tolower((unsigned char) needle[i]))
             ++i;
 
         if (i == needleLength)
@@ -62,7 +63,10 @@ inline bool FieldEquals(const char* field, size_t fieldSize, const char* text)
     return length == std::strlen(text) && FieldContains(field, fieldSize, text);
 }
 
-template <size_t N> bool Contains(const char (&field)[N], const char* needle) { return FieldContains(field, N, needle); }
+template <size_t N> bool Contains(const char (&field)[N], const char* needle)
+{
+    return FieldContains(field, N, needle);
+}
 
 template <size_t N> bool Equals(const char (&field)[N], const char* text) { return FieldEquals(field, N, text); }
 
@@ -147,11 +151,20 @@ struct Found
 inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, const char* gpuName)
 {
     Found found;
-    const auto* hdr = view.At<HWiNFOHeader>(0);
+    const auto* mapped = view.At<HWiNFOHeader>(0);
 
-    if (hdr == nullptr || hdr->signature != kHwInfoSignature ||
-        hdr->readingElementSize < sizeof(HWiNFOReadingPrefix) || hdr->readingElementCount > 16384 ||
-        hdr->sensorElementSize < sizeof(HWiNFOSensorPrefix) || hdr->sensorElementCount > 1024)
+    if (mapped == nullptr)
+        return found;
+
+    // One copy, checked once: the other process may change its header while this reads (a count or size changed after
+    // the check could make the loops run for billions of steps)
+    HWiNFOHeader header;
+    std::memcpy(&header, mapped, sizeof(header));
+    const HWiNFOHeader* hdr = &header;
+
+    if (hdr->signature != kHwInfoSignature || hdr->readingElementSize < sizeof(HWiNFOReadingPrefix) ||
+        hdr->readingElementCount > 16384 || hdr->sensorElementSize < sizeof(HWiNFOSensorPrefix) ||
+        hdr->sensorElementCount > 1024)
     {
         return found;
     }
@@ -213,23 +226,6 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
                     found.cpu = true;
                 }
             }
-            else if (r->readingType == 5 && !cpu->powerW.has_value() &&
-                     (Contains(label, "CPU Package Power") || Contains(label, "CPU PPT")))
-            {
-                cpu->powerW = r->value;
-            }
-            else if (r->readingType == 2 && !cpu->voltageV.has_value() &&
-                     (Contains(label, "CPU Core Voltage") || Contains(label, "Vcore") || Contains(label, "CPU Core VID")))
-            {
-                cpu->voltageV = r->value;
-            }
-            else if (r->readingType == 6 && !cpu->clockMhz.has_value() &&
-                     (Contains(label, "Core Clocks") || Contains(label, "Core 0 Clock") ||
-                      Contains(label, "Core #0 Clock")) &&
-                     r->value < 100000.0)
-            {
-                cpu->clockMhz = static_cast<uint32_t>(std::lround(r->value));
-            }
         }
 
         if (gpu != nullptr && (!gpuSensorFound || sensorIsGpu(r->sensorIndex)))
@@ -252,21 +248,6 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
             {
                 gpu->powerW = r->value;
             }
-            else if (r->readingType == 2 && !gpu->voltageV.has_value() &&
-                     (Contains(label, "GPU Core Voltage") || Contains(label, "GPU Voltage")))
-            {
-                gpu->voltageV = r->value > 10.0 ? r->value / 1000.0 : r->value;
-            }
-            else if (r->readingType == 6 && !gpu->coreClockMhz.has_value() &&
-                     (Contains(label, "GPU Clock") || Contains(label, "GPU Core Clock")) && r->value < 100000.0)
-            {
-                gpu->coreClockMhz = static_cast<uint32_t>(std::lround(r->value));
-            }
-            else if (r->readingType == 6 && !gpu->memClockMhz.has_value() && Contains(label, "GPU Memory Clock") &&
-                     r->value < 100000.0)
-            {
-                gpu->memClockMhz = static_cast<uint32_t>(std::lround(r->value));
-            }
         }
     }
 
@@ -278,18 +259,21 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
 {
     // MONITORING_SOURCE_ID_* of the MSI Afterburner SDK
     constexpr uint32_t srcGpuTemperature = 0x00;
-    constexpr uint32_t srcCoreClock = 0x20;
-    constexpr uint32_t srcMemoryClock = 0x22;
-    constexpr uint32_t srcGpuVoltage = 0x40;
     constexpr uint32_t srcGpuPower = 0x60;
     constexpr uint32_t srcCpuTemperature = 0x80;
-    constexpr uint32_t srcCpuClock = 0xA0;
-    constexpr uint32_t srcCpuPower = 0x100;
 
     Found found;
-    const auto* hdr = view.At<MAHMHeader>(0);
+    const auto* mapped = view.At<MAHMHeader>(0);
 
-    if (hdr == nullptr || hdr->signature != kMahmSignature || hdr->headerSize < sizeof(MAHMHeader) ||
+    if (mapped == nullptr)
+        return found;
+
+    // One copy, checked once (as ParseHwInfo)
+    MAHMHeader header;
+    std::memcpy(&header, mapped, sizeof(header));
+    const MAHMHeader* hdr = &header;
+
+    if (hdr->signature != kMahmSignature || hdr->headerSize < sizeof(MAHMHeader) ||
         hdr->entrySize < sizeof(MAHMEntry) || hdr->entryCount > 512)
     {
         return found;
@@ -324,18 +308,6 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
             {
                 gpu->powerW = e->data;
             }
-            else if (e->srcId == srcGpuVoltage && !gpu->voltageV.has_value())
-            {
-                gpu->voltageV = e->data > 10.0f ? e->data / 1000.0 : e->data;
-            }
-            else if (e->srcId == srcCoreClock && !gpu->coreClockMhz.has_value() && e->data < 100000.0f)
-            {
-                gpu->coreClockMhz = static_cast<uint32_t>(std::lround(e->data));
-            }
-            else if (e->srcId == srcMemoryClock && !gpu->memClockMhz.has_value() && e->data < 100000.0f)
-            {
-                gpu->memClockMhz = static_cast<uint32_t>(std::lround(e->data));
-            }
         }
 
         if (cpu != nullptr)
@@ -349,15 +321,6 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
                     cpu->tempC = e->data;
 
                 found.cpu = true;
-            }
-            else if (e->srcId == srcCpuPower && !cpu->powerW.has_value())
-            {
-                cpu->powerW = e->data;
-            }
-            else if (e->srcId == srcCpuClock && e->gpu == 0xFFFFFFFFu && !cpu->clockMhz.has_value() &&
-                     e->data < 100000.0f)
-            {
-                cpu->clockMhz = static_cast<uint32_t>(std::lround(e->data));
             }
         }
     }

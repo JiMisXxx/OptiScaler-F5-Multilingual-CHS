@@ -8736,8 +8736,9 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         ImGui::Spacing();
         ImGui::TextUnformatted("Hardware (Simple and above)");
         MenuCommon::ShowHelpMarker(
-            "GPU: driver (temp, hotspot, power, usage). CPU temperature: HWiNFO, MSI Afterburner, "
-            "Core Temp or an AMD APU's driver. CPU usage: Windows (PDH) or hwmon under Proton.");
+            "GPU: the driver (temp, hotspot, power), Windows' engine counters (usage). CPU temperature: HWiNFO, MSI "
+            "Afterburner, "
+            "Core Temp or an AMD APU's driver. CPU usage: Windows' CPU times.");
 
         // What the last CPU poll found; opening the menu polls nothing. Until a CPU row has been on once, the CPU
         // options stay open: whether a sensor app is running is not known yet.

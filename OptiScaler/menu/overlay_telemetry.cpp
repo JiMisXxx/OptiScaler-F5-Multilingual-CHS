@@ -122,18 +122,12 @@ constexpr int ADL_MAX_PATH = 256;
 constexpr int ADL_PMLOG_MAX_SENSORS = 256;
 
 // ADL PMLog sensor IDs
-constexpr int SENSOR_CLK_GFXCLK = 1;
-constexpr int SENSOR_CLK_MEMCLK = 2;
 constexpr int SENSOR_TEMP_EDGE = 8;
-constexpr int SENSOR_GFX_VOLTAGE = 21;
 constexpr int SENSOR_ASIC_POWER = 23;
 constexpr int SENSOR_TEMP_HOTSPOT = 27;
-constexpr int SENSOR_SOC_VOLTAGE = 29;
 constexpr int SENSOR_GFX_POWER = 30;
-constexpr int SENSOR_TEMP_SOC = 31;
+constexpr int SENSOR_TEMP_SOC = 29; // ADL_PMLOG_TEMPERATURE_SOC (31 is GFX_CURRENT)
 constexpr int SENSOR_TEMP_CPU = 32;
-constexpr int SENSOR_CPU_POWER = 33;
-constexpr int SENSOR_CLK_CPUCLK = 34;
 constexpr int SENSOR_SSPAIRED_ASICPOWER = 46;
 constexpr int SENSOR_BOARD_POWER = 73;
 
@@ -308,7 +302,6 @@ using PFN_nvmlDeviceGetCount_v2 = int(__cdecl*)(unsigned int*);
 using PFN_nvmlDeviceGetHandleByIndex_v2 = int(__cdecl*)(unsigned int, nvmlDevice_t*);
 using PFN_nvmlDeviceGetTemperature = int(__cdecl*)(nvmlDevice_t, int, unsigned int*);
 using PFN_nvmlDeviceGetPowerUsage = int(__cdecl*)(nvmlDevice_t, unsigned int*);
-using PFN_nvmlDeviceGetClockInfo = int(__cdecl*)(nvmlDevice_t, int, unsigned int*);
 
 struct nvmlUtilization_t
 {
@@ -332,17 +325,6 @@ struct NvDynamicPstatesInfo
 
 using PFN_NvAPI_GPU_GetDynamicPstatesInfoEx = NvAPI_Status(__cdecl*)(NvPhysicalGpuHandle, NvDynamicPstatesInfo*);
 
-struct NvGpuVoltageStatus
-{
-    NvU32 version;
-    NvU32 flags;
-    NvU32 reserved[8];
-    NvU32 value_uV;
-    NvU32 pad[8];
-};
-
-using PFN_NvAPI_GPU_GetCurrentVoltage = NvAPI_Status(__cdecl*)(NvPhysicalGpuHandle, NvGpuVoltageStatus*);
-
 // NvAPI_GPU_ThermalGetSensors, not in the public NVAPI: the GPU's sensors in 1/256 C, the hot spot is the second.
 // On RTX 50 (Blackwell) channel 1 is the edge temperature, so the hot spot must be skipped.
 struct NvThermalSensors
@@ -363,14 +345,11 @@ struct State
     nvmlDevice_t nvmlDevice = nullptr;
     PFN_nvmlDeviceGetTemperature getTemp = nullptr;
     PFN_nvmlDeviceGetPowerUsage getPower = nullptr;
-    PFN_nvmlDeviceGetClockInfo getClock = nullptr;
     PFN_nvmlDeviceGetUtilizationRates getUtilization = nullptr;
 
     NvPhysicalGpuHandle nvapiGpu = nullptr;
-    decltype(&NvAPI_GPU_GetAllClockFrequencies) getAllClocks = nullptr;
     decltype(&NvAPI_GPU_GetThermalSettings) getThermal = nullptr;
     decltype(&NvAPI_GPU_GetArchInfo) getArchInfo = nullptr;
-    PFN_NvAPI_GPU_GetCurrentVoltage getCurrentVoltage = nullptr;
     PFN_NvAPI_GPU_ThermalGetSensors getThermalSensors = nullptr;
     PFN_NvAPI_GPU_GetDynamicPstatesInfoEx getPstates = nullptr;
     NvU32 thermalSensorMask = 0; // The sensors the GPU has, found on the first query
@@ -405,8 +384,6 @@ inline void Query(const GpuInformation& gpuInfo, GpuMetrics& out)
                 KernelBaseProxy::GetProcAddress_()(nvml, "nvmlDeviceGetTemperature"));
             s.getPower = reinterpret_cast<PFN_nvmlDeviceGetPowerUsage>(
                 KernelBaseProxy::GetProcAddress_()(nvml, "nvmlDeviceGetPowerUsage"));
-            s.getClock = reinterpret_cast<PFN_nvmlDeviceGetClockInfo>(
-                KernelBaseProxy::GetProcAddress_()(nvml, "nvmlDeviceGetClockInfo"));
             s.getUtilization = reinterpret_cast<PFN_nvmlDeviceGetUtilizationRates>(
                 KernelBaseProxy::GetProcAddress_()(nvml, "nvmlDeviceGetUtilizationRates"));
 
@@ -414,7 +391,7 @@ inline void Query(const GpuInformation& gpuInfo, GpuMetrics& out)
                 getHandle(0, &s.nvmlDevice);
         }
 
-        ScopedSkipDxgiLoadChecks skipDxgiLoadChecks {};
+        ScopedSkipDxgiLoadChecksThisThread skipDxgiLoadChecks {};
         HMODULE nvapi = NtdllProxy::LoadLibraryExW_Ldr(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (nvapi != nullptr)
         {
@@ -459,7 +436,6 @@ inline void Query(const GpuInformation& gpuInfo, GpuMetrics& out)
                             s.nvapiGpu = handles[0];
                     }
 
-                    s.getAllClocks = GET_INTERFACE(NvAPI_GPU_GetAllClockFrequencies, queryInterface);
                     s.getThermal = GET_INTERFACE(NvAPI_GPU_GetThermalSettings, queryInterface);
                     s.getArchInfo = GET_INTERFACE(NvAPI_GPU_GetArchInfo, queryInterface);
 
@@ -475,8 +451,6 @@ inline void Query(const GpuInformation& gpuInfo, GpuMetrics& out)
                         }
                     }
 
-                    s.getCurrentVoltage =
-                        reinterpret_cast<PFN_NvAPI_GPU_GetCurrentVoltage>(queryInterface(0x465F9BCFu));
                     s.getThermalSensors =
                         reinterpret_cast<PFN_NvAPI_GPU_ThermalGetSensors>(queryInterface(0x65FE3AADu));
                     s.getPstates = reinterpret_cast<PFN_NvAPI_GPU_GetDynamicPstatesInfoEx>(queryInterface(0x60DED2EDu));
@@ -512,12 +486,6 @@ inline void Query(const GpuInformation& gpuInfo, GpuMetrics& out)
         if (s.getPower != nullptr && s.getPower(s.nvmlDevice, &val) == 0 && val > 0)
             out.powerW = static_cast<double>(val) / 1000.0;
 
-        if (s.getClock != nullptr && s.getClock(s.nvmlDevice, 0, &val) == 0 && val > 0)
-            out.coreClockMhz = val;
-
-        if (s.getClock != nullptr && s.getClock(s.nvmlDevice, 2, &val) == 0 && val > 0)
-            out.memClockMhz = val;
-
         nvmlUtilization_t utilization {};
         if (s.getUtilization != nullptr && s.getUtilization(s.nvmlDevice, &utilization) == 0 && utilization.gpu <= 100)
         {
@@ -527,21 +495,6 @@ inline void Query(const GpuInformation& gpuInfo, GpuMetrics& out)
 
     if (s.nvapiGpu != nullptr)
     {
-        if (!out.coreClockMhz.has_value() || !out.memClockMhz.has_value())
-        {
-            NV_GPU_CLOCK_FREQUENCIES freqs {};
-            freqs.version = NV_GPU_CLOCK_FREQUENCIES_VER;
-            freqs.ClockType = NV_GPU_CLOCK_FREQUENCIES_CURRENT_FREQ;
-            if (s.getAllClocks != nullptr && s.getAllClocks(s.nvapiGpu, &freqs) == NVAPI_OK)
-            {
-                if (!out.coreClockMhz.has_value() && freqs.domain[NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS].bIsPresent)
-                    out.coreClockMhz = freqs.domain[NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS].frequency / 1000;
-
-                if (!out.memClockMhz.has_value() && freqs.domain[NVAPI_GPU_PUBLIC_CLOCK_MEMORY].bIsPresent)
-                    out.memClockMhz = freqs.domain[NVAPI_GPU_PUBLIC_CLOCK_MEMORY].frequency / 1000;
-            }
-        }
-
         if (!out.tempC.has_value() && s.getThermal != nullptr)
         {
             NV_GPU_THERMAL_SETTINGS thermal {};
@@ -581,19 +534,6 @@ inline void Query(const GpuInformation& gpuInfo, GpuMetrics& out)
                 pstates.utilization[0].percentage <= 100)
             {
                 out.usagePercent = static_cast<double>(pstates.utilization[0].percentage);
-            }
-        }
-
-        if (!out.voltageV.has_value() && s.getCurrentVoltage != nullptr)
-        {
-            NvGpuVoltageStatus volt {};
-            // NVAPI's version word: the struct's size, the version in the top 16 bits (the PR had the two swapped)
-            volt.version = static_cast<NvU32>(sizeof(NvGpuVoltageStatus) | (1u << 16));
-            if (s.getCurrentVoltage(s.nvapiGpu, &volt) == NVAPI_OK && volt.value_uV > 0)
-            {
-                const double v = volt.value_uV > 10000 ? volt.value_uV / 1'000'000.0 : volt.value_uV / 1000.0;
-                if (v >= 0.3 && v <= 2.0)
-                    out.voltageV = v;
             }
         }
     }
@@ -752,15 +692,6 @@ inline void QueryCoreTemp(CpuMetrics& cpu)
                 LogSource("CPU temperature", "Core Temp");
             }
         }
-
-        if (!cpu.voltageV.has_value() && data->vid >= 0.2f && data->vid <= 2.5f)
-            cpu.voltageV = data->vid;
-
-        if (!cpu.clockMhz.has_value() && data->cpuSpeed > 100.0f && data->cpuSpeed < 10000.0f)
-            cpu.clockMhz = static_cast<uint32_t>(std::lround(data->cpuSpeed));
-
-        if (!cpu.powerW.has_value() && data->powerSupported != 0 && data->power[0] > 0.1f && data->power[0] < 1000.0f)
-            cpu.powerW = data->power[0];
 
         UnmapViewOfFile(data);
     }
@@ -975,17 +906,6 @@ inline void QueryGpu(const GpuInformation& gpuInfo, GpuMetrics& out)
                 out.powerW = power.value() / 1'000'000.0;
         }
 
-        // Millivolts
-        if (auto mv = ReadNumber(device.path + L"in0_input"); !out.voltageV.has_value() && mv && *mv > 0.0)
-            out.voltageV = *mv / 1000.0;
-
-        // Hertz, sclk and mclk
-        if (auto hz = ReadNumber(device.path + L"freq1_input"); !out.coreClockMhz.has_value() && hz && *hz > 0.0)
-            out.coreClockMhz = static_cast<uint32_t>(std::lround(*hz / 1'000'000.0));
-
-        if (auto hz = ReadNumber(device.path + L"freq2_input"); !out.memClockMhz.has_value() && hz && *hz > 0.0)
-            out.memClockMhz = static_cast<uint32_t>(std::lround(*hz / 1'000'000.0));
-
         // Percent, in the PCI device's folder
         if (auto busy = ReadNumber(device.path + L"device\\gpu_busy_percent"); busy && *busy >= 0.0 && *busy <= 100.0)
             out.usagePercent = *busy;
@@ -1011,65 +931,6 @@ using PFN_PdhOpenQueryW = LONG(__stdcall*)(LPCWSTR, DWORD_PTR, HANDLE*);
 using PFN_PdhAddEnglishCounterW = LONG(__stdcall*)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE*);
 using PFN_PdhCollectQueryData = LONG(__stdcall*)(HANDLE);
 using PFN_PdhGetFormattedCounterValue = LONG(__stdcall*)(HANDLE, DWORD, LPDWORD, PdhCounterValue*);
-
-inline std::optional<uint32_t> QueryClockMhz()
-{
-    static bool initialized = false;
-    static HANDLE query = nullptr;
-    static HANDLE cFreq = nullptr;
-    static HANDLE cPerf = nullptr;
-    static PFN_PdhCollectQueryData collect = nullptr;
-    static PFN_PdhGetFormattedCounterValue getFormatted = nullptr;
-
-    if (!initialized)
-    {
-        initialized = true;
-        HMODULE pdh = KernelBaseProxy::GetModuleHandleW_()(L"pdh.dll");
-        if (pdh == nullptr)
-            pdh = NtdllProxy::LoadLibraryExW_Ldr(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-
-        if (pdh != nullptr)
-        {
-            auto openQuery =
-                reinterpret_cast<PFN_PdhOpenQueryW>(KernelBaseProxy::GetProcAddress_()(pdh, "PdhOpenQueryW"));
-            auto addCounter = reinterpret_cast<PFN_PdhAddEnglishCounterW>(
-                KernelBaseProxy::GetProcAddress_()(pdh, "PdhAddEnglishCounterW"));
-            collect = reinterpret_cast<PFN_PdhCollectQueryData>(
-                KernelBaseProxy::GetProcAddress_()(pdh, "PdhCollectQueryData"));
-            getFormatted = reinterpret_cast<PFN_PdhGetFormattedCounterValue>(
-                KernelBaseProxy::GetProcAddress_()(pdh, "PdhGetFormattedCounterValue"));
-
-            if (openQuery != nullptr && addCounter != nullptr && collect != nullptr && getFormatted != nullptr &&
-                openQuery(nullptr, 0, &query) == 0)
-            {
-                addCounter(query, L"\\Processor Information(_Total)\\Processor Frequency", 0, &cFreq);
-                addCounter(query, L"\\Processor Information(_Total)\\% Processor Performance", 0, &cPerf);
-                collect(query);
-            }
-        }
-    }
-
-    if (query == nullptr || collect == nullptr || getFormatted == nullptr || collect(query) != 0)
-        return std::nullopt;
-
-    DWORD type = 0;
-    PdhCounterValue vFreq {};
-    PdhCounterValue vPerf {};
-    if (cFreq != nullptr && getFormatted(cFreq, 0x00000200 /*PDH_FMT_DOUBLE*/, &type, &vFreq) == 0 &&
-        vFreq.doubleValue > 100.0)
-    {
-        double mhz = vFreq.doubleValue;
-        if (cPerf != nullptr && getFormatted(cPerf, 0x00000200 /*PDH_FMT_DOUBLE*/, &type, &vPerf) == 0 &&
-            vPerf.doubleValue > 1.0)
-        {
-            mhz = mhz * (vPerf.doubleValue / 100.0);
-        }
-        return static_cast<uint32_t>(std::lround(mhz));
-    }
-
-    return std::nullopt;
-}
-
 // All the CPU's time not spent idle since the last call, the first call has nothing to compare to
 inline std::optional<double> QueryUsagePercent()
 {
@@ -1128,7 +989,7 @@ inline std::optional<double> QueryUsagePercent(LUID luid)
         initialized = true;
 
         // The counters' provider loads its own modules on the first collect
-        ScopedSkipDxgiLoadChecks skipDxgiLoadChecks {};
+        ScopedSkipDxgiLoadChecksThisThread skipDxgiLoadChecks {};
         HMODULE pdh = KernelBaseProxy::GetModuleHandleW_()(L"pdh.dll");
         if (pdh == nullptr)
             pdh = NtdllProxy::LoadLibraryExW_Ldr(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1221,12 +1082,6 @@ inline GpuMetrics PollGpu(const GpuInformation& gpuInfo)
         Adl::ADLPMLogDataOutput pmLog {};
         if (Adl::PollPmLog(gpuInfo.deviceId, pmLog))
         {
-            if (auto clk = Adl::ReadSensor(pmLog, Adl::SENSOR_CLK_GFXCLK); clk && *clk > 0)
-                out.coreClockMhz = static_cast<uint32_t>(*clk);
-
-            if (auto mem = Adl::ReadSensor(pmLog, Adl::SENSOR_CLK_MEMCLK); mem && *mem > 0)
-                out.memClockMhz = static_cast<uint32_t>(*mem);
-
             if (auto hs = Adl::ReadSensor(pmLog, Adl::SENSOR_TEMP_HOTSPOT); hs && *hs > 0)
                 out.hotspotC = static_cast<double>(*hs);
 
@@ -1239,11 +1094,6 @@ inline GpuMetrics PollGpu(const GpuInformation& gpuInfo)
 
             if (out.tempC.has_value())
                 LogSource("GPU temperature", "ADL");
-
-            if (auto mv = Adl::ReadSensor(pmLog, Adl::SENSOR_GFX_VOLTAGE); mv && *mv > 0)
-                out.voltageV = static_cast<double>(*mv) / 1000.0;
-            else if (auto socMv = Adl::ReadSensor(pmLog, Adl::SENSOR_SOC_VOLTAGE); socMv && *socMv > 0)
-                out.voltageV = static_cast<double>(*socMv) / 1000.0;
 
             // RDNA4 reports total board power in SENSOR_BOARD_POWER (73), RDNA2/3 in SENSOR_ASIC_POWER (23) / GFX (30)
             if (auto pwr = Adl::ReadSensor(pmLog, Adl::SENSOR_BOARD_POWER); pwr && *pwr > 0)
@@ -1268,8 +1118,7 @@ inline GpuMetrics PollGpu(const GpuInformation& gpuInfo)
     if (State::Instance().isRunningOnLinux && gpuInfo.vendorId == VendorId::AMD)
         Hwmon::QueryGpu(gpuInfo, out);
 
-    if (!out.tempC.has_value() || !out.hotspotC.has_value() || !out.powerW.has_value() || !out.voltageV.has_value() ||
-        !out.coreClockMhz.has_value() || !out.memClockMhz.has_value())
+    if (!out.tempC.has_value() || !out.hotspotC.has_value() || !out.powerW.has_value())
     {
         SharedSensors::QueryHwInfo(&out, nullptr, gpuInfo.name);
         SharedSensors::QueryAfterburner(&out, nullptr);
@@ -1292,36 +1141,19 @@ inline CpuMetrics PollCpu(const GpuInformation& gpuInfo)
     if (State::Instance().isRunningOnLinux)
         Hwmon::QueryCpu(out);
 
-    // 2. AMD APU sensors via ADL2 if any field is still missing
-    if (!out.tempC.has_value() || !out.powerW.has_value() || !out.clockMhz.has_value())
+    // 2. An AMD APU's CPU temperature through ADL2
+    if (!out.tempC.has_value() && gpuInfo.vendorId == VendorId::AMD)
     {
-        if (gpuInfo.vendorId == VendorId::AMD)
+        Adl::ADLPMLogDataOutput pmLog {};
+        if (Adl::PollPmLog(gpuInfo.deviceId, pmLog))
         {
-            Adl::ADLPMLogDataOutput pmLog {};
-            if (Adl::PollPmLog(gpuInfo.deviceId, pmLog))
-            {
-                if (!out.tempC.has_value())
-                {
-                    if (auto t = Adl::ReadSensor(pmLog, Adl::SENSOR_TEMP_CPU); t && *t > 0)
-                        out.tempC = static_cast<double>(*t);
-                }
-                if (!out.powerW.has_value())
-                {
-                    if (auto p = Adl::ReadSensor(pmLog, Adl::SENSOR_CPU_POWER); p && *p > 0)
-                        out.powerW = static_cast<double>(*p);
-                }
-                if (!out.clockMhz.has_value())
-                {
-                    if (auto c = Adl::ReadSensor(pmLog, Adl::SENSOR_CLK_CPUCLK); c && *c > 0)
-                        out.clockMhz = static_cast<uint32_t>(*c);
-                }
-            }
+            if (auto t = Adl::ReadSensor(pmLog, Adl::SENSOR_TEMP_CPU); t && *t > 0)
+                out.tempC = static_cast<double>(*t);
         }
     }
 
     // 3. HWiNFO64 / MSI Afterburner / CoreTemp shared memory fallback (Intel & AMD)
-    if (!out.tempC.has_value() || !out.hotspotC.has_value() || !out.powerW.has_value() || !out.voltageV.has_value() ||
-        !out.clockMhz.has_value())
+    if (!out.tempC.has_value() || !out.hotspotC.has_value())
     {
         SharedSensors::QueryHwInfo(nullptr, &out);
         SharedSensors::QueryAfterburner(nullptr, &out);
@@ -1336,15 +1168,9 @@ inline CpuMetrics PollCpu(const GpuInformation& gpuInfo)
         if (State::Instance().isRunningOnLinux)
             LOG_INFO("FPS overlay: no CPU temperature, no k10temp, zenpower or coretemp sensor in /sys/class/hwmon");
         else
-            LOG_INFO("FPS overlay: no CPU temperature{}, Windows has no CPU sensors without a driver: it needs "
-                     "HWiNFO with Shared Memory Support, MSI Afterburner with the CPU sensors monitored or Core Temp "
-                     "running",
-                     out.powerW.has_value() ? "" : " or power");
+            LOG_INFO("FPS overlay: no CPU temperature, Windows has no CPU sensors without a driver: it needs HWiNFO "
+                     "with Shared Memory Support, MSI Afterburner with the CPU sensors monitored or Core Temp running");
     }
-
-    // 4. Windows PDH effective CPU clock fallback (works on all Intel & AMD CPUs)
-    if (!out.clockMhz.has_value())
-        out.clockMhz = PdhCpu::QueryClockMhz();
 
     out.usagePercent = PdhCpu::QueryUsagePercent();
 
@@ -1417,6 +1243,10 @@ inline void Poll()
         ctx.cv.wait_for(lock, std::chrono::milliseconds(kPollIntervalMs), [&] { return ctx.wakeNow; });
     }
 
+    // Nothing asked for a while: the next start begins without the old values (no stale numbers for a moment)
+    ctx.gpu = {};
+    ctx.cpu = {};
+    ctx.cpuPolled = false;
     ctx.running = false;
 }
 
@@ -1489,7 +1319,10 @@ CpuSensorAvailability PeekCpuSensorAvailability()
     std::lock_guard lock(ctx.mutex);
 
     CpuSensorAvailability available;
-    available.known = ctx.cpuPolled;
+    // Only while a CPU row is asking: once every CPU row is off, the options open again, so a sensor app started later
+    // can be tried (a stale "no source" would otherwise grey them out for the session)
+    const uint64_t asked = ctx.cpuReqTick.load();
+    available.known = ctx.cpuPolled && asked != 0 && GetTickCount64() - asked <= detail::AsyncWorker::kIdleMs;
     available.temp = ctx.cpu.tempC.has_value();
     available.hotspot = available.temp || ctx.cpu.hotspotC.has_value();
     return available;

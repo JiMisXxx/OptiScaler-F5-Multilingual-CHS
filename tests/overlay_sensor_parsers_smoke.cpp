@@ -132,11 +132,9 @@ static void TestHwInfo()
         Check(found.cpu && found.gpu, "HWiNFO: CPU and GPU found");
         Check(c.tempC == 71.5, "HWiNFO: CPU Tctl/Tdie");
         Check(c.hotspotC == 74.0, "HWiNFO: CPU hottest CCD");
-        Check(c.powerW == 88.0, "HWiNFO: CPU power");
         Check(g.tempC == 62.0, "HWiNFO: the named GPU's temperature, not the iGPU's");
         Check(g.hotspotC == 75.0, "HWiNFO: GPU hot spot");
         Check(g.powerW == 250.0, "HWiNFO: GPU power");
-        Check(g.coreClockMhz == 2850u, "HWiNFO: GPU clock");
     }
 
     // Cut short: the header claims more readings than the view holds
