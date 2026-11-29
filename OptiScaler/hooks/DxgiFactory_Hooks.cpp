@@ -2652,7 +2652,7 @@ HRESULT DxgiFactoryHooks::EnumAdapters(IDXGIFactory* realFactory, UINT Adapter, 
 {
     HRESULT result = S_FALSE;
 
-    if (State::Instance().skipDxgiLoadChecks)
+    if (State::Instance().SkipDxgiLoadChecks())
         return o_EnumAdapters(realFactory, Adapter, ppAdapter);
 
     if (Config::Instance()->PreferFirstDedicatedGpu.value_or_default() && Adapter > 0)
@@ -2711,7 +2711,7 @@ HRESULT DxgiFactoryHooks::EnumAdapters1(IDXGIFactory1* realFactory, UINT Adapter
 {
     HRESULT result = S_FALSE;
 
-    if (State::Instance().skipDxgiLoadChecks)
+    if (State::Instance().SkipDxgiLoadChecks())
         return o_EnumAdapters1(realFactory, Adapter, ppAdapter);
 
     if (Config::Instance()->PreferFirstDedicatedGpu.value_or_default() && Adapter > 0)
