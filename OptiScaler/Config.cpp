@@ -2,12 +2,14 @@
 
 #include "Config.h"
 #include <misc/GpuMemTally.h>
+#include <misc/RelativePathRule.h>
 
 #include "Util.h"
 
 #include "nvapi/fakenvapi.h"
 #include <hooks/Streamline_Hooks.h>
 #include <misc/IdentifyGpu.h>
+#include <dlssnr/DlssNr_LutCustom.h>
 #include <dlssnr/DlssNr_LutSpaces.h>
 #include <dlssnr/DlssNr_WeightsRules.h>
 #include <shaders/dlssnr/DlssNr_ProxyCurve.h>
@@ -174,6 +176,16 @@ bool Config::Reload(std::filesystem::path iniPath)
             }
 
             FGStreamlineIgnoreOTA.set_from_config(readBool("FrameGen", "StreamlineIgnoreOTA"));
+            FGMotionSourceOptical.set_from_config(readString("FrameGen", "MotionSource", true)
+                                                      .and_then(
+                                                          [](const std::string& text) -> std::optional<bool>
+                                                          {
+                                                              if (text == "optical")
+                                                                  return true;
+                                                              if (text == "game")
+                                                                  return false;
+                                                              return std::nullopt; // auto, or anything else: game
+                                                          }));
 
             const bool canUseNvngxReplacement =
                 FGInput.value_or_default() == FGInput::NvngxFG || FGOutput.value_or_default() == FGOutput::DLSSG;
@@ -465,7 +477,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             else if (FsrNonLinearSRGB.has_value() && FsrNonLinearSRGB.value())
                 FsrNonLinearPQ.reset();
 
-            if (FsrNonLinearPQ.has_value() || FsrNonLinearSRGB.has_value())
+            if (FsrNonLinearPQ.value_or_default() || FsrNonLinearSRGB.value_or_default())
                 FsrNonLinearColorSpace.set_volatile_value(true);
         }
 
@@ -665,6 +677,13 @@ bool Config::Reload(std::filesystem::path iniPath)
             FpsCycleShortcutKey.set_from_config(readInt("Menu", "FpsCycleShortcutKey"));
             FpsOverlayHorizontal.set_from_config(readBool("Menu", "FpsOverlayHorizontal"));
             FpsOverlayShowRatio.set_from_config(readBool("Menu", "FpsOverlayShowRatio"));
+            FpsOverlayShowGpuTemp.set_from_config(readBool("Menu", "FpsOverlayShowGpuTemp"));
+            FpsOverlayShowGpuHotspot.set_from_config(readBool("Menu", "FpsOverlayShowGpuHotspot"));
+            FpsOverlayShowGpuPower.set_from_config(readBool("Menu", "FpsOverlayShowGpuPower"));
+            FpsOverlayShowGpuUsage.set_from_config(readBool("Menu", "FpsOverlayShowGpuUsage"));
+            FpsOverlayShowCpuTemp.set_from_config(readBool("Menu", "FpsOverlayShowCpuTemp"));
+            FpsOverlayShowCpuHotspot.set_from_config(readBool("Menu", "FpsOverlayShowCpuHotspot"));
+            FpsOverlayShowCpuUsage.set_from_config(readBool("Menu", "FpsOverlayShowCpuUsage"));
 
             if (auto setting = readFloat("Menu", "FpsOverlayAlpha"); setting.has_value())
                 FpsOverlayAlpha.set_from_config(std::clamp(setting.value(), 0.0f, 1.0f));
@@ -714,7 +733,7 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             ContrastEnabled.set_from_config(readBool("CAS", "ContrastEnabled"));
             if (auto setting = readFloat("CAS", "Contrast"); setting.has_value())
-                Contrast.set_from_config(std::clamp(setting.value(), -2.0f, 2.0f));
+                Contrast.set_from_config(std::clamp(setting.value(), 0.0f, 2.0f));
 
             DADepthScale.set_from_config(readFloat("CAS", "DADepthScale"));
             DADepthBias.set_from_config(readFloat("CAS", "DADepthBias"));
@@ -805,8 +824,8 @@ bool Config::Reload(std::filesystem::path iniPath)
                 AnisotropyOverride.reset();
 
             AnisotropySkipPointFilter.set_from_config(readBool("Anisotropy", "SkipPointFilter"));
-            AnisotropyModifyComp.set_from_config(readBool("Anisotropy", "AFModifyComparison"));
-            AnisotropyModifyMinMax.set_from_config(readBool("Anisotropy", "AFModifyMinMax"));
+            AnisotropyModifyComp.set_from_config(readBool("Anisotropy", "ModifyComparison"));
+            AnisotropyModifyMinMax.set_from_config(readBool("Anisotropy", "ModifyMinMax"));
         }
 
         // Mipmap
@@ -840,7 +859,9 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             SimulateWaitableObject.set_from_config(readBool("Hotfix", "SimulateWaitableObject"));
 
-            RoundInternalResolution.set_from_config(readInt("Hotfix", "RoundInternalResolution"));
+            // 0 or less would divide by zero where the resolution is rounded
+            if (auto setting = readInt("Hotfix", "RoundInternalResolution"); setting.has_value() && setting > 0)
+                RoundInternalResolution.set_from_config(setting);
 
             RestoreComputeSignature.set_from_config(readBool("Hotfix", "RestoreComputeSignature"));
             RestoreGraphicSignature.set_from_config(readBool("Hotfix", "RestoreGraphicSignature"));
@@ -860,7 +881,7 @@ bool Config::Reload(std::filesystem::path iniPath)
 
         // Dx11 with Dx12
         {
-            Dx11DelayedInit.set_from_config(readInt("Dx11withDx12", "UseDelayedInit"));
+            Dx11DelayedInit.set_from_config(readBool("Dx11withDx12", "UseDelayedInit"));
             DontUseNTShared.set_from_config(readBool("Dx11withDx12", "DontUseNTShared"));
         }
 
@@ -1021,6 +1042,18 @@ bool Config::Reload(std::filesystem::path iniPath)
             XeSSDx11Library.set_from_config(readWString("Libraries", "XeSSDx11Path"));
         }
 
+        // Relative paths are based on Opti's folder (or the exe folder when only that has the file), see
+        // misc/RelativePathRule.h. PluginPath is [Plugins] Path, the plugins folder f5low.dll is loaded from.
+        for (auto path : { &MainDllPath, &NvngxPath, &NVNGX_DLSS_Library, &DLSSFeaturePath, &NvapiDllPath, &FfxDx12Path,
+                           &FfxDx12SRPath, &FfxDx12FGPath, &FfxDx12RRPath, &FfxDx12RCPath, &FfxVkPath, &FfxVkSRPath,
+                           &FfxVkFGPath, &XeSSLibrary, &XeFGLibrary, &XeLLLibrary, &XeSSDx11Library, &PluginPath })
+        {
+            if (path->has_value() && !path->value().empty() && std::filesystem::path(path->value()).is_relative())
+                path->set_volatile_value(RelativePathRule::Resolve(path->value(), Util::DllPath().parent_path(),
+                                                                   Util::ExePath().parent_path())
+                                             .wstring());
+        }
+
         // Reading old configs for compatibility reasons
         {
             _DONTUSE_Fsr4ForceEnableInt8.set_from_config(readBool("FSR", "Fsr4ForceEnableInt8"));
@@ -1141,6 +1174,18 @@ void Config::ReadDlssNr()
     DlssNrEnabled.set_from_config(readBool("DlssNr", "Enabled"));
     DlssNrRunBeforeSr.set_from_config(readBool("DlssNr", "RunBeforeSR"));
     DlssNrFinishedPicture.set_from_config(readBool("DlssNr", "FinishedPicture"));
+    DlssNrMotionSourceOptical.set_from_config(
+        readString("DlssNr", "MotionSource", true)
+            .and_then(
+                [](const std::string& text) -> std::optional<bool>
+                {
+                    if (text == "optical")
+                        return true;
+                    if (text == "game")
+                        return false;
+                    return std::nullopt; // auto, or anything else: the default (game)
+                }));
+    DlssNrFinishedGpuWait.set_from_config(readUInt("DlssNr", "FinishedGpuWait"));
     DlssNrDeferredDlss.set_from_config(readBool("DlssNr", "DeferredDLSS"));
     DlssNrMultiViewScreens.set_from_config(readUInt("DlssNr", "MultiViewScreens"));
     DlssNrSecondaryFeatures.set_from_config(readUInt("DlssNr", "SecondaryFeatures"));
@@ -1465,6 +1510,30 @@ void Config::ReadDlssNr()
                                            : 1.0f;
     }
     DlssNrPostLutStackEnabled.set_from_config(readBool("DlssNr", "PostLutStackEnabled"));
+    DlssNrPostLutExposure.set_from_config(readFloat("DlssNr", "PostLutExposure"));
+    DlssNrPostLutBrightness.set_from_config(readFloat("DlssNr", "PostLutBrightness"));
+    DlssNrPostLutGamma.set_from_config(readFloat("DlssNr", "PostLutGamma"));
+    DlssNrPostLutBlacks.set_from_config(readFloat("DlssNr", "PostLutBlacks"));
+    DlssNrPostLutWhites.set_from_config(readFloat("DlssNr", "PostLutWhites"));
+    DlssNrPostLutContrast.set_from_config(readFloat("DlssNr", "PostLutContrast"));
+    DlssNrPostLutTemperature.set_from_config(readFloat("DlssNr", "PostLutTemperature"));
+    DlssNrPostLutSaturation.set_from_config(readFloat("DlssNr", "PostLutSaturation"));
+    {
+        // Out of range clamps, a value that is not a number is neutral (the menu's sliders hold the same ranges)
+        const auto clampAdjust = [](CustomOptional<float>& opt, float limit)
+        {
+            if (opt.has_value())
+                opt = std::isfinite(opt.value()) ? std::clamp(opt.value(), -limit, limit) : 0.0f;
+        };
+        clampAdjust(DlssNrPostLutExposure, DlssNr::kAdjustExposureMax);
+        clampAdjust(DlssNrPostLutBrightness, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutGamma, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutBlacks, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutWhites, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutContrast, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutTemperature, DlssNr::kAdjustControlMax);
+        clampAdjust(DlssNrPostLutSaturation, DlssNr::kAdjustControlMax);
+    }
     DlssNrApplyModel.set_from_config(readBool("DlssNr", "ApplyModel"));
     DlssNrHoldFrame.set_from_config(readBool("DlssNr", "HoldFrame"));
 }
@@ -1476,6 +1545,11 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     // --- DLSS 5 Neural Rendering (OptiScaler/dlssnr) ---
     out.SetValue("DlssNr", "Enabled", GetBoolValue(c.DlssNrEnabled.value_for_config()).c_str());
     out.SetValue("DlssNr", "FinishedPicture", GetBoolValue(c.DlssNrFinishedPicture.value_for_config()).c_str());
+    {
+        const auto optical = c.DlssNrMotionSourceOptical.value_for_config();
+        out.SetValue("DlssNr", "MotionSource", !optical.has_value() ? "auto" : *optical ? "optical" : "game");
+    }
+    out.SetValue("DlssNr", "FinishedGpuWait", GetIntValue(c.DlssNrFinishedGpuWait.value_for_config()).c_str());
     out.SetValue("DlssNr", "RunBeforeSR",
                  GetBoolValue(c.DlssNrRunBeforeSr.value_for_config()).c_str());
     out.SetValue("DlssNr", "DeferredDLSS",
@@ -1755,6 +1829,14 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "PostLutEnabled3", GetBoolValue(c.DlssNrPostLutEnabled[2].value_for_config()).c_str());
     out.SetValue("DlssNr", "PostLutEnabled4", GetBoolValue(c.DlssNrPostLutEnabled[3].value_for_config()).c_str());
     out.SetValue("DlssNr", "PostLutStackEnabled", GetBoolValue(c.DlssNrPostLutStackEnabled.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutExposure", GetFloatValue(c.DlssNrPostLutExposure.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutBrightness", GetFloatValue(c.DlssNrPostLutBrightness.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutGamma", GetFloatValue(c.DlssNrPostLutGamma.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutBlacks", GetFloatValue(c.DlssNrPostLutBlacks.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutWhites", GetFloatValue(c.DlssNrPostLutWhites.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutContrast", GetFloatValue(c.DlssNrPostLutContrast.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutTemperature", GetFloatValue(c.DlssNrPostLutTemperature.value_for_config()).c_str());
+    out.SetValue("DlssNr", "PostLutSaturation", GetFloatValue(c.DlssNrPostLutSaturation.value_for_config()).c_str());
     out.SetValue("DlssNr", "ApplyModel", GetBoolValue(c.DlssNrApplyModel.value_for_config()).c_str());
     out.SetValue("DlssNr", "HoldFrame", GetBoolValue(c.DlssNrHoldFrame.value_for_config()).c_str());
 }
@@ -1955,6 +2037,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("RunBeforeSR", DlssNrRunBeforeSr),
         NR_PROFILE_FIELD("DeferredDLSS", DlssNrDeferredDlss),
         NR_PROFILE_FIELD("FinishedPicture", DlssNrFinishedPicture),
+        NR_PROFILE_FIELD("MotionSource", DlssNrMotionSourceOptical),
         NR_PROFILE_FIELD("Precision", DlssNrPrecision),
         NR_PROFILE_FIELD("Preset", DlssNrPreset),
         NR_PROFILE_FIELD("WeightsSetA", DlssNrWeightsSetA),
@@ -2050,6 +2133,14 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("PostLutEnabled3", DlssNrPostLutEnabled[2]),
         NR_PROFILE_FIELD("PostLutEnabled4", DlssNrPostLutEnabled[3]),
         NR_PROFILE_FIELD("PostLutStackEnabled", DlssNrPostLutStackEnabled),
+        NR_PROFILE_FIELD("PostLutExposure", DlssNrPostLutExposure),
+        NR_PROFILE_FIELD("PostLutBrightness", DlssNrPostLutBrightness),
+        NR_PROFILE_FIELD("PostLutGamma", DlssNrPostLutGamma),
+        NR_PROFILE_FIELD("PostLutBlacks", DlssNrPostLutBlacks),
+        NR_PROFILE_FIELD("PostLutWhites", DlssNrPostLutWhites),
+        NR_PROFILE_FIELD("PostLutContrast", DlssNrPostLutContrast),
+        NR_PROFILE_FIELD("PostLutTemperature", DlssNrPostLutTemperature),
+        NR_PROFILE_FIELD("PostLutSaturation", DlssNrPostLutSaturation),
         NR_PROFILE_FIELD("WhitePointSource", DlssNrWhitePointSource),
         NR_PROFILE_FIELD("GameExposureScale", DlssNrGameExposureScale),
         NR_PROFILE_FIELD("WhitePointTrim", DlssNrWhitePointTrim),
@@ -2265,6 +2356,10 @@ bool Config::SaveIni()
 
         ini.SetValue("FrameGen", "StreamlineIgnoreOTA",
                      GetBoolValue(Instance()->FGStreamlineIgnoreOTA.value_for_config()).c_str());
+        {
+            const auto optical = Instance()->FGMotionSourceOptical.value_for_config();
+            ini.SetValue("FrameGen", "MotionSource", !optical.has_value() ? "auto" : *optical ? "optical" : "game");
+        }
 
         std::string FGNvngxReplacementString = "auto";
         if (auto FGNvngxReplacementHeld = Instance()->FGNvngxReplacement.value_for_config();
@@ -2692,6 +2787,20 @@ bool Config::SaveIni()
                      GetBoolValue(Instance()->FpsOverlayHorizontal.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowRatio",
                      GetBoolValue(Instance()->FpsOverlayShowRatio.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowGpuTemp",
+                     GetBoolValue(Instance()->FpsOverlayShowGpuTemp.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowGpuHotspot",
+                     GetBoolValue(Instance()->FpsOverlayShowGpuHotspot.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowGpuPower",
+                     GetBoolValue(Instance()->FpsOverlayShowGpuPower.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowGpuUsage",
+                     GetBoolValue(Instance()->FpsOverlayShowGpuUsage.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowCpuTemp",
+                     GetBoolValue(Instance()->FpsOverlayShowCpuTemp.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowCpuHotspot",
+                     GetBoolValue(Instance()->FpsOverlayShowCpuHotspot.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowCpuUsage",
+                     GetBoolValue(Instance()->FpsOverlayShowCpuUsage.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayAlpha", GetFloatValue(Instance()->FpsOverlayAlpha.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsScale", GetFloatValue(Instance()->FpsScale.value_for_config()).c_str());
         ini.SetValue("Menu", "FontSize", GetFloatValue(Instance()->FontSize.value_for_config()).c_str());

@@ -55,6 +55,14 @@ struct Lut3D
     // (a post-NR stack converting a Linear HDR frame for a log look: LatticeFromDisplay). The GPU passes read it too.
     int latticeCoord = 0;
 
+    // A lattice of light (dlssnr_lut.hlsl outputsLight, SampleLatticeOfLight): indexed per channel by LatticeFromLight
+    // of the frame's Linear HDR light (not by a display value) and holding each channel's light in that coordinate,
+    // which the pass writes as light with no near-white guard. Per channel and log-spaced, so a gain on light
+    // (Exposure) is a shift the lattice holds exactly. Set on the picture adjustments' lattice for a Linear HDR frame
+    // (DlssNr_LutCustom.h), alone or baked after files (whose guard is then baked in, DlssNr_LutChain.h). Never on a
+    // file, so a stack of files grades exactly as before.
+    bool outputsLight = false;
+
     // When the file had a 1D shaper: its length and the file's own 3D size (0 for a 1D-only file), for the status
     // line. `rgb` is then the bake (kShaperBakeSize, domain 0..1), not the file's table.
     int shaperSize = 0;
@@ -102,6 +110,29 @@ inline float DisplayFromLattice(float u)
     return m <= 0.0031308f ? m * 12.92f : 1.055f * std::pow(m, 1.0f / 2.4f) - 0.055f;
 }
 
+// A lattice of light's coordinate of a light value (relative to white), and back (Lut3D::outputsLight): log2 of light
+// plus kLightLatticeFloor, up to kLatticeMaxLight. Log above the floor, so a gain on light (Exposure) is a shift the
+// lattice holds; close to linear below it, so a channel that a control takes toward 0 (Saturation at the edge of the
+// primaries) is not pulled down by interpolating its logarithm. 33 points give about half a stop a step.
+constexpr float kLightLatticeFloor = 1.0f / 64.0f;
+
+inline float LatticeFromLight(float light)
+{
+    const float lo = std::log2(kLightLatticeFloor);
+    return std::clamp((std::log2(std::clamp(light, 0.0f, kLatticeMaxLight) + kLightLatticeFloor) - lo) /
+                          (std::log2(kLatticeMaxLight + kLightLatticeFloor) - lo),
+                      0.0f, 1.0f);
+}
+
+inline float LightFromLattice(float u)
+{
+    const float lo = std::log2(kLightLatticeFloor);
+    return std::max(
+        std::exp2(std::clamp(u, 0.0f, 1.0f) * (std::log2(kLatticeMaxLight + kLightLatticeFloor) - lo) + lo) -
+            kLightLatticeFloor,
+        0.0f);
+}
+
 // Trilinear sample of `lut` at the display value `in`, with the shader's domain clamp (dlssnr_lut.hlsl). Lattice point
 // i sits at uvw = i / (size - 1) (through LatticeFromDisplay for kLatticeLinearHdr); red is the fastest axis (see
 // Lut3D::rgb).
@@ -136,6 +167,37 @@ inline void SampleLut(const Lut3D& lut, const float in[3], float out[3])
         const float c0 = c00 * (1 - f[1]) + c10 * f[1];
         const float c1 = c01 * (1 - f[1]) + c11 * f[1];
         out[c] = c0 * (1 - f[2]) + c1 * f[2];
+    }
+}
+
+// A lattice of light (Lut3D::outputsLight) at a light triple (relative to white): indexed per channel by
+// LatticeFromLight of the light, holding each channel's light in the same coordinate; trilinear in between, as the
+// pass's lattice-of-light branch (dlssnr_lut.hlsl) does it.
+inline void SampleLatticeOfLight(const Lut3D& lut, const float light[3], float out[3])
+{
+    const int n = lut.size;
+    const float span = (float) (n - 1);
+    float f[3];
+    int i0[3];
+    int i1[3];
+    for (int c = 0; c < 3; ++c)
+    {
+        const float p = LatticeFromLight(light[c]) * span;
+        i0[c] = std::min((int) std::floor(p), n - 2);
+        i1[c] = i0[c] + 1;
+        f[c] = p - (float) i0[c];
+    }
+
+    const auto at = [&](int r, int g, int b, int c) { return lut.rgb[(((size_t) b * n + g) * n + r) * 3 + c]; };
+    for (int c = 0; c < 3; ++c)
+    {
+        const float c00 = at(i0[0], i0[1], i0[2], c) * (1 - f[0]) + at(i1[0], i0[1], i0[2], c) * f[0];
+        const float c10 = at(i0[0], i1[1], i0[2], c) * (1 - f[0]) + at(i1[0], i1[1], i0[2], c) * f[0];
+        const float c01 = at(i0[0], i0[1], i1[2], c) * (1 - f[0]) + at(i1[0], i0[1], i1[2], c) * f[0];
+        const float c11 = at(i0[0], i1[1], i1[2], c) * (1 - f[0]) + at(i1[0], i1[1], i1[2], c) * f[0];
+        const float c0 = c00 * (1 - f[1]) + c10 * f[1];
+        const float c1 = c01 * (1 - f[1]) + c11 * f[1];
+        out[c] = LightFromLattice(c0 * (1 - f[2]) + c1 * f[2]);
     }
 }
 

@@ -11,8 +11,12 @@
 //
 // Look input (Story 6): a layer made for a log space reads the picture converted into it (DlssNr_LutSpaces.h), computed
 // here per lattice point, so the shader still only samples one lattice.
+//
+// Adjustments (PR #370, DlssNr_LutCustom.h): the picture controls are one more layer after the files, a lattice made
+// from the controls instead of read from a file. All at 0 they are no layer at all.
 
 #include "DlssNr_Lut.h"
+#include "DlssNr_LutCustom.h"
 #include "DlssNr_LutSpaces.h"
 
 #include <algorithm>
@@ -25,7 +29,8 @@
 
 namespace DlssNr
 {
-constexpr int kMaxLutChainLayers = 4;
+constexpr int kMaxLutChainLayers = 4;                   // file layers
+constexpr int kMaxBakedLayers = kMaxLutChainLayers + 1; // and the adjustments, after them
 
 // Baked lattice size bounds for a stack of two or more layers: at least 17 so a stack of small LUTs is not resampled
 // coarser than a typical one, at most 65 (the largest LUT anyone ships) so the texture stays small.
@@ -69,6 +74,11 @@ struct ChainLayer
     LutSpace space = LutSpace::Display;
     FrameDecode decode = FrameDecode::Srgb;
     LutSpace gamut = LutSpace::Display;
+
+    // The picture adjustments' lattice (DlssNr_LutCustom.h), made for frames decoded per `decode`. A stack holding it
+    // is graded without the pass's near-white guard; on Linear HDR the guard is baked in for the layers before it.
+    bool adjustments = false;
+    const CustomLutParams* adjust = nullptr; // its controls, so a bake applies them exactly instead of sampling `lut`
 };
 
 // Composes `layers`, first to last, into *out, and gives in *passStrength the strength the GPU pass applies it with.
@@ -101,21 +111,23 @@ inline bool BakeChain(const std::vector<ChainLayer>& layers, Lut3D* out, std::st
     if (active.empty())
         return false;
 
-    if (active.size() > (size_t) kMaxLutChainLayers)
+    if (active.size() > (size_t) kMaxBakedLayers)
     {
         if (error != nullptr)
-            *error = "more than " + std::to_string(kMaxLutChainLayers) + " LUTs in the stack";
+            *error = "more than " + std::to_string(kMaxLutChainLayers) + " LUTs and the adjustments in the stack";
         return false;
     }
 
     int n = 0;
     bool converts = false;
+    bool logLattice = false; // a member laid out over Linear HDR light (the adjustments on a Linear HDR frame)
     for (const ChainLayer& layer : active)
     {
         n = std::max(n, layer.lut->size);
         converts = converts || layer.convert;
+        logLattice = logLattice || layer.lut->latticeCoord == kLatticeLinearHdr || layer.lut->outputsLight;
     }
-    n = converts ? kChainMaxSize : std::clamp(n, kChainMinSize, kChainMaxSize);
+    n = converts || logLattice ? kChainMaxSize : std::clamp(n, kChainMinSize, kChainMaxSize);
 
     if (active.size() == 1 && converts)
     {
@@ -136,25 +148,68 @@ inline bool BakeChain(const std::vector<ChainLayer>& layers, Lut3D* out, std::st
     // A Linear HDR frame converted for a log look spans ~20 stops of light, most of them squeezed into the top of
     // display 0..1: the lattice is laid out over log light there (kLatticeLinearHdr), so highlights keep their
     // roll-off.
-    const auto convertsLinearHdr = [](const ChainLayer& l) { return l.convert && l.decode == FrameDecode::LinearHdr; };
+    const auto convertsLinearHdr = [](const ChainLayer& l)
+    { return (l.convert && l.decode == FrameDecode::LinearHdr) || l.lut->latticeCoord == kLatticeLinearHdr; };
     out->latticeCoord = std::any_of(active.begin(), active.end(), convertsLinearHdr) ? kLatticeLinearHdr : kLatticeEven;
+
+    // The adjustments on a Linear HDR frame are a lattice of light (Lut3D::outputsLight), and being last, so is the
+    // bake: indexed by each channel's light and holding light, written by the pass with no near-white guard. The files
+    // before them read the display value the pass would hand them for that light, and get the guard baked here, where
+    // the adjustments take the picture over. A stack of files only never has this set, so it grades exactly as before.
+    const bool lightBake =
+        std::any_of(active.begin(), active.end(), [](const ChainLayer& l) { return l.lut->outputsLight; });
+    out->outputsLight = lightBake;
     std::vector<float> axis((size_t) n);
     for (int i = 0; i < n; ++i)
     {
         const float u = (float) i / (float) (n - 1);
-        axis[(size_t) i] = out->latticeCoord == kLatticeLinearHdr ? DisplayFromLattice(u) : u;
+        axis[(size_t) i] = lightBake                                ? LightFromLattice(u)
+                           : out->latticeCoord == kLatticeLinearHdr ? DisplayFromLattice(u)
+                                                                    : u;
     }
 
     for (int b = 0; b < n; ++b)
         for (int g = 0; g < n; ++g)
             for (int r = 0; r < n; ++r)
             {
-                float v[3] = { axis[(size_t) r], axis[(size_t) g], axis[(size_t) b] };
+                const float point[3] = { axis[(size_t) r], axis[(size_t) g], axis[(size_t) b] };
+                float v[3];
+                if (lightBake)
+                    Adjust::LightToDisplay(FrameDecode::LinearHdr, point, v); // what the pass hands the stack
+                else
+                    std::copy(point, point + 3, v);
+                const float in[3] = { v[0], v[1], v[2] };
+                bool graded = false;  // a layer before the adjustments changed the picture
+                bool inLight = false; // v holds light (the adjustments of a light bake ran)
 
                 for (const ChainLayer& layer : active)
                 {
+                    if (layer.lut->outputsLight)
+                    {
+                        // last: the guard the pass would have applied to the files, then the adjustments on light
+                        if (graded)
+                        {
+                            float guarded[3];
+                            Adjust::BakeNearWhiteGuard(in, v, guarded);
+                            std::copy(guarded, guarded + 3, v);
+                        }
+                        float light[3];
+                        Adjust::DisplayToLight(FrameDecode::LinearHdr, v, light);
+                        if (layer.adjust != nullptr)
+                        {
+                            CustomLutAdjustLight(*layer.adjust, FrameDecode::LinearHdr, light);
+                            std::copy(light, light + 3, v);
+                        }
+                        else
+                            SampleLatticeOfLight(*layer.lut, light, v);
+                        inLight = true;
+                        break;
+                    }
+                    graded = true;
                     float next[3];
-                    if (layer.convert)
+                    if (layer.adjustments && layer.adjust != nullptr)
+                        CustomLutApply(*layer.adjust, layer.decode, v, next);
+                    else if (layer.convert)
                         ApplyConvertedLayer(*layer.lut, layer.strength, layer.decode, layer.space, layer.gamut, v,
                                             next);
                     else
@@ -165,9 +220,8 @@ inline bool BakeChain(const std::vector<ChainLayer>& layers, Lut3D* out, std::st
                 }
 
                 float* dst = &out->rgb[(((size_t) b * n + g) * n + r) * 3];
-                dst[0] = v[0];
-                dst[1] = v[1];
-                dst[2] = v[2];
+                for (int c = 0; c < 3; ++c)
+                    dst[c] = inLight ? LatticeFromLight(v[c]) : v[c];
             }
 
     return true;
@@ -179,6 +233,11 @@ struct ChainEntry
     std::string path;
     float strength = 1.0f;
     int input = kLookInputAuto; // Look input: kLookInputAuto or a LutSpace value (Display = None)
+
+    // The adjustments' layer (DlssNr_LutCustom.h) instead of a file: `path` is only a name then, the lattice is made
+    // from `adjust` for the frame's decode. At most one, after the files.
+    bool adjustments = false;
+    CustomLutParams adjust;
 };
 
 // Look input for each entry in order (one per entry, absent or at strength 0 included, those left as Display): the
@@ -216,6 +275,9 @@ inline LutSpace ResolveLookInputs(const std::vector<ChainEntry>& entries, const 
     return current;
 }
 
+// What the stack's description and status call the adjustments' layer.
+inline constexpr const char* kAdjustmentsName = "Adjustments";
+
 // The post-NR stack as Config holds it (templated so this header stays free of Config.h). A layer switched off stays an
 // entry at strength 0: skipped by the bake, and every later layer keeps its index (the menu's rows and the status's
 // look inputs line up by it). The whole stack switched off is every layer off: the files stay parsed, so switching it
@@ -231,6 +293,19 @@ template <typename ConfigT> inline std::vector<ChainEntry> PostLutEntries(const 
                             on ? cfg.DlssNrPostLutStrength[i].value_or_default() : 0.0f,
                             cfg.DlssNrPostLutInput[i].value_or_default() });
     }
+
+    // The adjustments, last: only while one of them is off 0 and the stack is on, so a neutral (or switched-off) set
+    // is no entry at all and the stack runs exactly as it does without them.
+    const CustomLutParams adjust = PostLutAdjustments(cfg);
+    if (stackOn && !IsNeutralCustomLut(adjust))
+    {
+        ChainEntry e;
+        e.path = kAdjustmentsName;
+        e.input = (int) LutSpace::Display;
+        e.adjustments = true;
+        e.adjust = adjust;
+        entries.push_back(e);
+    }
     return entries;
 }
 
@@ -242,6 +317,7 @@ template <typename ConfigT> inline std::vector<ChainEntry> PostLutEntries(const 
 struct DlssNr_LutChainState
 {
     DlssNr_LutState layers[DlssNr::kMaxLutChainLayers];
+    DlssNr_LutState adjust; // the adjustments' lattice; loadedPath is its key (DlssNr::CustomLutKey)
     std::filesystem::file_time_type writeTimes[DlssNr::kMaxLutChainLayers] {}; // of each layer's file when last looked
     int ensuresUntilTimeCheck = 0; // the files' write times are looked at once every kTimeCheckEvery Ensure calls
 
@@ -257,6 +333,7 @@ struct DlssNr_LutChainState
     DlssNr::FrameDecode decode = DlssNr::FrameDecode::Srgb;   // the frame the last bake converted for
     std::string description;                                  // DlssNr_DescribeChain's text, made when `baked` is
     bool wanted = false;
+    bool preparing = false; // DlssNr_LutChainAsync: a lattice is being made and none is shown yet
     int failedLayer = -1; // index into the entries given to the last Ensure, -1 when none failed
     std::string failedPath;
     std::string error;
@@ -269,7 +346,8 @@ inline std::string DlssNr_DescribeChain(const DlssNr_LutChainState& state,
 
 // Parses the entries (a path already tried is not read again unless its file was written since) and re-bakes only when
 // the ordered paths, their files, the strengths or the look inputs changed (and the frame's decode, when a layer is
-// converted). Returns whether a chain is usable. No entries clears everything.
+// converted). Returns whether a chain is usable. No entries clears everything. The adjustments' entry (at most one is
+// used) is baked from its controls for `decode` when they change, never parsed.
 inline bool DlssNr_LutChainEnsure(DlssNr_LutChainState* state, const std::vector<DlssNr::ChainEntry>& entries,
                                   DlssNr::FrameDecode decode = DlssNr::FrameDecode::Srgb)
 {
@@ -281,16 +359,37 @@ inline bool DlssNr_LutChainEnsure(DlssNr_LutChainState* state, const std::vector
         return false;
 
     std::vector<ChainEntry> present;
+    const ChainEntry* adjustEntry = nullptr;
     for (const ChainEntry& e : entries)
-        if (!e.path.empty() && present.size() < (size_t) kMaxLutChainLayers)
+    {
+        if (e.adjustments)
+        {
+            if (adjustEntry == nullptr && !IsNeutralCustomLut(e.adjust))
+                adjustEntry = &e;
+        }
+        else if (!e.path.empty() && present.size() < (size_t) kMaxLutChainLayers)
             present.push_back(e);
+    }
 
-    state->wanted = !present.empty();
+    state->wanted = !present.empty() || adjustEntry != nullptr;
     state->failedLayer = -1;
     state->failedPath.clear();
     state->error.clear();
 
-    if (present.empty())
+    // The adjustments' lattice, made again only when a control or the frame's decode changed.
+    if (adjustEntry != nullptr)
+    {
+        const std::string adjustKey = CustomLutKey(adjustEntry->adjust, decode);
+        if (state->adjust.loadedPath != adjustKey)
+        {
+            state->adjust.lut = BuildCustomLut(adjustEntry->adjust, decode);
+            state->adjust.loadedPath = state->adjust.attemptedPath = adjustKey;
+        }
+    }
+    else
+        state->adjust = DlssNr_LutState();
+
+    if (!state->wanted)
     {
         for (DlssNr_LutState& layer : state->layers)
             DlssNr_LutEnsureParsed(&layer, "");
@@ -343,6 +442,9 @@ inline bool DlssNr_LutChainEnsure(DlssNr_LutChainState* state, const std::vector
     std::string onNow;
     for (const ChainEntry& e : present)
         onNow += e.strength > 0.0f ? '1' : '0';
+    // a change to the adjustments is asked for too: baked even while a file is broken
+    if (state->adjust.Loaded())
+        onNow += "|" + state->adjust.loadedPath;
 
     // A file that breaks changes nothing the player asked for, so the last good chain stays. Switching layers on or off
     // does: that is baked below from the layers that can be read, or the grade would ignore the switch.
@@ -361,8 +463,10 @@ inline bool DlssNr_LutChainEnsure(DlssNr_LutChainState* state, const std::vector
         if (state->layers[i].failed)
             baking[i].strength = 0.0f;
 
+    const bool adjusting = state->adjust.Loaded();
     const size_t effective =
-        (size_t) std::count_if(baking.begin(), baking.end(), [](const ChainEntry& e) { return e.strength > 0.0f; });
+        (size_t) std::count_if(baking.begin(), baking.end(), [](const ChainEntry& e) { return e.strength > 0.0f; }) +
+        (adjusting ? 1 : 0);
 
     const Lut3D* luts[kMaxLutChainLayers] {};
     for (size_t i = 0; i < baking.size(); ++i)
@@ -388,6 +492,8 @@ inline bool DlssNr_LutChainEnsure(DlssNr_LutChainState* state, const std::vector
             key += "|as " + std::to_string((int) inputs[i].space) + "/" + std::to_string((int) inputs[i].gamut);
         key += "\n";
     }
+    if (adjusting)
+        key += state->adjust.loadedPath + "\n";
 
     if (key != state->key)
     {
@@ -395,6 +501,10 @@ inline bool DlssNr_LutChainEnsure(DlssNr_LutChainState* state, const std::vector
         for (size_t i = 0; i < baking.size(); ++i)
             layers.push_back({ &state->layers[i].lut, baking[i].strength, inputs[i].converted, inputs[i].space, decode,
                                inputs[i].gamut });
+        // the adjustments last, at full strength (their controls are their amount)
+        if (adjusting)
+            layers.push_back({ &state->adjust.lut, 1.0f, false, LutSpace::Display, decode, LutSpace::Display, true,
+                               &adjustEntry->adjust });
 
         std::string err;
         Lut3D baked;
@@ -450,6 +560,13 @@ inline std::string DlssNr_DescribeChain(const DlssNr_LutChainState& state,
                 ")";
         ++shown;
         converted = converted || in.converted;
+    }
+    if (state.adjust.Loaded())
+    {
+        if (!text.empty())
+            text += " -> ";
+        text += std::string(DlssNr::kAdjustmentsName) + " (" + DlssNr::DescribeLutSize(state.adjust.lut) + ")";
+        ++shown;
     }
     if (shown > 1 || converted)
         text += ", baked at " + std::to_string(state.baked.size) + "^3";
