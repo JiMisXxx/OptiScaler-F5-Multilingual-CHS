@@ -898,7 +898,7 @@ InputResult InputCommon::set_async_marker(const InputContext& inputContext, ID3D
     // into FSR-FG) marks frames whether or not a low latency tech runs; without one there is nothing to mark, which is
     // not a failure
     if (current_tech == nullptr)
-        return inputContext.localContext ? InputResult::Ok : InputResult::LowLatencyUpdateFail;
+        return inputContext.localContext ? InputResult::Ok : InputResult::NoReadyOutput;
 
     if (!marker_supported(inputContext.markerMode, marker_params.marker_type))
         return InputResult::InputNotSupported;

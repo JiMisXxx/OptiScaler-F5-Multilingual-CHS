@@ -10,6 +10,13 @@
 
 using namespace DirectX;
 
+// No output yet, the game uses another input, or too few reports: nothing went wrong
+static bool IsError(InputResult result)
+{
+    return result != InputResult::Ok && result != InputResult::UsingDifferentInput &&
+           result != InputResult::NoReadyOutput && result != InputResult::NotEnoughReports;
+}
+
 static const char* OwnerText(ueinput::Owner owner)
 {
     switch (owner)
@@ -64,8 +71,7 @@ void InputUeLowLatency::tickStart(int64_t frameId, float DeltaSeconds, bool bIdl
         SleepMode sleepMode {};
         sleepMode.low_latency_enabled = *step.sleepMode;
 
-        if (auto result = InputCommon::set_sleep_mode(inputContext, device, &sleepMode);
-            result != InputResult::Ok && result != InputResult::UsingDifferentInput)
+        if (auto result = InputCommon::set_sleep_mode(inputContext, device, &sleepMode); IsError(result))
         {
             LOG_ERROR("set_sleep_mode result: {}", magic_enum::enum_name(result));
         }
@@ -74,12 +80,11 @@ void InputUeLowLatency::tickStart(int64_t frameId, float DeltaSeconds, bool bIdl
     // Most backends use 32bit frameId so it is what it is
     auto result = InputCommon::sleep(inputContext, device, (uint32_t) frameId);
 
-    if (result == InputResult::UsingDifferentInput)
-        return;
-
     if (result != InputResult::Ok)
     {
-        LOG_ERROR("sleep result: {}", magic_enum::enum_name(result));
+        if (IsError(result))
+            LOG_ERROR("sleep result: {}", magic_enum::enum_name(result));
+
         return;
     }
 
@@ -89,11 +94,8 @@ void InputUeLowLatency::tickStart(int64_t frameId, float DeltaSeconds, bool bIdl
 
     result = InputCommon::set_marker(inputContext, device, markerParams);
 
-    if (result != InputResult::Ok)
-    {
+    if (IsError(result))
         LOG_ERROR("set_marker result: {}", magic_enum::enum_name(result));
-        return;
-    }
 }
 
 void InputUeLowLatency::tickEnd(int64_t frameId, float DeltaSeconds, bool bIdleMode)
@@ -108,11 +110,8 @@ void InputUeLowLatency::tickEnd(int64_t frameId, float DeltaSeconds, bool bIdleM
 
     auto result = InputCommon::set_marker(inputContext, (IUnknown*) memory.device, markerParams);
 
-    if (result != InputResult::Ok)
-    {
+    if (IsError(result))
         LOG_ERROR("set_marker result: {}", magic_enum::enum_name(result));
-        return;
-    }
 }
 
 static void GetCameraBasis(const float cameraRotation[3], float cameraUp[3], float cameraRight[3],
