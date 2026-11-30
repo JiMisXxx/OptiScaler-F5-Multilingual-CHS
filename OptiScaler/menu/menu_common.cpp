@@ -7787,11 +7787,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                         { Scaler::MitchellNetravali, "Mitchell-Netravali",
                             "Balanced Keys cubic (B=C=1/3).\nSlightly softer than Catmull-Rom with less ringing." },
                         { Scaler::EwaRobidoux, "EWA Robidoux",
-                            "Radial Keys cubic tuned for EWA.\nClean diagonal and moire handling with no second halo." },
-                        { Scaler::QuadraticJinc, "QuadraticJinc",
-                            "3-lobe Jinc with quadratic window.\nStrong moire suppression with a very mild second halo." },
-                        { Scaler::Sgsr1, "SGSR1",
-                            "Edge-aware EWA adaptation of Qualcomm's SGSR1 kernel.\nPreserves edges while averaging over the downscale footprint." }
+                            "Radial Keys cubic tuned for EWA.\nClean diagonal and moire handling with no second halo." }
                     };
                     // clang-format on
 

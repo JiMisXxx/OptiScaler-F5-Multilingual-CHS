@@ -4764,10 +4764,10 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
 
         if (scalePercent > 100)
         {
-            static const char* dsNames[] = { "FSR1",         "Bicubic",       "Catmull-Rom",
-                                             "Lanczos2",     "Lanczos3",      "Kaiser2",
-                                             "Kaiser3",      "MAGIC",         "Mitchell-Netravali",
-                                             "EWA Robidoux", "QuadraticJinc", "SGSR1" };
+            static const char* dsNames[] = {
+                "FSR1",    "Bicubic", "Catmull-Rom", "Lanczos2",           "Lanczos3",
+                "Kaiser2", "Kaiser3", "MAGIC",       "Mitchell-Netravali", "EWA Robidoux"
+            };
             int ds = (int) config->DlssNrScalingDownscaler.value_or_default();
             if (ds < 0 || ds >= IM_ARRAYSIZE(dsNames))
                 ds = (int) Scaler::Lanczos3;

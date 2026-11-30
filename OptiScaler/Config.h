@@ -202,8 +202,6 @@ enum class Scaler : uint32_t
     Magic = 7,
     MitchellNetravali = 8,
     EwaRobidoux = 9,
-    QuadraticJinc = 10,
-    Sgsr1 = 11,
     Count
 };
 
