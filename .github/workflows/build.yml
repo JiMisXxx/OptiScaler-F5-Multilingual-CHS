@@ -155,7 +155,9 @@ jobs:
       # build directory.
       shell: powershell
       run: |
-        & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild
+        # The nightly has no f5low kit (that comes from the f5low-fg release by hash, see
+        # package_release.yml), so it is packaged without F5Low instead of failing every night.
+        & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -NoF5Low
         if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
       continue-on-error: false
 

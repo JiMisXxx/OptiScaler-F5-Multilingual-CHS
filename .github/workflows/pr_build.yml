@@ -1,0 +1,66 @@
+name: PR build and host tests
+
+# Every pull request into main or a release branch builds the whole solution (OptiScaler.dll and the
+# DLSS-NR forwarder) and runs the host tests listed in tests/host_tests.txt. Before this, pull requests
+# ran only the format check and a few path-filtered test sets, so a change that did not compile could
+# be merged (release/0.1.38, fixed by #325). The built DLLs are kept as an artifact for 14 days so a
+# pull request can be tried in a game without a local build.
+on:
+  pull_request:
+    branches: [ 'main', 'release/**' ]
+  push:
+    branches: [ 'release/**' ]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Release x64
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        submodules: 'true'
+
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@v2
+
+    - name: Build
+      run: msbuild /m /p:Configuration=Release /p:Platform=x64 OptiScaler.sln /verbosity:minimal
+
+    - name: Keep the built DLLs
+      uses: actions/upload-artifact@v7.0.0
+      with:
+        name: OptiScaler-pr-${{ github.event.pull_request.number || github.run_number }}
+        path: |
+          x64/Release/OptiScaler.dll
+          x64/Release/OptiScaler.pdb
+          x64/Release/a/*.dll
+        retention-days: 14
+        if-no-files-found: error
+
+  host-tests:
+    name: Host tests (no GPU)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        submodules: false
+
+    # Some tests include the Vulkan headers, a submodule
+    - name: Fetch the Vulkan headers
+      run: git submodule update --init external/vulkan
+
+    - name: Build and run the listed host tests
+      shell: pwsh
+      run: |
+        ./tools/run_host_tests.ps1
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
