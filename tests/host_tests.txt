@@ -48,6 +48,7 @@ nr_exposure_scan_shape_smoke
 nr_exposure_state_smoke
 nr_finished_gate_smoke
 nr_finished_queue_smoke
+nr_finished_dx11_rules_smoke
 nr_finished_vk_rules_smoke
 nr_follow_game_smoke
 nr_game_scale_smoke

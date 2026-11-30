@@ -58,20 +58,60 @@ int main()
             ring.Filled(written[i], 20 + i, ++fence);
         }
 
-        CHECK(written[0] != written[1] && written[1] != written[2] && written[0] != written[2]);
+        for (size_t i = 0; i < kRing; ++i)
+            for (size_t j = i + 1; j < kRing; ++j)
+                CHECK(written[i] != written[j]);
         CHECK(ring.PickWrite(0) == -1);
         CHECK(ring.PickWrite(fence - 1) == -1 || ring.PickWrite(fence - 1) == written[0]);
         // Done up to the first slot's copy: that one (the oldest) is written next
         CHECK(ring.PickWrite(1) == written[0]);
         // The newest is the one a present takes, an older untaken one is never used in its place
-        CHECK(ring.PickTake(22) == written[2]);
-        ring.Taken(written[2], 10);
-        CHECK(ring.PickTake(22) == -1);
+        const uint64_t newestEpoch = 20 + kRing - 1;
+        const int newest = written[kRing - 1];
+        CHECK(ring.PickTake(newestEpoch) == newest);
+        ring.Taken(newest, 10);
+        CHECK(ring.PickTake(newestEpoch) == -1);
         // A taken slot stays busy until the present's list is past
-        CHECK(ring.slots[written[2]].busyUntil == 10);
-        CHECK(ring.PickWrite(9) != written[2]);
+        CHECK(ring.slots[newest].busyUntil == 10);
+        CHECK(ring.PickWrite(9) != newest);
         // All done: the oldest goes first
         CHECK(ring.PickWrite(10) == written[0]);
+    }
+
+    // GPU-bound: 3 presents queued (D3D11's default latency). Frame n's capture comes before present n, when presents
+    // up to n-1 are sent and the GPU is done only with frame n-4: the captures of n-1, n-2 and n-3 are still read. Every
+    // frame still finds a free slot and its present takes its own capture: no skipped capture, no history reset.
+    {
+        Ring ring;
+        uint64_t fence = 0;
+        uint64_t doneAt[256] = {}; // fence value at which frame n's NR list is done
+        int skipped = 0;
+        int missed = 0;
+
+        for (uint64_t n = 1; n < 200; ++n)
+        {
+            const uint64_t completed = n > 4 ? doneAt[n - 4] : 0;
+
+            const int w = ring.PickWrite(completed);
+            if (w < 0)
+            {
+                ++skipped;
+                continue;
+            }
+
+            ring.Filled(w, n, ++fence);
+
+            const int t = ring.PickTake(n);
+            if (t != w)
+                ++missed;
+            else
+                ring.Taken(t, ++fence);
+
+            doneAt[n] = fence;
+        }
+
+        CHECK(skipped == 0);
+        CHECK(missed == 0);
     }
 
     // A new capture after a taken one is handed out again

@@ -14,7 +14,10 @@
 namespace DlssNr::FinishedDx11Rules
 {
 
-constexpr size_t kRing = 3;
+// D3D11 lets the CPU run up to 3 presents ahead of the GPU: 3 captures whose NR may still run, the one the last present
+// took, the one being written, and one spare. With 3, a GPU-bound game skipped every other capture (NR off and on,
+// history reset each time).
+constexpr size_t kRing = 6;
 
 // A capture more than this many presents old is not of this picture (the game stopped calling its upscaler: a menu, a
 // loading screen) and is not used.

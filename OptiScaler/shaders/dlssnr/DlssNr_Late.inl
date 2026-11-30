@@ -1266,7 +1266,7 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
         if (saidWeights != weightsSet)
         {
             saidWeights = weightsSet;
-            LOG_INFO("DLSS-NR finished picture (Vulkan game): model weights {}",
+            LOG_INFO("DLSS-NR finished picture (game's guides, Vulkan or D3D11 game): model weights {}",
                      weightsSet == "|" ? std::string("stock") : "sets \"" + weightsSet + "\" (A|B)");
         }
         frame.DepthInverted = game->depthInverted;

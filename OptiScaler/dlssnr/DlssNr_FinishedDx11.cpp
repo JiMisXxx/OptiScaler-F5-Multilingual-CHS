@@ -100,8 +100,11 @@ void OnEvaluate(ID3D11Device* device, ID3D11DeviceContext* context, NVSDK_NGX_Pa
 
     if (feature->IsWithDx12())
     {
-        // The bridge shared every input for this call already (IFeature_Dx11wDx12::ProcessDx11Textures)
-        if (!Dx11WithDx12::HasPreparedUpscalerResources(Mask::Mv))
+        // The bridge shared every input for this call already (IFeature_Dx11wDx12::ProcessDx11Textures). A prepare that
+        // failed this call leaves the last good frame id behind while the cache's id (set at the start of every
+        // prepare) moved on: then the shared copies are another frame's, or half of this one.
+        if (Dx11WithDx12::GetUpscalerResourceCache().frameId != Dx11WithDx12::GetLastPreparedUpscalerFrameId() ||
+            !Dx11WithDx12::HasPreparedUpscalerResources(Mask::Mv))
         {
             FinishedPictureNote("Waiting for the game's movement data.");
             return;
@@ -152,8 +155,16 @@ void OnEvaluate(ID3D11Device* device, ID3D11DeviceContext* context, NVSDK_NGX_Pa
     frame.depthInverted = feature->DepthInverted();
     frame.mvLowRes = feature->LowResMV();
     frame.rayReconstruction = feature->GetUpscalerType() == Upscaler::DLSSD;
-    frame.outputWidth = outputDesc.Width;
-    frame.outputHeight = outputDesc.Height;
+    // The size the game asks DLSS for, as on D3D12 (an output texture can be larger than the picture); the texture's
+    // size when it does not say
+    params->Get(NVSDK_NGX_Parameter_OutWidth, &frame.outputWidth);
+    params->Get(NVSDK_NGX_Parameter_OutHeight, &frame.outputHeight);
+
+    if (frame.outputWidth == 0 || frame.outputHeight == 0)
+    {
+        frame.outputWidth = outputDesc.Width;
+        frame.outputHeight = outputDesc.Height;
+    }
     params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &frame.renderWidth);
     params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &frame.renderHeight);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, &frame.depthBaseX);

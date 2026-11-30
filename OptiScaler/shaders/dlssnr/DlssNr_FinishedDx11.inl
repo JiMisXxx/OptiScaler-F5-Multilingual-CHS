@@ -33,6 +33,24 @@ int lastTaken = -1;
 
 void Forget()
 {
+    // The old queue may still run the last NR list that reads the copies: wait for it, bounded (a lost device never
+    // signals; then they go anyway, nothing runs on a lost device)
+    if (fence && fenceValue != 0)
+    {
+        const auto completed = fence->GetCompletedValue();
+
+        if (completed != UINT64_MAX && completed < fenceValue)
+        {
+            if (HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr))
+            {
+                if (SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)))
+                    WaitForSingleObject(event, 1000);
+
+                CloseHandle(event);
+            }
+        }
+    }
+
     for (auto& copy : copies)
         copy = Copy {};
     ring.Clear();
@@ -42,6 +60,19 @@ void Forget()
     queue = nullptr;
     fenceValue = 0;
     lastTaken = -1;
+}
+
+// A capture step failed on this device: the list is dropped (made again next time, a list left open never resets),
+// logged once and said in the menu
+void CaptureFailed(const char* what)
+{
+    list.Reset();
+
+    static bool logged = false;
+    if (!std::exchange(logged, true))
+        LOG_WARN("DLSS-NR finished picture (D3D11 game): {} failed, retrying on the next frame", what);
+
+    FinishedPictureNote("Finished Picture could not record the game's depth and motion this frame (a D3D12 list).");
 }
 
 // A copy of `source` for slot use: made again when the source's shape changed. `fresh`: just made (in COPY_DEST).
@@ -128,7 +159,10 @@ bool Capture(ID3D12CommandQueue* captureQueue, ID3D12Resource* depth, ID3D12Reso
 
     // Its last list is done (PickWrite)
     if (FAILED(copy.allocator->Reset()))
+    {
+        CaptureFailed("resetting the command allocator");
         return false;
+    }
 
     if (!list)
     {
@@ -143,7 +177,10 @@ bool Capture(ID3D12CommandQueue* captureQueue, ID3D12Resource* depth, ID3D12Reso
         list->SetName(L"Finished Picture (D3D11 game) guides"); // named for the device-removed report
     }
     else if (FAILED(list->Reset(copy.allocator.Get(), nullptr)))
+    {
+        CaptureFailed("resetting the command list");
         return false;
+    }
 
     const auto depthDesc = depth != nullptr ? depth->GetDesc() : D3D12_RESOURCE_DESC {};
     const auto motionDesc = motion->GetDesc();
@@ -196,7 +233,10 @@ bool Capture(ID3D12CommandQueue* captureQueue, ID3D12Resource* depth, ID3D12Reso
     }
 
     if (FAILED(list->Close()))
+    {
+        CaptureFailed("closing the command list");
         return false;
+    }
 
     ID3D12CommandList* lists[] = { list.Get() };
     captureQueue->ExecuteCommandLists(1, lists);

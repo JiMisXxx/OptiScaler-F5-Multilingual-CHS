@@ -102,6 +102,49 @@ void NoteRoundTrip(double ageMs, double workMs)
     g_roundTrip = {};
 }
 
+// When Finished Picture last ran from the game's guides, or another NR user of the same pass was on
+double g_fpActiveMs = 0.0;
+constexpr double kFpIdleMs = 10000.0; // as the other NR paths: ten seconds off, and the pass goes
+
+// Finished Picture has not run for kFpIdleMs (NR off, another placement, the game stopped calling its DLSS): its D3D12
+// list object and the model and surfaces on the paired device go, the way a switched-off NR lets go (the Vulkan twin is
+// NativeDriverVk.cpp LetGoWhenIdle). Never while Optical F5Low's NR or the virtual upscaler can use the same pass.
+void LetGoWhenIdle(uint64_t presentCount)
+{
+    const bool otherNrUser = native::NativeDriver::MotionUsed() ||
+                             Config::Instance()->DlssNrNativeUpscaler.value_or_default() || g_driver.NrOnlyRunning();
+    const double nowMs = Util::MillisecondsNow();
+
+    if (otherNrUser)
+        g_fpActiveMs = nowMs;
+
+    if (g_guideRunner == nullptr || otherNrUser || nowMs - g_fpActiveMs < kFpIdleMs)
+        return;
+
+    ID3D12CommandQueue* queue = g_source.Queue();
+
+    if (queue == nullptr || g_guideRunner->Device() != g_source.Device())
+    {
+        g_guideRunner->WaitIdle();
+        g_guideRunner.reset();
+        return;
+    }
+
+    // Idle for seconds: its last list is long finished, so this does not wait
+    g_guideRunner->WaitIdle();
+    bool holds = true;
+    g_guideRunner->RunEmpty(queue, [&](ID3D12GraphicsCommandList* cmd)
+                            { holds = DlssNr::ReleaseFinishedIdle(cmd, presentCount); });
+
+    if (!holds)
+    {
+        LOG_INFO("Native motion (D3D11): Finished Picture was idle for {} s, its pass is released",
+                 (int) (kFpIdleMs / 1000.0));
+        g_guideRunner->WaitIdle();
+        g_guideRunner.reset();
+    }
+}
+
 // One present from the game's guides: the copy in, NR on the D3D12 side, the copy back. True when this present was
 // handled here; false when there is nothing of the game's for it (Finished Picture off, no recent upscaler call, the
 // capture of this picture not made): then Optical F5Low's own work goes on as before (it stands aside for the game's
@@ -131,6 +174,7 @@ bool RunGameGuides(IDXGISwapChain* swapChain, ID3D11Device* device)
     }
 
     const double startMs = Util::MillisecondsNow();
+    g_fpActiveMs = startMs;
     const native::GameGuides guides { taken.depth, taken.motion, taken.frame };
 
     g_source.SetPresent(swapChain, device, true);
@@ -214,6 +258,8 @@ void OnPresent(IDXGISwapChain* swapChain, ID3D11Device* device)
     // a dxvk game never gets Dx11wDx12SC (hooks/DxgiFactory_Hooks.cpp); its frame generation is the Vulkan present bridge.
     if (VkPresentBridge::DxvkThroughVulkan())
         return;
+
+    LetGoWhenIdle(State::Instance().frameCount);
 
     // Under Dx11wDx12SC the frame is OnFGPresent's. Frame generation's own presents still reach the overlay, which
     // calls here: a second run in the same frame fed NR and frame generation twice per frame (GTA V, 2026-10-21: half
