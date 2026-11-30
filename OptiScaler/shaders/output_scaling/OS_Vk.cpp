@@ -11,6 +11,10 @@
 #include "precompile/bcds_kaiser2_Shader_Vk.h"
 #include "precompile/bcds_kaiser3_Shader_Vk.h"
 #include "precompile/BCDS_magc_Shader_Vk.h"
+#include "precompile/BCDS_mitchell_Shader_Vk.h"
+#include "precompile/BCDS_ewa_robidoux_Shader_Vk.h"
+#include "precompile/BCDS_quadratic_jinc_Shader_Vk.h"
+#include "precompile/BCDS_sgsr1_Shader_Vk.h"
 #include "precompile/BCUS_Shader_Vk.h"
 #include "fsr1/ffx_fsr1.h"
 #include "fsr1/FSR_EASU_Shader_Vk.h"
@@ -104,6 +108,20 @@ OS_Vk::OS_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalD
                 break;
             case Scaler::Magic:
                 shaderCode = std::vector<char>(bcds_magc_spv, bcds_magc_spv + sizeof(bcds_magc_spv));
+                break;
+            case Scaler::MitchellNetravali:
+                shaderCode = std::vector<char>(bcds_mitchell_spv, bcds_mitchell_spv + sizeof(bcds_mitchell_spv));
+                break;
+            case Scaler::EwaRobidoux:
+                shaderCode =
+                    std::vector<char>(bcds_ewa_robidoux_spv, bcds_ewa_robidoux_spv + sizeof(bcds_ewa_robidoux_spv));
+                break;
+            case Scaler::QuadraticJinc:
+                shaderCode = std::vector<char>(bcds_quadratic_jinc_spv,
+                                               bcds_quadratic_jinc_spv + sizeof(bcds_quadratic_jinc_spv));
+                break;
+            case Scaler::Sgsr1:
+                shaderCode = std::vector<char>(bcds_sgsr1_spv, bcds_sgsr1_spv + sizeof(bcds_sgsr1_spv));
                 break;
             default:
                 shaderCode = std::vector<char>(bcds_bicubic_spv, bcds_bicubic_spv + sizeof(bcds_bicubic_spv));

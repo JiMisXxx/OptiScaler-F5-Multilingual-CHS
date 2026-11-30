@@ -14,6 +14,10 @@
 #include "precompile/BCDS_kaiser2_Shader_Dx11.h"
 #include "precompile/BCDS_kaiser3_Shader_Dx11.h"
 #include "precompile/BCDS_magc_Shader_Dx11.h"
+#include "precompile/BCDS_mitchell_Shader_Dx11.h"
+#include "precompile/BCDS_ewa_robidoux_Shader_Dx11.h"
+#include "precompile/BCDS_quadratic_jinc_Shader_Dx11.h"
+#include "precompile/BCDS_sgsr1_Shader_Dx11.h"
 
 #include "precompile/BCUS_Shader_Dx11.h"
 
@@ -215,6 +219,34 @@ OS_Dx11::OS_Dx11(std::string InName, ID3D11Device* InDevice, bool InUpsample)
             csoSize = sizeof(bcds_magc_cso);
             shaderCode = downsampleCodeMAGIC.c_str();
             name += "Magic";
+            break;
+
+        case Scaler::MitchellNetravali:
+            csoData = bcds_mitchell_cso;
+            csoSize = sizeof(bcds_mitchell_cso);
+            shaderCode = downsampleCodeMitchell.c_str();
+            name += "Mitchell";
+            break;
+
+        case Scaler::EwaRobidoux:
+            csoData = bcds_ewa_robidoux_cso;
+            csoSize = sizeof(bcds_ewa_robidoux_cso);
+            shaderCode = downsampleCodeEwaRobidoux.c_str();
+            name += "EwaRobidoux";
+            break;
+
+        case Scaler::QuadraticJinc:
+            csoData = bcds_quadratic_jinc_cso;
+            csoSize = sizeof(bcds_quadratic_jinc_cso);
+            shaderCode = downsampleCodeQuadraticJinc.c_str();
+            name += "QuadraticJinc";
+            break;
+
+        case Scaler::Sgsr1:
+            csoData = bcds_sgsr1_cso;
+            csoSize = sizeof(bcds_sgsr1_cso);
+            shaderCode = downsampleCodeSgsr1.c_str();
+            name += "Sgsr1";
             break;
 
         case Scaler::Bicubic:

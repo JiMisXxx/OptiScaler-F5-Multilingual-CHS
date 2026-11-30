@@ -15,6 +15,10 @@ using Microsoft::WRL::ComPtr;
 #include "precompile/BCDS_kaiser2_Shader.h"
 #include "precompile/BCDS_kaiser3_Shader.h"
 #include "precompile/BCDS_magc_Shader.h"
+#include "precompile/BCDS_mitchell_Shader.h"
+#include "precompile/BCDS_ewa_robidoux_Shader.h"
+#include "precompile/BCDS_quadratic_jinc_Shader.h"
+#include "precompile/BCDS_sgsr1_Shader.h"
 
 #include "precompile/BCUS_Shader.h"
 
@@ -225,6 +229,30 @@ OS_Dx12::OS_Dx12(std::string InName, ID3D12Device* InDevice, bool InUpsample, Sc
             csoSize = sizeof(bcds_magc_cso);
             sourceCode = downsampleCodeMAGIC.c_str();
             name += "Magic";
+            break;
+        case Scaler::MitchellNetravali:
+            csoData = bcds_mitchell_cso;
+            csoSize = sizeof(bcds_mitchell_cso);
+            sourceCode = downsampleCodeMitchell.c_str();
+            name += "Mitchell";
+            break;
+        case Scaler::EwaRobidoux:
+            csoData = bcds_ewa_robidoux_cso;
+            csoSize = sizeof(bcds_ewa_robidoux_cso);
+            sourceCode = downsampleCodeEwaRobidoux.c_str();
+            name += "EwaRobidoux";
+            break;
+        case Scaler::QuadraticJinc:
+            csoData = bcds_quadratic_jinc_cso;
+            csoSize = sizeof(bcds_quadratic_jinc_cso);
+            sourceCode = downsampleCodeQuadraticJinc.c_str();
+            name += "QuadraticJinc";
+            break;
+        case Scaler::Sgsr1:
+            csoData = bcds_sgsr1_cso;
+            csoSize = sizeof(bcds_sgsr1_cso);
+            sourceCode = downsampleCodeSgsr1.c_str();
+            name += "Sgsr1";
             break;
         case Scaler::Bicubic:
         default:
