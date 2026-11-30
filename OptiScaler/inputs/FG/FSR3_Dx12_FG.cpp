@@ -1127,7 +1127,10 @@ void FSR3FG::ffxPresentCallback()
 
     ID3D12Resource* currentBuffer = nullptr;
 
-    if (_fgCallback != nullptr)
+    // The UI-only present calls this while FG is off or paused: then only the present callback (the game's UI), as
+    // the FfxApi path does
+    if (_fgCallback != nullptr && fg->IsActive() && !fg->IsPaused() && fIndex >= 0 &&
+        State::Instance().currentFGSwapchain != nullptr)
     {
         Fsr3::FfxFrameGenerationDispatchDescription ddfg {};
 
@@ -1233,6 +1236,11 @@ void FSR3FG::ffxPresentCallback()
         if (currentBuffer == nullptr)
         {
             IDXGISwapChain3* sc = (IDXGISwapChain3*) State::Instance().currentFGSwapchain;
+
+            // Gone while FG is off (DestroySwapchainContext)
+            if (sc == nullptr)
+                return;
+
             auto scIndex = sc->GetCurrentBackBufferIndex();
 
             auto hr = sc->GetBuffer(scIndex, IID_PPV_ARGS(&currentBuffer));

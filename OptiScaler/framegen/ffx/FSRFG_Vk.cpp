@@ -402,6 +402,24 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
         presentInfo.pWaitSemaphores = &prepared;
 
         result = _functions.pOutQueuePresentKHR(queue, &presentInfo);
+
+        // A failed present may not have waited on the prepare's semaphore (FFX's proxy can return before it submits),
+        // and that slot signals it again BUFFER_COUNT frames later: a signal of a signaled binary semaphore. Once the
+        // queue is idle its signal is done, so it can go; the next prepare in that slot makes a new one.
+        if (result < 0)
+        {
+            vkQueueWaitIdle(queue);
+
+            for (auto& semaphore : _preparedSemaphore)
+            {
+                if (semaphore == prepared)
+                {
+                    vkDestroySemaphore(_device, semaphore, nullptr);
+                    semaphore = VK_NULL_HANDLE;
+                    LOG_DEBUG("Present failed ({}), replacing the prepare's semaphore", magic_enum::enum_name(result));
+                }
+            }
+        }
     }
 
     // The game has to make a new swapchain: suboptimal after its present asks for one. Enshrouded treats
