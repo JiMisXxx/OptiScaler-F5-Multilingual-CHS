@@ -7785,10 +7785,10 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                         { Scaler::Magic, "MAGIC",
                             "Specialised to prevent artifacts.\nEliminates harsh halos for a natural look, but can appear slightly soft." },
                         { Scaler::MitchellNetravali, "Mitchell-Netravali",
-                            "Balanced Keys cubic (B=C=1/3).\nAlmost as sharp as Kaiser3, but may have a lower "
-                            "performance hit." },
+                            "Balanced Keys cubic (B=C=1/3).\nFour samples per axis; can alias at 2x and above." },
                         { Scaler::EwaRobidoux, "EWA Robidoux",
-                            "Radial Keys cubic tuned for EWA.\nNewer, a bit blurry." }
+                            "Radial Keys cubic tuned for EWA.\nNewer and a bit blurry, with a wider footprint that "
+                            "costs more at high output ratios." }
                     };
                     // clang-format on
 
