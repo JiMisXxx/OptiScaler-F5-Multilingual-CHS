@@ -148,12 +148,21 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
 
                 // No XeFG paces with it: it must not stay the output
                 InputCommon::release_xefg_xell();
+
+                // XeFG runs only with XeLL linked: no frame generation, say why
+                if (f5low)
+                    F5Low::ReportFailure("XeLL could not be linked to the frame generation context");
+
                 break;
             }
         }
         else
         {
             LOG_ERROR("Couldn't create XeLL");
+
+            if (f5low)
+                F5Low::ReportFailure("XeLL could not be created (libxell missing or refused)");
+
             break;
         }
 
@@ -1001,12 +1010,14 @@ bool XeFG_Dx12::Dispatch()
 {
     LOG_FUNC();
 
+    // Before the index: nothing is dispatched while off or paused, so the dispatch cursor must not move (the FSR FG
+    // UI-only present calls Present() then)
+    if (!IsActive() || IsPaused())
+        return false;
+
     UINT64 willDispatchFrame = 0;
     auto fIndex = GetDispatchIndex(willDispatchFrame);
     if (fIndex < 0)
-        return false;
-
-    if (!IsActive() || IsPaused())
         return false;
 
     LOG_DEBUG("_frameCount: {}, willDispatchFrame: {}, fIndex: {}", _frameCount, willDispatchFrame, fIndex);

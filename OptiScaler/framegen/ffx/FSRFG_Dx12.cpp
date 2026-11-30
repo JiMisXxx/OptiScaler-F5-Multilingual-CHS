@@ -335,12 +335,14 @@ bool FSRFG_Dx12::Dispatch()
         return false;
     }
 
+    // Before the index: nothing is dispatched while off or paused, so the dispatch cursor must not move (the FSR FG
+    // UI-only present calls Present() then)
+    if (!IsActive() || IsPaused())
+        return false;
+
     UINT64 willDispatchFrame = 0;
     auto fIndex = GetDispatchIndex(willDispatchFrame);
     if (fIndex < 0)
-        return false;
-
-    if (!IsActive() || IsPaused())
         return false;
 
     auto& state = State::Instance();

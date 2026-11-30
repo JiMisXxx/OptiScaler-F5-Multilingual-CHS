@@ -2942,8 +2942,15 @@ F5Low_Vk::Outcome F5Low_Vk::Generate(VkQueue queue, const VkPresentInfoKHR* pres
 
     native::RecordCopyToShared(cmd, source, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, s.color, _gameQueueFamily);
 
+    // The HUD fix's UI texture path hands over the presented picture with a request to take the UI out of it: done
+    // here, in our own list before the copy (FSR FG does it in its prepare)
+    uint8_t unblended = 0;
+
     if (useHudless)
+    {
+        unblended = UnblendUi(cmd, p.index);
         native::RecordCopyToShared(cmd, p.hudless->image, p.hudless->layout, s.hudless, _gameQueueFamily);
+    }
 
     native::RecordCopyToShared(cmd, velocity.image, velocity.layout, s.motion, _gameQueueFamily);
 
@@ -3000,6 +3007,7 @@ F5Low_Vk::Outcome F5Low_Vk::Generate(VkQueue queue, const VkPresentInfoKHR* pres
 
     s.ready.Next();
     slot.used[0] = true;
+    UiUnblendSubmitted(p.index, unblended);
 
     // From here the game's present waits on our copy in, whatever else happens
     finalInfo.waitSemaphoreCount = 1;

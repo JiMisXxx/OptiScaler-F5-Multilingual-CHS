@@ -33,13 +33,15 @@ namespace
 {
 thread_local const sl::Preferences* gamePluginPreferences = nullptr;
 
-// The sl.interposer image we hooked: a later load at the same address is a fresh image when its path changed or our
-// jump at slInit is gone
+// The sl.interposer image we hooked: a later load at the same address is a fresh image when its path changed or slInit
+// starts with the image's own bytes again. Other bytes there are another tool's hook over ours, not a new image.
 struct InterposerHook
 {
     HMODULE module = nullptr;
     void* init = nullptr;
     std::wstring path;
+    uint8_t original[8] {};
+    bool hasOriginal = false;
     uint8_t patch[8] {};
 };
 InterposerHook g_interposerHook;
@@ -2334,11 +2336,25 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
     const bool hookedBefore = g_interposerHook.module != nullptr;
     const bool oldImageGone = hookedBefore && ModulePathOf(g_interposerHook.module) != g_interposerHook.path;
 
-    if (g_interposerHook.module == slInterposer && !oldImageGone &&
-        (g_interposerHook.init == nullptr ||
-         std::memcmp(g_interposerHook.init, g_interposerHook.patch, sizeof(g_interposerHook.patch)) == 0))
+    if (g_interposerHook.module == slInterposer && !oldImageGone)
     {
-        return;
+        if (g_interposerHook.init == nullptr ||
+            std::memcmp(g_interposerHook.init, g_interposerHook.patch, sizeof(g_interposerHook.patch)) == 0)
+        {
+            return;
+        }
+
+        // Neither our jump nor the image's own bytes: another tool hooked slInit over ours. Hooking again would chain
+        // through its trampoline back into our old jump and call itself until the stack runs out.
+        if (!g_interposerHook.hasOriginal ||
+            std::memcmp(g_interposerHook.init, g_interposerHook.original, sizeof(g_interposerHook.original)) != 0)
+        {
+            static bool logged = false;
+            if (!std::exchange(logged, true))
+                LOG_INFO("slInit was hooked over ours by another tool, keeping our hooks");
+
+            return;
+        }
     }
 
     if (g_interposerHook.module == slInterposer)
@@ -2361,6 +2377,13 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
 
     g_interposerHook = {};
     g_interposerHook.module = slInterposer;
+
+    // The image's own bytes at slInit, before our jump: what a fresh image at the same address starts with
+    if (auto init = KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit"); init != nullptr)
+    {
+        std::memcpy(g_interposerHook.original, init, sizeof(g_interposerHook.original));
+        g_interposerHook.hasOriginal = true;
+    }
 
     {
         char dllPath[MAX_PATH];

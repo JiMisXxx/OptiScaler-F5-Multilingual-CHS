@@ -11,6 +11,9 @@
 // holds a frame that is read next. RDNA2/3 reinitialize the DCC metadata on that and read the frame back as noise.
 // Such barriers start from the image's last seen layout instead.
 // Tracked images: the DLSSG parameters, plus anything barriered on the thread running the replacement's evaluate.
+// Only barriers recorded inside that evaluate are changed. The game's own ones are only read: its UNDEFINED is meant
+// (a discard), and the layout seen at record time can be wrong for it (render pass final layouts, command buffers
+// recorded in parallel or submitted out of order, single mips or layers).
 class NvngxVkLayouts
 {
     inline static std::unordered_map<VkImage, VkImageLayout> _layouts;
@@ -58,7 +61,8 @@ class NvngxVkLayouts
             if (it == _layouts.end())
                 continue;
 
-            if (barriers[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && it->second != VK_IMAGE_LAYOUT_UNDEFINED)
+            if (inEvaluate && barriers[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+                it->second != VK_IMAGE_LAYOUT_UNDEFINED)
             {
                 LOG_TRACE("Image {:X}: UNDEFINED -> {} now starts from {}", (size_t) barriers[i].image,
                           (int) barriers[i].newLayout, (int) it->second);
