@@ -115,7 +115,6 @@ struct Ring
 };
 
 // Why the capture at the game's D3D11 upscaler call does not run, or null when it does.
-// `frameGeneration`: OptiScaler's frame generation has replaced the game's swap chain (Dx11wDx12SC, a later story);
 // `beforeSr`: "Run the model before Super Resolution" or "Generate before SR, apply after SR (DLSS)" is on;
 // `dxvk`: the game runs on dxvk (its upscaler's inputs are not reachable from the D3D12 device).
 // `otherBridge`: a swap-chain bridge other than OptiScaler's D3D11 frame generation one (Dx11wDx12SC runs it at its

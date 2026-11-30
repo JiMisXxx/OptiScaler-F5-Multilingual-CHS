@@ -112,14 +112,16 @@ constexpr double kFpIdleMs = 10000.0; // as the other NR paths: ten seconds off,
 void LetGoWhenIdle(uint64_t presentCount)
 {
     const auto& cfg = *Config::Instance();
-
-    // Only while Finished Picture is the placement. On a D3D11 game with DLSS on 12 the pass is the same one NR uses at
-    // the game's DLSS call (before or after SR): releasing it then threw away the running model every frame and made a
-    // new one (AC 2026-11-30: NR on and off, 6 GB of models, low fps). NR switched off has its own release.
-    const bool otherNrUser = !cfg.DlssNrFinishedPicture.value_or_default() || !cfg.DlssNrEnabled.value_or_default() ||
-                             native::NativeDriver::MotionUsed() || cfg.DlssNrNativeUpscaler.value_or_default() ||
-                             g_driver.NrOnlyRunning();
     const double nowMs = Util::MillisecondsNow();
+
+    // On a D3D11 game with DLSS on 12 the pass is the same one NR uses at the game's DLSS call (before or after SR):
+    // releasing it while that placement ran threw the running model away every frame and made a new one (AC
+    // 2026-11-30: NR on and off, 6 GB of models, low fps). So that placement counts while it really ran recently, not
+    // by the settings: NR off, or a native D3D11 upscaler that never reaches the D3D12 call, still lets go.
+    const double seamUsedMs = DlssNr::UpscalerSeamUsedMs();
+    const bool seamRecent = seamUsedMs > 0.0 && nowMs - seamUsedMs < kFpIdleMs;
+    const bool otherNrUser = seamRecent || native::NativeDriver::MotionUsed() ||
+                             cfg.DlssNrNativeUpscaler.value_or_default() || g_driver.NrOnlyRunning();
 
     if (otherNrUser)
         g_fpActiveMs = nowMs;
@@ -136,8 +138,9 @@ void LetGoWhenIdle(uint64_t presentCount)
         return;
     }
 
-    // One try per idle period: a pass that still holds something is tried again kFpIdleMs later, not every present
-    g_fpActiveMs = nowMs;
+    // Not every present: a pass that still holds something (parked until the GPU is done with it) is tried again a
+    // second later, until it is gone
+    g_fpActiveMs = nowMs - kFpIdleMs + 1000.0;
 
     // Idle for seconds: its last list is long finished, so this does not wait
     g_guideRunner->WaitIdle();
@@ -257,7 +260,8 @@ bool RunGameGuides(IDXGISwapChain* swapChain, ID3D11Device* device, bool copyBac
     {
         NoteRoundTrip(taken.ageMs, Util::MillisecondsNow() - startMs);
 
-        if (processed != nullptr)
+        // Only a picture NR wrote: otherwise the bridge's own raw copy stays, no second copy of the same frame
+        if (processed != nullptr && result.submitted && result.ran)
             *processed = g_source.ProcessedPicture();
     }
 

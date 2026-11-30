@@ -215,6 +215,9 @@ bool FinishedDx11Recent(uint64_t present);
 // while it returns true, on a list that is then executed, with the caller's present count as `epoch`; the caller has
 // waited for its own last list.
 bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoch);
+// Util::MillisecondsNow() when NR last ran at the game's upscaler call (before or after SR), 0 never. That pass is the
+// one ReleaseFinishedIdle releases: the present-side Finished Picture passes keep it while this is recent.
+double UpscalerSeamUsedMs();
 // A native-input frame went by without NR (NR off, a mode without NR, the virtual upscaler's own pass): the next NR frame
 // starts its history over instead of blending with the picture from before the gap. The two entries above do this
 // themselves for a frame they did not run on.

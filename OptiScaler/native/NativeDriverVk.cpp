@@ -113,9 +113,14 @@ void LetGoWhenIdle(uint64_t presentCount)
     // The pass (model, scratch pair, history) is shared with Optical F5Low's NR on this device (NativeMotion ->
     // ApplyNativeInput) and the virtual upscaler: while any of them can run, nothing is released and the idle clock
     // starts over, so a release comes kFpIdleMs after their last use and no list of theirs is still in flight
-    const bool otherNrUser = native::NativeDriver::MotionUsed() ||
-                             Config::Instance()->DlssNrNativeUpscaler.value_or_default() || g_driver.NrOnlyRunning();
     const double nowMs = Util::MillisecondsNow();
+    // And NR at the game's upscaler call through the bridge (before or after SR): on this device it is the same pass.
+    // Released under it, the model was made again every frame and released again (the D3D11 twin's AC report,
+    // 2026-11-30). Counted while it really ran recently, not by the settings.
+    const double seamUsedMs = DlssNr::UpscalerSeamUsedMs();
+    const bool seamRecent = seamUsedMs > 0.0 && nowMs - seamUsedMs < kFpIdleMs;
+    const bool otherNrUser = seamRecent || native::NativeDriver::MotionUsed() ||
+                             Config::Instance()->DlssNrNativeUpscaler.value_or_default() || g_driver.NrOnlyRunning();
 
     if (otherNrUser)
         g_fpActiveMs = nowMs;
@@ -131,6 +136,10 @@ void LetGoWhenIdle(uint64_t presentCount)
         g_guideRunner.reset();
         return;
     }
+
+    // Not every present: a pass that still holds something (parked until the GPU is done with it) is tried again a
+    // second later, until it is gone
+    g_fpActiveMs = nowMs - kFpIdleMs + 1000.0;
 
     // Idle for seconds: its last list is long finished, so this does not wait
     g_guideRunner->WaitIdle();

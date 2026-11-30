@@ -7195,6 +7195,11 @@ void RetryAfterFailure()
 // This is the call site's job, not the pass's. A caller that has the resources in hand -- a
 // reprojection stage, a frame generation path, anything that is not the upscaler seam -- calls
 // RunPass directly and never touches an NGX parameter block.
+// When NR last ran at the game's upscaler call (before or after SR, not Finished Picture): the present-side Finished
+// Picture pass shares this pass's model on a D3D11 game (DLSS on 12) and on the Vulkan bridge, and must not release it
+// while this placement uses it (UpscalerSeamUsedMs)
+std::atomic<double> g_seamUsedMs { 0.0 };
+
 void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* params, bool beforeUpscale,
                       ID3D12CommandQueue* timingQueue, bool rayReconstruction, unsigned long long submissionEpoch,
                       uint32_t gameFeature)
@@ -7430,7 +7435,7 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
         {
             DeferredSr::Cancel();
             Late::Cancel();
-            Late::Say("Finished Picture needs a native DirectX 12, DirectX 11 or Vulkan game.");
+            Late::Say("Finished Picture does not run through this swap chain bridge.");
             return;
         }
         // Refuse before capture, pre-SR NR and private DLSS, not only when Present discards output.
@@ -7461,6 +7466,8 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
         return;
     }
     Late::Cancel();
+    if (cfg.DlssNrEnabled.value_or_default())
+        g_seamUsedMs.store(Util::MillisecondsNow(), std::memory_order_relaxed);
     if (!cfg.DlssNrEnabled.value_or_default() || !cfg.DlssNrDeferredDlss.value_or_default() || rayReconstruction)
     {
         DeferredSr::Cancel();
@@ -8404,6 +8411,8 @@ void Shutdown()
     Late::nativeHdr = {};
     g_compose.reset();
 }
+
+double UpscalerSeamUsedMs() { return g_seamUsedMs.load(std::memory_order_relaxed); }
 
 bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoch)
 {
