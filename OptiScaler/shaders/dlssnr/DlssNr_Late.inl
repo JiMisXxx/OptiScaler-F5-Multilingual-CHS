@@ -30,6 +30,10 @@ ComPtr<ID3D12Device> device;
 uint64_t serial = 0, successes = 0, stillRendering = 0, lastApplicationSuccesses = 0;
 uint64_t lastAppliedEpoch = 0; // capture epoch of the last picture NR ran on; 0: none yet (FinishedHistoryGap)
 bool loggedCrossQueue = false;
+// The last present found captures waiting only for another output size (the game shrinks or grows its upscaled picture
+// before presenting it). Keeps Acquire from replacing that reason with "Waiting for the previous picture".
+bool sizeMismatch = false;
+uint64_t sizeMismatchRun = 0; // presents in a row that found only other-size captures; reset when NR runs
 std::string status = "Waiting for a finished picture.";
 bool reset = true;
 // Native input's own history reset (ApplyNativeInput, ApplyVirtualUpscalerInput), apart from `reset` above: the swap chain
@@ -225,6 +229,8 @@ void Cancel()
     }
     reset = true;
     lastAppliedEpoch = 0;
+    sizeMismatch = false;
+    sizeMismatchRun = 0;
 }
 
 // Presents OptiScaler's own frame generation shows per game frame: 1 + the generated ones while it generates.
@@ -291,7 +297,8 @@ Slot* Acquire(ID3D12GraphicsCommandList* cmd)
                 slot.pending = false;
             }
         }
-        Say("Waiting for the previous picture to finish.");
+        if (!sizeMismatch)
+            Say("Waiting for the previous picture to finish.");
         return nullptr;
     }
     auto& slot = *next;
@@ -781,7 +788,34 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
     size_t index = 0;
     const auto pick = SelectFinishedInput(queue, desc, residualOnly, gameFrameHandoff, snapshot, index, inputs);
     if (pick == FinishedPick::None)
+    {
+        // Captures for another size than the picture never match it: the game resized its upscaled picture before
+        // presenting (NBA 2K27 at 2560x1600 on a 2560x1440 screen). Say so, as the Vulkan path does, and free them.
+        const Late::Slot* other = nullptr;
+        for (auto& slot : Late::slots)
+            if (slot.pending && slot.submitted && !slot.expired && slot.residualOnly == residualOnly &&
+                (slot.frame.OutputWidth != desc.Width || slot.frame.OutputHeight != desc.Height))
+            {
+                other = &slot;
+                slot.expired = true;
+                slot.pending = false;
+            }
+        // Said once the run is long enough: a game evaluating more than once per frame (NBA 2K27 does) can leave an
+        // extra capture of another size behind on a frame whose matching one was already used.
+        if (other && ++Late::sizeMismatchRun >= 60)
+        {
+            Late::sizeMismatch = true;
+            Late::Say(("The upscaler output (" + std::to_string(other->frame.OutputWidth) + "x" +
+                       std::to_string(other->frame.OutputHeight) + ") differs from the screen (" +
+                       std::to_string(desc.Width) + "x" + std::to_string(desc.Height) + ").")
+                          .c_str());
+        }
+        else if (!other)
+            Late::sizeMismatchRun = 0;
         return; // loading screen, another swapchain, or this real frame was already consumed
+    }
+    Late::sizeMismatch = false;
+    Late::sizeMismatchRun = 0;
     // Rendered on another queue and not finished yet: the present queue waits for it on the GPU (DlssNr_CrossQueueGate.h)
     // The wait is watched before it is queued (a wait the watchdog could not watch is never queued), and queued before
     // anything is recorded: a later failure below leaves only a wait the gate's own signal ends.
