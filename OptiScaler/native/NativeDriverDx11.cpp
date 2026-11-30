@@ -149,8 +149,14 @@ void LetGoWhenIdle(uint64_t presentCount)
 // handled here; false when there is nothing of the game's for it (Finished Picture off, no recent upscaler call, the
 // capture of this picture not made): then Optical F5Low's own work goes on as before (it stands aside for the game's
 // upscaler by itself).
-bool RunGameGuides(IDXGISwapChain* swapChain, ID3D11Device* device)
+// `copyBack` false: under OptiScaler's frame generation (Dx11wDx12SC), nothing goes back to D3D11; `processed` gets the
+// D3D12 picture NR wrote, for the bridge to copy into frame generation's back buffer (null when NR did not run).
+bool RunGameGuides(IDXGISwapChain* swapChain, ID3D11Device* device, bool copyBack = true,
+                   ID3D12Resource** processed = nullptr)
 {
+    if (processed != nullptr)
+        *processed = nullptr;
+
     const auto& cfg = *Config::Instance();
 
     if (!cfg.DlssNrFinishedPicture.value_or_default() || !cfg.DlssNrEnabled.value_or_default())
@@ -177,7 +183,7 @@ bool RunGameGuides(IDXGISwapChain* swapChain, ID3D11Device* device)
     g_fpActiveMs = startMs;
     const native::GameGuides guides { taken.depth, taken.motion, taken.frame };
 
-    g_source.SetPresent(swapChain, device, true);
+    g_source.SetPresent(swapChain, device, copyBack);
     g_source.SetGameGuides(&guides);
     native::FrameInput input;
     const auto acquired = g_source.Acquire(input);
@@ -241,6 +247,9 @@ bool RunGameGuides(IDXGISwapChain* swapChain, ID3D11Device* device)
     else
     {
         NoteRoundTrip(taken.ageMs, Util::MillisecondsNow() - startMs);
+
+        if (processed != nullptr)
+            *processed = g_source.ProcessedPicture();
     }
 
     return true;
@@ -259,14 +268,15 @@ void OnPresent(IDXGISwapChain* swapChain, ID3D11Device* device)
     if (VkPresentBridge::DxvkThroughVulkan())
         return;
 
-    LetGoWhenIdle(State::Instance().frameCount);
-
     // Under Dx11wDx12SC the frame is OnFGPresent's. Frame generation's own presents still reach the overlay, which
     // calls here: a second run in the same frame fed NR and frame generation twice per frame (GTA V, 2026-10-21: half
     // the frame rate, the native step's inputs alternating between two pictures, a scene cut every few frames,
     // blinking).
     if (State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12)
         return;
+
+    // Only from the thread that runs the pass (with frame generation: OnFGPresent)
+    LetGoWhenIdle(State::Instance().frameCount);
 
     // Finished Picture while the game calls its own upscaler (frame generation off: Dx11wDx12SC stood aside above)
     if (RunGameGuides(swapChain, device))
@@ -281,6 +291,16 @@ ID3D12Resource* OnFGPresent(IDXGISwapChain* real, ID3D11Device* device)
     // generation's present still reaches, skips its own close under Dx11wDx12SC so this frame is not closed twice.
     GenericDepthDx11::OnPresent(real);
     DlssNr::ExposureScanDx11::OnPresent(real);
+    LetGoWhenIdle(State::Instance().frameCount);
+
+    // Finished Picture while the game calls its own upscaler: NR on the game's picture with its guides, before frame
+    // generation takes it (as on native D3D12). Handled but not run (nothing captured for this picture, a failed step):
+    // the raw copy the bridge made stays.
+    ID3D12Resource* processed = nullptr;
+
+    if (RunGameGuides(real, device, false, &processed))
+        return processed;
+
     // The bridge copies the D3D12 result into frame generation's back buffer itself: no copy back to D3D11
     return RunFrame(real, device, false);
 }

@@ -7416,8 +7416,11 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
         // A D3D11 game's DLSS w/Dx12 (frame generation off): nothing at this seam. Its guides are copied after the
         // call returns, at the D3D11 upscaler entry (dlssnr/DlssNr_FinishedDx11.cpp), for every D3D11 upscaler alike,
         // and NR runs at the game's present (native/NativeDriverDx11.cpp). Running before SR stays refused there.
+        // With OptiScaler's frame generation too (Dx11wDx12SC): NR runs at its present, before frame generation takes
+        // the picture (NativeMotionDx11::OnFGPresent), as native D3D12 Finished Picture runs before FG
         if (timingQueue && State::Instance().api == API::DX11 &&
-            State::Instance().swapchainInteropApi == SwapchainInteropApi::None)
+            (State::Instance().swapchainInteropApi == SwapchainInteropApi::None ||
+             State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12))
         {
             DeferredSr::Cancel();
             Late::Cancel();
@@ -7427,9 +7430,7 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
         {
             DeferredSr::Cancel();
             Late::Cancel();
-            Late::Say(State::Instance().api == API::DX11
-                          ? "Finished Picture does not run with OptiScaler's frame generation on DirectX 11 games yet."
-                          : "Finished Picture needs a native DirectX 12 or Vulkan game.");
+            Late::Say("Finished Picture needs a native DirectX 12, DirectX 11 or Vulkan game.");
             return;
         }
         // Refuse before capture, pre-SR NR and private DLSS, not only when Present discards output.

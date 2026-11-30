@@ -118,13 +118,15 @@ struct Ring
 // `frameGeneration`: OptiScaler's frame generation has replaced the game's swap chain (Dx11wDx12SC, a later story);
 // `beforeSr`: "Run the model before Super Resolution" or "Generate before SR, apply after SR (DLSS)" is on;
 // `dxvk`: the game runs on dxvk (its upscaler's inputs are not reachable from the D3D12 device).
-inline const char* CaptureRefusal(bool frameGeneration, bool beforeSr, bool dxvk)
+// `otherBridge`: a swap-chain bridge other than OptiScaler's D3D11 frame generation one (Dx11wDx12SC runs it at its
+// present, before frame generation)
+inline const char* CaptureRefusal(bool otherBridge, bool beforeSr, bool dxvk)
 {
     if (dxvk)
         return "Finished Picture is not available on dxvk.";
 
-    if (frameGeneration)
-        return "Finished Picture does not run with OptiScaler's frame generation on DirectX 11 games yet.";
+    if (otherBridge)
+        return "Finished Picture does not run on this bridge.";
 
     if (beforeSr)
         return "Running the model before Super Resolution is not available on DirectX 11 games. Turn it off to use "

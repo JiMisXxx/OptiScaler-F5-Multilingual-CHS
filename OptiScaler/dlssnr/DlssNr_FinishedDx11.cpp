@@ -77,8 +77,12 @@ void OnEvaluate(ID3D11Device* device, ID3D11DeviceContext* context, NVSDK_NGX_Pa
     const auto& state = State::Instance();
     const bool beforeSr = cfg.DlssNrRunBeforeSr.value_or_default() || cfg.DlssNrDeferredDlss.value_or_default();
 
-    if (const char* refusal = FinishedDx11Rules::CaptureRefusal(state.swapchainInteropApi != SwapchainInteropApi::None,
-                                                                beforeSr, VkPresentBridge::DxvkGame()))
+    // OptiScaler's frame generation on a D3D11 game (Dx11wDx12SC) runs it at its present, before frame generation;
+    // only another bridge refuses
+    const bool otherBridge = state.swapchainInteropApi != SwapchainInteropApi::None &&
+                             state.swapchainInteropApi != SwapchainInteropApi::Dx11wDx12;
+
+    if (const char* refusal = FinishedDx11Rules::CaptureRefusal(otherBridge, beforeSr, VkPresentBridge::DxvkGame()))
     {
         FinishedPictureNote(refusal);
         return;

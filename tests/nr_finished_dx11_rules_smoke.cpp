@@ -137,10 +137,11 @@ int main()
         CHECK(ring.PickTake(100) == -1);
     }
 
-    // The capture's refusals: dxvk first, then frame generation, then before SR; none otherwise
+    // The capture's refusals: dxvk first, then another bridge, then before SR; none otherwise (OptiScaler's D3D11 frame
+    // generation is not a refusal: the caller passes false for it)
     CHECK(CaptureRefusal(false, false, false) == nullptr);
     CHECK(std::strstr(CaptureRefusal(true, true, true), "dxvk") != nullptr);
-    CHECK(std::strstr(CaptureRefusal(true, true, false), "frame generation") != nullptr);
+    CHECK(std::strstr(CaptureRefusal(true, true, false), "bridge") != nullptr);
     CHECK(std::strstr(CaptureRefusal(false, true, false), "before Super Resolution") != nullptr);
 
     // The menu: no feature yet = offered; a D3D11 game (native D3D11 backend or w/Dx12) yes, not on dxvk; native D3D12
