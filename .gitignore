@@ -459,3 +459,7 @@ dlssg_for_sm86/
 # F5Low kit folder: only its README is tracked (see external/f5low/README.md)
 /external/f5low/*
 !/external/f5low/README.md
+
+# Claude Code: local state stays local (the shared agents and skills in .claude/ are tracked)
+.claude/worktrees/
+.claude/settings.local.json
