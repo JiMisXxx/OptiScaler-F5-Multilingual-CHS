@@ -399,8 +399,8 @@ class Config
     CustomOptional<uint32_t, NoDefault> DlssNrPass3Style;
     CustomOptional<float> DlssNrLocalStructure { 1.0f };
     CustomOptional<float> DlssNrLocalTone { 1.0f };
-    // -1 means follow local structure, which is the model's own default. It is not a strength of zero.
-    CustomOptional<float> DlssNrSkinStructure { -1.0f };
+    // 0..2, passed to the model unchanged: 0 is no skin structure, 2 the strongest the model applies.
+    CustomOptional<float> DlssNrSkinStructure { 0.0f };
     CustomOptional<bool> DlssNrAutoMask { true };
     // Optional final-composition filter, not NVIDIA's semantic auto mask.
     CustomOptional<bool> DlssNrSkinProtection { false };
