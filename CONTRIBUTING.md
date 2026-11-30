@@ -28,3 +28,13 @@ python tools/format_check.py --fix --base origin/<the branch your PR targets>
 ```
 
 The first line is needed once. The check prints the exact changes it wants; `--fix` applies them to your working copy, uncommitted edits included. Use this clang-format, not the one bundled with Visual Studio, which is an older version and formats some lines differently.
+
+### Branches, pull requests and AI agents
+
+Target the current `release/X.Y.Z` branch, one feature or fix per pull request, and fill in the pull request template
+(what was tested, on which API, and "not game-run" when it was not). Every pull request is built and runs the host
+tests in CI.
+
+[`AGENTS.md`](AGENTS.md) has the build, the tests and the rules that came from bugs this fork already shipped; coding
+agents read it on their own. Claude Code also gets per-area skills in `.claude/skills/` and a reviewer agent
+(`.claude/agents/optiscaler-reviewer.md`) to run on your branch before you open the pull request.
