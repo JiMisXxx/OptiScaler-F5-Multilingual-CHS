@@ -47,6 +47,8 @@ class IFeature_Vk : public virtual IFeature
     IFeature_Vk(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters) : IFeature(InHandleId, InParameters) {}
 
     bool IsWithDx12() override { return false; }
+    // The Vulkan device the feature runs on
+    virtual VkDevice GetDevice() const { return Device; }
     API Api() const override { return API::Vulkan; }
 
     virtual ~IFeature_Vk() {}

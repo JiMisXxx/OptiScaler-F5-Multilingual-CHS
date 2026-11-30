@@ -30,6 +30,8 @@ class AntiLagVk : public LowLatencyTech
 
     LowLatencyMode get_mode() override { return LowLatencyMode::AntiLagVk; };
     void* get_tech_context() override;
+    // The device its markers brought (fakenvapi starts it without one)
+    VkDevice current_device() const { return device.load(); }
     void set_fg_type(bool interpolated, uint64_t frame_id) override {}; // Not used by AntiLag VK
     void set_low_latency_override(ForceReflex low_latency_override) override
     {

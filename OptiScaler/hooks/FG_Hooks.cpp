@@ -1894,6 +1894,24 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         }
     }
 
+    // The game's FSR FG present callback draws its UI on every present, also while frame generation is off
+    // (menus, pause): AMD's swapchain calls it on that path too, so the game's UI went missing there. Present() submits
+    // the UI command list. Only while FG is off: running FG without the mutex above would race with EvaluateState.
+    const bool fsrFgInput = state.activeFgInput == FGInput::FSRFG || state.activeFgInput == FGInput::FSRFG30;
+    const bool fsrFgUiOnly = willPresent && fg != nullptr && !fgFeatureActive && fsrFgInput &&
+                             state.swapchainInteropApi == SwapchainInteropApi::None &&
+                             (!fg->IsActive() || fg->IsPaused());
+
+    if (fsrFgUiOnly)
+    {
+        if (state.activeFgInput == FGInput::FSRFG)
+            ffxPresentCallback();
+        else
+            FSR3FG::ffxPresentCallback();
+
+        fg->Present();
+    }
+
     if (willPresent && fgFeatureActive)
     {
         if (state.activeFgInput == FGInput::FSRFG)

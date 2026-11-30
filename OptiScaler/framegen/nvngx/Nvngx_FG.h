@@ -34,10 +34,13 @@ class Nvngx_FG
 
   public:
     static int getMaxFakeFramesCount();
+    static int streamlineMaxFakeFramesCount(API api);
+    static int limitToProvider(int count);
     static bool isDx12Available();
     static bool isVulkanAvailable();
     static feature_version version();
     static feature_version extraVersion();
+    static bool supportsDispatchFlags();
 
     // TODO: nukem-specific, unify
     static void setDebugView(bool enabled);

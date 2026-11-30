@@ -117,6 +117,7 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
         if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
         {
             LOG_ERROR("D3D12CreateContext error: {} ({})", magic_enum::enum_name(result), (UINT) result);
+            _swapChainContext = nullptr;
 
             if (f5low)
                 F5Low::ReportFailure("f5low.dll could not create its frame generation context");
@@ -147,18 +148,32 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
 
                 // No XeFG paces with it: it must not stay the output
                 InputCommon::release_xefg_xell();
-                return false;
+                break;
             }
         }
         else
         {
             LOG_ERROR("Couldn't create XeLL");
-            return false;
+            break;
         }
 
         createResult = true;
 
     } while (false);
+
+    // Callers take a context as created: a half initialised one (no XeLL linked) is destroyed, so the next try starts
+    // over instead of never creating it again. One its library refuses to destroy is parked like any other (#331).
+    if (!createResult && _swapChainContext != nullptr)
+    {
+        auto context = _swapChainContext;
+        _swapChainContext = nullptr;
+
+        auto result = XeFGProxy::Destroy()(context);
+        LOG_DEBUG("Destroyed the half initialised context: {} ({})", magic_enum::enum_name(result), (UINT) result);
+
+        if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            ParkSwapchainContext(context);
+    }
 
     return createResult;
 }
@@ -902,7 +917,7 @@ void XeFG_Dx12::Activate()
 
             // FG back on: Dynamic MFG starts its averages over, keeps what it learned
             _dynamicCount.Restart();
-            _dynamicCap.Reset();
+            _dynamicCap.Restart();
             _dynamicDrain = true;
         }
 
@@ -1352,7 +1367,7 @@ int XeFG_Dx12::DynamicCount(int maxCount)
         LOG_INFO("Dynamic MFG: the game's window is back in front, starting over at {}X", current + 1);
         _dynamicUnfocused = false;
         _dynamicCount.Reset();
-        _dynamicCap.Reset();
+        _dynamicCap.Restart();
         _dynamicCapActive = false;
         _shownPerFrame.Rebase();
         _shownCount = -1;
@@ -1397,8 +1412,9 @@ int XeFG_Dx12::DynamicCount(int maxCount)
 
     if (cap)
     {
+        // Its averages start over; what failed step downs taught stays (a focus change ends the cap's run too)
         if (!_dynamicCapActive)
-            _dynamicCap.Reset();
+            _dynamicCap.Restart();
 
         count = _dynamicCap.Update({ now, frameMs, sleepMs + limiterMs, target, maxCount, kept, shownPerFrame, rawShownPerFrame });
 
@@ -1639,8 +1655,6 @@ void XeFG_Dx12::CreateObjects(ID3D12Device* InDevice)
     do
     {
         HRESULT result;
-        ID3D12CommandAllocator* allocator = nullptr;
-        ID3D12GraphicsCommandList* cmdList = nullptr;
         ID3D12CommandQueue* cmdQueue = nullptr;
 
         // FG
@@ -1662,8 +1676,7 @@ void XeFG_Dx12::CreateObjects(ID3D12Device* InDevice)
             }
 
             _uiCommandAllocator[i]->SetName(std::format(L"_uiCommandAllocator[{}]", i).c_str());
-            if (CheckForRealObject(__FUNCTION__, _uiCommandAllocator[i], (IUnknown**) &allocator))
-                _uiCommandAllocator[i] = allocator;
+            ReplaceWithRealObject(__FUNCTION__, _uiCommandAllocator[i]);
 
             result = InDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _uiCommandAllocator[i], NULL,
                                                  IID_PPV_ARGS(&_uiCommandList[i]));
@@ -1673,8 +1686,7 @@ void XeFG_Dx12::CreateObjects(ID3D12Device* InDevice)
                 break;
             }
             _uiCommandList[i]->SetName(std::format(L"_uiCommandList[{}]", i).c_str());
-            if (CheckForRealObject(__FUNCTION__, _uiCommandList[i], (IUnknown**) &cmdList))
-                _uiCommandList[i] = cmdList;
+            ReplaceWithRealObject(__FUNCTION__, _uiCommandList[i]);
 
             result = _uiCommandList[i]->Close();
             if (result != S_OK)
@@ -1712,8 +1724,7 @@ void XeFG_Dx12::CreateObjects(ID3D12Device* InDevice)
             }
 
             _scCommandAllocator[i]->SetName(std::format(L"_scCommandAllocator[{}]", i).c_str());
-            if (CheckForRealObject(__FUNCTION__, _scCommandAllocator[i], (IUnknown**) &allocator))
-                _scCommandAllocator[i] = allocator;
+            ReplaceWithRealObject(__FUNCTION__, _scCommandAllocator[i]);
 
             result = InDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _scCommandAllocator[i], NULL,
                                                  IID_PPV_ARGS(&_scCommandList[i]));
@@ -1723,8 +1734,7 @@ void XeFG_Dx12::CreateObjects(ID3D12Device* InDevice)
                 break;
             }
             _scCommandList[i]->SetName(std::format(L"_scCommandList[{}]", i).c_str());
-            if (CheckForRealObject(__FUNCTION__, _scCommandList[i], (IUnknown**) &cmdList))
-                _scCommandList[i] = cmdList;
+            ReplaceWithRealObject(__FUNCTION__, _scCommandList[i]);
 
             result = _scCommandList[i]->Close();
             if (result != S_OK)
@@ -2032,18 +2042,18 @@ bool XeFG_Dx12::SetResource(Dx12Resource* inputResource)
     fResource->width = inputResource->width;
     fResource->height = inputResource->height;
     fResource->cmdList = inputResource->cmdList;
+    fResource->flip = inputResource->flip;
 
     // A new resource for the slot, its old copy is stale. A re-tag passes the slot itself
     if (inputResource != fResource)
         fResource->copy = nullptr;
 
-    auto willFlip = State::Instance().activeFgInput == FGInput::Upscaler &&
-                    Config::Instance()->FGResourceFlip.value_or_default() &&
-                    (type == FG_ResourceType::Velocity || type == FG_ResourceType::Depth);
+    // A re-tag at dispatch passes the slot, it's flipped already
+    auto willFlip = inputResource != fResource && WillFlip(fResource);
 
     // Resource flipping
     if (willFlip && _device != nullptr)
-        FlipResource(fResource);
+        FlipResource(fResource, fIndex);
 
     // Depth Invert
     // https://github.com/intel/xess/issues/50

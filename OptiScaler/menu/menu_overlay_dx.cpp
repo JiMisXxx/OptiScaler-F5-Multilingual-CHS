@@ -159,6 +159,12 @@ static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapCh
 static ID3D12Fence* g_overlayFence = nullptr;
 static UINT64 g_overlayFenceValue = 0;
 
+// The allocators are used in draw order, each with the overlay fence value of its last list: a list still running is
+// never reset under it. Keyed to the back buffer index, reuse came BufferCount presents later whatever the GPU had done
+// (and a wait there would sit behind everything else queued on the present queue, XeFG's presents included).
+static UINT g_menuSlot = 0;
+static UINT64 g_allocatorFenceValues[NUM_BACK_BUFFERS] = {};
+
 static void SignalOverlayFence(ID3D12Device* device, ID3D12CommandQueue* queue)
 {
     if (g_overlayFence == nullptr &&
@@ -170,6 +176,24 @@ static void SignalOverlayFence(ID3D12Device* device, ID3D12CommandQueue* queue)
 
     if (SUCCEEDED(queue->Signal(g_overlayFence, g_overlayFenceValue + 1)))
         ++g_overlayFenceValue;
+}
+
+// Until the last list recorded with this slot's allocator is done, at most 100 ms (16 draws back it is long done; a
+// lost device or a stuck queue must not hold the present)
+static bool WaitForAllocatorSlot(UINT slot)
+{
+    const UINT64 value = g_allocatorFenceValues[slot];
+
+    if (g_overlayFence == nullptr || value == 0 || g_overlayFence->GetCompletedValue() >= value)
+        return true;
+
+    static HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    if (event == nullptr || FAILED(g_overlayFence->SetEventOnCompletion(value, event)))
+        return false;
+
+    WaitForSingleObject(event, 100);
+    return g_overlayFence->GetCompletedValue() >= value;
 }
 
 // Bounded, so a lost device or a stuck queue can't hold the caller for good. The event lives for the process: one that
@@ -244,6 +268,8 @@ static void CleanupRenderTargetDx12(bool clearQueue)
         // Made again on the device the overlay is set up on next
         SAFE_RELEASE(g_overlayFence);
         g_overlayFenceValue = 0;
+        g_menuSlot = 0;
+        memset(g_allocatorFenceValues, 0, sizeof(g_allocatorFenceValues));
 
         // SAFE_RELEASE(g_pd3dDeviceParam);
 
@@ -599,7 +625,15 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                     return;
                 }
 
-                ID3D12CommandAllocator* commandAllocator = g_commandAllocators[backBufferIdx];
+                ID3D12CommandAllocator* commandAllocator = g_commandAllocators[g_menuSlot];
+
+                // Its last list may still run: skip this frame's menu rather than reset the allocator under it
+                if (!WaitForAllocatorSlot(g_menuSlot))
+                {
+                    LOG_WARN("Menu overlay: the allocator's last list is still running, skipping this draw");
+                    pSwapChain->Release();
+                    return;
+                }
 
                 auto result = commandAllocator->Reset();
                 if (result != S_OK)
@@ -651,6 +685,10 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                 ID3D12CommandList* ppCommandLists[] = { g_pd3dCommandList };
                 ((ID3D12CommandQueue*) currentSCCommandQueue)->ExecuteCommandLists(1, ppCommandLists);
                 SignalOverlayFence(device, (ID3D12CommandQueue*) currentSCCommandQueue);
+
+                // The submitted list still uses this allocator: the next draw takes the next one
+                g_allocatorFenceValues[g_menuSlot] = g_overlayFenceValue;
+                g_menuSlot = (g_menuSlot + 1) % NUM_BACK_BUFFERS;
             }
         }
         else

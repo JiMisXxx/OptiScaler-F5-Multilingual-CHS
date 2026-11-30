@@ -295,7 +295,10 @@ lloutput::OutputPlan InputCommon::plan_output(API api, IUnknown* pDevice)
     in.side = native::lowlatency::XefgSide();
     in.forceLatencyFlex = Config::Instance()->FN_ForceLatencyFlex.value_or_default();
     in.frameCapOnly = Config::Instance()->FramerateFrameCapOnly.value_or_default();
-    in.multiFrame = state.dlssgDetectedInterpolationCount > 1 || state.dlssgLastSetMode == sl::DLSSGMode::eDynamic;
+    // Another XeFG behind the game's DLSS-G (DLSS Enabler's) knows its frames and paces with XeLL: not multi frame for
+    // the plan, taking XeLL away under it hangs the GPU
+    in.multiFrame = (state.dlssgDetectedInterpolationCount > 1 || state.dlssgLastSetMode == sl::DLSSGMode::eDynamic) &&
+                    !xefg_sends_markers();
     in.inputFeedsXell = incompatibility(activeInput.load(), LowLatencyMode::XeLL) == nullptr;
     return lloutput::PlanOutput(in);
 }
@@ -642,6 +645,14 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
 
     std::scoped_lock lock(create_tech_mutex);
 
+    // Another thread can have switched to it while this one waited
+    if (activeOutput == desiredMode && api == output_api && currently_active_tech.load() != nullptr &&
+        !reflex_vk_stale.load(std::memory_order_relaxed))
+    {
+        delay_deinit = 0;
+        return true;
+    }
+
     if (init_tech(pDevice, api, desiredMode, plan))
         return true;
 
@@ -887,7 +898,7 @@ InputResult InputCommon::set_async_marker(const InputContext& inputContext, ID3D
     // into FSR-FG) marks frames whether or not a low latency tech runs; without one there is nothing to mark, which is
     // not a failure
     if (current_tech == nullptr)
-        return inputContext.localContext ? InputResult::Ok : InputResult::LowLatencyUpdateFail;
+        return inputContext.localContext ? InputResult::Ok : InputResult::NoReadyOutput;
 
     if (!marker_supported(inputContext.markerMode, marker_params.marker_type))
         return InputResult::InputNotSupported;
@@ -989,16 +1000,14 @@ InputResult InputCommon::get_latency(const InputContext& inputContext, IUnknown*
         xell_frame_report_t* reports = (xell_frame_report_t*) latency_params;
         constexpr size_t reportCount = 64; // 64 reports, if the app allocated less then it's on them
 
-        if (activeOutput == LowLatencyMode::XeLL)
+        // The tech's own mode, not activeOutput: a switch on another thread can change that before the tech
+        if (auto current_tech = currently_active_tech.load();
+            current_tech != nullptr && current_tech->get_mode() == LowLatencyMode::XeLL)
         {
-            if (auto current_tech = currently_active_tech.load())
-            {
-                auto xell_tech = std::static_pointer_cast<XeLL>(current_tech);
-                auto result = xell_tech->xellGetFramesReports(reports);
+            auto xell_tech = std::static_pointer_cast<XeLL>(current_tech);
 
-                if (result == XELL_RESULT_SUCCESS)
-                    return InputResult::Ok;
-            }
+            if (xell_tech->xellGetFramesReports(reports) == XELL_RESULT_SUCCESS)
+                return InputResult::Ok;
         }
 
         // Hopefully not too slow
@@ -1347,6 +1356,7 @@ void InputCommon::xefg_marker(void* xellContext, uint32_t frame_id, uint32_t mar
     }
 
     auto index = marker - 80860000;
+    xefg_marker_present = present_count + 1;
 
     if (!seen[index].exchange(true))
         LOG_INFO("XeFG sends XeLL marker {} ({}), frame id {}", marker, magic_enum::enum_name(type), frame_id);
@@ -1541,7 +1551,7 @@ void InputCommon::update()
         const bool playerForcedOn =
             config->FN_ForceReflex.value_for_config().value_or(ForceReflex::InGame) == ForceReflex::ForceEnable;
         const bool wanted = multiFrame && fakenvapi::isUsingAsMainNvapi() && !UsesXeFGApi(state.activeFgOutput) &&
-                            activeOutput != LowLatencyMode::FpsLimiter && !playerForcedOn;
+                            activeOutput != LowLatencyMode::FpsLimiter && !playerForcedOn && !xefg_sends_markers();
 
         if (wanted && !toldForceDisable)
         {
@@ -1612,6 +1622,7 @@ void InputCommon::update()
         in.xellCountsShown = native::lowlatency::XellCountsShown();
         in.driverMultipliesCap = native::lowlatency::DriverMultipliesReflexCap();
         in.dlssgFramesToGenerate = ReflexHooks::dlssgFrameCountToGenerate();
+        in.driverReflexVk = activeOutput == LowLatencyMode::Reflex && output_api == API::Vulkan;
         in.outputIsXell = activeOutput == LowLatencyMode::XeLL;
         in.outputIsFrameCap = frameCapOutput;
         in.forceDisabled = forceDisabled;
@@ -1822,7 +1833,22 @@ void InputCommon::set_optiscaler_running(bool running)
 
 void InputCommon::device_released(IUnknown* pDevice, bool alive)
 {
-    if (pDevice != nullptr && output_device.load() == pDevice)
+    // Anti-Lag Vk started by fakenvapi has no device of its own: the one its markers brought counts too, or its next
+    // update runs on a destroyed device
+    auto usesDevice = [pDevice]()
+    {
+        if (pDevice == nullptr)
+            return false;
+
+        if (output_device.load() == pDevice)
+            return true;
+
+        auto tech = currently_active_tech.load();
+        return tech != nullptr && tech->get_mode() == LowLatencyMode::AntiLagVk &&
+               std::static_pointer_cast<AntiLagVk>(tech)->current_device() == (VkDevice) pDevice;
+    };
+
+    if (usesDevice())
         stop_output(alive);
 
     // A new device at the same address starts over

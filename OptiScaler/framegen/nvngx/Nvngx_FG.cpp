@@ -12,7 +12,22 @@
 #include "Nvngx_FFX.h"
 #include "Nvngx_Combo.h"
 #include "Nvngx_Custom.h"
+#include "NvngxVkLayouts.h"
 #include <imgui/ImGuiNotify.hpp>
+#include <nvsdk_ngx_vk.h>
+
+// During process exit, Streamline's DLL_PROCESS_DETACH releases its features and shuts NGX down.
+// Replacement DLLs are loaded after sl.dlss_g, so the loader has already detached them by then
+// and their globals are freed. Calling into them at that point crashes.
+static bool IsProcessExiting()
+{
+    using PFN_RtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
+    static auto rtlDllShutdownInProgress = (PFN_RtlDllShutdownInProgress) KernelBaseProxy::GetProcAddress_()(
+        KernelBaseProxy::GetModuleHandleW_()(L"ntdll.dll"), "RtlDllShutdownInProgress");
+
+    return State::Instance().isShuttingDown ||
+           (rtlDllShutdownInProgress != nullptr && rtlDllShutdownInProgress() != FALSE);
+}
 
 IFGNvngx* Nvngx_FG::getProvider()
 {
@@ -148,6 +163,32 @@ int Nvngx_FG::getMaxFakeFramesCount()
     return provider->getMaxFakeFramesCount();
 }
 
+// Streamline's DLSSG on Vulkan makes its swapchain with MultiFrameCountMax + 1 images and assumes the driver made
+// exactly that many, it never asks. A driver or layer can make more (an RX 6900 XT with the GamePP layer made 3 for
+// 2), its present crashes on an acquired image past Streamline's count. Its maximum of 6 images stays at or over the
+// minimum counts they enforce, the provider's own max still limits the generated frames.
+int Nvngx_FG::streamlineMaxFakeFramesCount(API api)
+{
+    constexpr int streamlineVkMax = 5;
+
+    const int providerMax = std::max(1, getMaxFakeFramesCount());
+
+    if (api == API::Vulkan)
+        return std::max(providerMax, streamlineVkMax);
+
+    return providerMax;
+}
+
+int Nvngx_FG::limitToProvider(int count)
+{
+    if (State::Instance().activeFgNvngx == FGNvngxReplacement::None)
+        return count;
+
+    const int providerMax = getMaxFakeFramesCount();
+
+    return providerMax > 0 ? std::min(count, providerMax) : count;
+}
+
 bool Nvngx_FG::isDx12Available()
 {
     auto* provider = getProvider();
@@ -186,6 +227,16 @@ feature_version Nvngx_FG::extraVersion()
         return {};
 
     return provider->extraVersion();
+}
+
+bool Nvngx_FG::supportsDispatchFlags()
+{
+    auto* provider = getProvider();
+
+    if (!provider)
+        return false;
+
+    return provider->supportsDispatchFlags();
 }
 
 void Nvngx_FG::setDebugView(bool enabled)
@@ -247,6 +298,9 @@ NVSDK_NGX_Result Nvngx_FG::D3D12_Shutdown()
     if (!provider)
         return NVSDK_NGX_Result_Fail;
 
+    if (IsProcessExiting())
+        return NVSDK_NGX_Result_Success;
+
     return provider->D3D12_Shutdown();
 }
 
@@ -256,6 +310,9 @@ NVSDK_NGX_Result Nvngx_FG::D3D12_Shutdown1(ID3D12Device* InDevice)
 
     if (!provider)
         return NVSDK_NGX_Result_Fail;
+
+    if (IsProcessExiting())
+        return NVSDK_NGX_Result_Success;
 
     return provider->D3D12_Shutdown1(InDevice);
 }
@@ -274,13 +331,16 @@ NVSDK_NGX_Result Nvngx_FG::D3D12_GetScratchBufferSize(NVSDK_NGX_Feature InFeatur
 NVSDK_NGX_Result Nvngx_FG::D3D12_CreateFeature(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Feature InFeatureID,
                                                NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle)
 {
+    if (!OutHandle)
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+
+    // A failed create leaves no handle, its callers can check it
+    *OutHandle = nullptr;
+
     auto* provider = getProvider();
 
     if (!provider)
         return NVSDK_NGX_Result_Fail;
-
-    if (!OutHandle)
-        return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     auto proxyHandle = new Nvngx_FG_Handle(lastIdCreated++ + NVNGX_PROVIDER_ID_OFFSET);
 
@@ -322,6 +382,10 @@ NVSDK_NGX_Result Nvngx_FG::D3D12_ReleaseFeature(NVSDK_NGX_Handle* InHandle)
 
     Nvngx_FG_Handle* ourHandle = (Nvngx_FG_Handle*) InHandle;
     NVSDK_NGX_Result result;
+
+    // The provider's state may already be gone, leave the native feature to process teardown
+    if (IsProcessExiting())
+        return NVSDK_NGX_Result_Success;
 
     // Lock must end before the handle (and its mutex) is deleted
     {
@@ -520,6 +584,9 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_Shutdown()
     if (!provider)
         return NVSDK_NGX_Result_Fail;
 
+    if (IsProcessExiting())
+        return NVSDK_NGX_Result_Success;
+
     return provider->VULKAN_Shutdown();
 }
 
@@ -529,6 +596,9 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_Shutdown1(VkDevice InDevice)
 
     if (!provider)
         return NVSDK_NGX_Result_Fail;
+
+    if (IsProcessExiting())
+        return NVSDK_NGX_Result_Success;
 
     return provider->VULKAN_Shutdown1(InDevice);
 }
@@ -547,13 +617,16 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_GetScratchBufferSize(NVSDK_NGX_Feature InFeatu
 NVSDK_NGX_Result Nvngx_FG::VULKAN_CreateFeature(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Feature InFeatureID,
                                                 NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle)
 {
+    if (!OutHandle)
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+
+    // A failed create leaves no handle, its callers can check it
+    *OutHandle = nullptr;
+
     auto* provider = getProvider();
 
     if (!provider)
         return NVSDK_NGX_Result_Fail;
-
-    if (!OutHandle)
-        return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     auto proxyHandle = new Nvngx_FG_Handle(lastIdCreated++ + NVNGX_PROVIDER_ID_OFFSET);
     auto result = provider->VULKAN_CreateFeature(InCmdBuffer, InFeatureID, InParameters, &proxyHandle->nativeHandle);
@@ -576,13 +649,16 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_CreateFeature1(VkDevice InDevice, VkCommandBuf
                                                  NVSDK_NGX_Feature InFeatureID, NVSDK_NGX_Parameter* InParameters,
                                                  NVSDK_NGX_Handle** OutHandle)
 {
+    if (!OutHandle)
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+
+    // A failed create leaves no handle, its callers can check it
+    *OutHandle = nullptr;
+
     auto* provider = getProvider();
 
     if (!provider)
         return NVSDK_NGX_Result_Fail;
-
-    if (!OutHandle)
-        return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     auto proxyHandle = new Nvngx_FG_Handle(lastIdCreated++ + NVNGX_PROVIDER_ID_OFFSET);
     auto result =
@@ -619,6 +695,10 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_ReleaseFeature(NVSDK_NGX_Handle* InHandle)
 
     Nvngx_FG_Handle* ourHandle = (Nvngx_FG_Handle*) InHandle;
     NVSDK_NGX_Result result;
+
+    // The provider's state may already be gone, leave the native feature to process teardown
+    if (IsProcessExiting())
+        return NVSDK_NGX_Result_Success;
 
     // Lock must end before the handle (and its mutex) is deleted
     {
@@ -663,9 +743,39 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_EvaluateFeature(VkCommandBuffer InCmdList, con
     Nvngx_FG_Handle* ourHandle = (Nvngx_FG_Handle*) InFeatureHandle;
     std::shared_lock lock(ourHandle->handleMutex);
 
+    // DLSSG's images, for the layout workaround of DLSS Enabler's Vulkan frame generation on RDNA 2/3
+    // (NvngxVkLayouts)
+    static constexpr const char* trackedImages[] = {
+        "DLSSG.Backbuffer",
+        "DLSSG.MVecs",
+        "DLSSG.Depth",
+        "DLSSG.HUDLess",
+        "DLSSG.UI",
+        "DLSSG.UIAlpha",
+        "DLSSG.NoWarp",
+        "DLSSG.BidirectionalDistortionField",
+        "DLSSG.OutputInterpolated",
+        "DLSSG.OutputReal",
+        "DLSSG.OutputDisableInterpolation",
+    };
+
+    for (auto name : trackedImages)
+    {
+        NVSDK_NGX_Resource_VK* resource = nullptr;
+
+        if (InParameters->Get(name, (void**) &resource) == NVSDK_NGX_Result_Success && resource != nullptr &&
+            resource->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW)
+        {
+            NvngxVkLayouts::Track(resource->Resource.ImageViewInfo.Image);
+        }
+    }
+
     // LOG_TRACE("Handle received from the game: {:X}", (uint64_t) InFeatureHandle);
 
-    return provider->VULKAN_EvaluateFeature(InCmdList, ourHandle->nativeHandle, InParameters, InCallback);
+    NvngxVkLayouts::inEvaluate = true;
+    auto result = provider->VULKAN_EvaluateFeature(InCmdList, ourHandle->nativeHandle, InParameters, InCallback);
+    NvngxVkLayouts::inEvaluate = false;
+    return result;
 }
 
 NVSDK_NGX_Result Nvngx_FG::VULKAN_PopulateParameters_Impl(NVSDK_NGX_Parameter* InParameters)
@@ -677,6 +787,9 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_PopulateParameters_Impl(NVSDK_NGX_Parameter* I
 
     auto result = provider->VULKAN_PopulateParameters_Impl(InParameters);
     WrapProviderCallbacks(InParameters);
+
+    // Providers report their own max, Streamline sizes its swapchain with this one
+    InParameters->Set("DLSSG.MultiFrameCountMax", streamlineMaxFakeFramesCount(API::Vulkan));
 
     return result;
 }

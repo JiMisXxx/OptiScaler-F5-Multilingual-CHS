@@ -13,6 +13,8 @@ class XeLL : public LowLatencyTech
     uint64_t sleep_last_id {};
 
     xell_context_handle_t xell_context {};
+    // The device the context was made on, referenced while it lives (the context keeps the pointer)
+    ID3D12Device* dx12_device = nullptr;
 
     // The sleep mode last sent to this context. Per instance: a remade XeLL (new context) gets the mode even when it
     // equals the old one's, e.g. our cap resent after XeFG remade it (XL14, XL17). UINT32_MAX = nothing sent yet.

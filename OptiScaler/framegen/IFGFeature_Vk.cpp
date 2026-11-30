@@ -104,17 +104,17 @@ void IFGFeature_Vk::PrepareDevice(VkPhysicalDevice physicalDevice, VkDeviceCreat
     _queueCreateInfos.assign(createInfo.pQueueCreateInfos,
                              createInfo.pQueueCreateInfos + createInfo.queueCreateInfoCount);
 
-    for (auto& queue : _extraQueues)
+    // A family with enough free queues and the fewest capabilities beyond the needed ones
+    auto pickFamily = [&](const ExtraQueue& queue, uint32_t needed)
     {
-        // A family with a free queue and the fewest capabilities beyond the needed ones
-        queue.family = UINT32_MAX;
+        uint32_t picked = UINT32_MAX;
         int fewestExtra = INT_MAX;
 
         for (uint32_t family = 0; family < familyCount; family++)
         {
             auto familyCaps = caps(families[family].queueFlags);
 
-            if ((familyCaps & queue.flags) != queue.flags || used[family] >= families[family].queueCount)
+            if ((familyCaps & queue.flags) != queue.flags || used[family] + needed > families[family].queueCount)
                 continue;
 
             if (queue.present && !vkGetPhysicalDeviceWin32PresentationSupportKHR(physicalDevice, family))
@@ -123,9 +123,36 @@ void IFGFeature_Vk::PrepareDevice(VkPhysicalDevice physicalDevice, VkDeviceCreat
             if (int extra = std::popcount(familyCaps & ~queue.flags); extra < fewestExtra)
             {
                 fewestExtra = extra;
-                queue.family = family;
+                picked = family;
             }
         }
+
+        return picked;
+    };
+
+    // Consecutive queues of the same kind go to one family when one has room for all of them, Streamline uses its
+    // queues of a kind as consecutive ones of one family
+    uint32_t groupFamily = UINT32_MAX;
+    size_t groupEnd = 0;
+
+    for (size_t q = 0; q < _extraQueues.size(); q++)
+    {
+        auto& queue = _extraQueues[q];
+
+        if (q >= groupEnd)
+        {
+            groupEnd = q + 1;
+
+            while (groupEnd < _extraQueues.size() && _extraQueues[groupEnd].flags == queue.flags &&
+                   _extraQueues[groupEnd].present == queue.present)
+            {
+                groupEnd++;
+            }
+
+            groupFamily = pickFamily(queue, (uint32_t) (groupEnd - q));
+        }
+
+        queue.family = groupFamily != UINT32_MAX ? groupFamily : pickFamily(queue, 1);
 
         if (queue.family == UINT32_MAX)
         {
@@ -487,19 +514,36 @@ bool IFGFeature_Vk::SetResource(VkFGResource* inputResource)
     return true;
 }
 
-void IFGFeature_Vk::RemoveUiFromHudless(VkCommandBuffer cmdBuffer, bool premultiplied)
+void IFGFeature_Vk::RequestUiUnblend(int fIndex, bool premultiplied)
 {
-    auto hudless = GetResource(FG_ResourceType::HudlessColor);
-    auto ui = GetResource(FG_ResourceType::UIColor);
+    if (fIndex >= 0 && fIndex < BUFFER_COUNT)
+        _uiUnblendPending[fIndex].store(premultiplied ? 2 : 1, std::memory_order_release);
+}
+
+void IFGFeature_Vk::UiUnblendSubmitted(int fIndex, uint8_t recorded)
+{
+    // A newer request of the frame stays
+    if (recorded != 0)
+        _uiUnblendPending[fIndex].compare_exchange_strong(recorded, 0, std::memory_order_acq_rel);
+}
+
+uint8_t IFGFeature_Vk::UnblendUi(VkCommandBuffer cmdBuffer, int fIndex)
+{
+    const auto pending = _uiUnblendPending[fIndex].load(std::memory_order_acquire);
+    if (pending == 0)
+        return 0;
+
+    auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
+    auto ui = GetResource(FG_ResourceType::UIColor, fIndex);
 
     if (!hudless || !ui || hudless->view == VK_NULL_HANDLE || ui->view == VK_NULL_HANDLE)
-        return;
+        return 0;
 
     if (_uiUnblend == nullptr)
         _uiUnblend = std::make_unique<UiUnblend_Vk>("UiUnblend", _device, _physicalDevice);
 
     if (!_uiUnblend->IsInit())
-        return;
+        return 0;
 
     auto imageInfo = [](const VkFGResource& resource) -> VkImageInfo
     {
@@ -507,7 +551,10 @@ void IFGFeature_Vk::RemoveUiFromHudless(VkCommandBuffer cmdBuffer, bool premulti
                  resource.format, resource.imageWidth, resource.imageHeight };
     };
 
-    _uiUnblend->Dispatch(cmdBuffer, imageInfo(*ui), ui->layout, imageInfo(*hudless), hudless->layout, premultiplied);
+    return _uiUnblend->Dispatch(cmdBuffer, imageInfo(*ui), ui->layout, imageInfo(*hudless), hudless->layout,
+                                pending == 2)
+               ? pending
+               : 0;
 }
 
 std::optional<VkFGResource> IFGFeature_Vk::GetResource(FG_ResourceType type, int index)
@@ -543,6 +590,8 @@ void IFGFeature_Vk::NewFrame()
     }
 
     auto fIndex = GetIndex();
+
+    _uiUnblendPending[fIndex].store(0, std::memory_order_release);
 
     std::unique_lock lock(_resourceMutex[fIndex]);
     _frameResources[fIndex].clear();

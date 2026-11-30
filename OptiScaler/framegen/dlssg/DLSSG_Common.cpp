@@ -3,6 +3,7 @@
 #include "DLSSG_Common.h"
 
 #include <hooks/Reflex_Hooks.h>
+#include <framegen/nvngx/Nvngx_FG.h>
 #include <hooks/Streamline_Hooks.h>
 #include <native/NativeLowLatency.h>
 #include <misc/GpuMemory.h>
@@ -29,6 +30,17 @@ void DLSSG_Common::Activate()
 
     if (!_isActive)
     {
+        // Deactivate turned Streamline's Reflex off, and present markers sent while it is off are dropped: the first
+        // dispatch comes after the present start, which sets it again only from then on. Same options as each
+        // dispatch (DLSSG_Dx12), so Boost and the markers follow the player's and the game's choice.
+        sl::ReflexOptions reflexConst = {};
+        reflexConst.mode = native::lowlatency::WantsBoostForFrameGeneration() ? sl::ReflexMode::eLowLatencyWithBoost
+                                                                              : sl::ReflexMode::eLowLatency;
+        reflexConst.useMarkersToOptimize = ReflexHooks::gameIsSendingMarkers();
+
+        if (StreamlineProxy::ReflexSetOptions() != nullptr)
+            StreamlineProxy::ReflexSetOptions()(reflexConst);
+
         UpdateTarget();
         _isActive = true;
     }
@@ -70,9 +82,11 @@ void DLSSG_Common::QueryState()
     sl::DLSSGOptions dlssgOptions {};
     if (StreamlineProxy::DLSSGGetState()(_viewport, dlssgState, &dlssgOptions) == sl::Result::eOk)
     {
-        State::Instance().dlssgMfgMax = dlssgState.numFramesToGenerateMax;
-        _maxInterpolationCount = dlssgState.numFramesToGenerateMax;
-        LOG_INFO("Max supported interpolations: {}", dlssgState.numFramesToGenerateMax);
+        _streamlineMaxInterpolationCount = dlssgState.numFramesToGenerateMax;
+        _maxInterpolationCount = Nvngx_FG::limitToProvider(dlssgState.numFramesToGenerateMax);
+        State::Instance().dlssgMfgMax = _maxInterpolationCount;
+        LOG_INFO("Max supported interpolations: {} (Streamline's: {})", _maxInterpolationCount,
+                 dlssgState.numFramesToGenerateMax);
 
         _supportsDMFG = dlssgState.bIsDynamicMFGSupported == sl::Boolean::eTrue;
     }

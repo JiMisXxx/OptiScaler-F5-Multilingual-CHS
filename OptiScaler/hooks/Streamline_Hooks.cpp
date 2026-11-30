@@ -33,6 +33,24 @@ namespace
 {
 thread_local const sl::Preferences* gamePluginPreferences = nullptr;
 
+// The sl.interposer image we hooked: a later load at the same address is a fresh image when its path changed or our
+// jump at slInit is gone
+struct InterposerHook
+{
+    HMODULE module = nullptr;
+    void* init = nullptr;
+    std::wstring path;
+    uint8_t patch[8] {};
+};
+InterposerHook g_interposerHook;
+
+std::wstring ModulePathOf(HMODULE module)
+{
+    wchar_t path[MAX_PATH] {};
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    return length == 0 || length >= MAX_PATH ? std::wstring() : std::wstring(path, length);
+}
+
 // Detours supports only one in-flight transaction per process at a time (its own docs: only one
 // thread may perform DetourTransactionBegin/Attach/Detach/Commit at once). hookDlss/hookDlssg/
 // hookInterposer/etc. each run their own complete Begin...Commit sequence synchronously from
@@ -530,6 +548,27 @@ static void FillDlssgInputState(sl::DLSSGState& state)
 
 // FG Input DLSSG: record the game's own DLSS FG choice, which OptiScaler's FG follows while Enabled is auto.
 // mode and numFramesToGenerate are struct version 1 fields, safe to read from any version.
+// The game's options as a full current struct: a game built against an older sl_dlss_g.h passes a smaller one, so only
+// its own size is read (fields it does not have keep their defaults)
+static sl::DLSSGOptions CopyGameDlssgOptions(const sl::DLSSGOptions& options)
+{
+    sl::DLSSGOptions copy {};
+    const auto currentStructVersion = copy.structVersion;
+
+    if (options.structVersion == 1)
+        memcpy(&copy, &options, 104);
+    else if (options.structVersion == 2 || options.structVersion == 3)
+        memcpy(&copy, &options, 112);
+    else if (options.structVersion == 4 || options.structVersion == 5)
+        memcpy(&copy, &options, 120);
+    else
+        copy = options;
+
+    copy.structVersion = currentStructVersion;
+    return copy;
+}
+
+// options: a full struct (CopyGameDlssgOptions)
 static void RecordGameDlssgRequest(const sl::DLSSGOptions& options)
 {
     auto& state = State::Instance();
@@ -565,7 +604,9 @@ static sl::Result dummy_slDLSSGGetState(const sl::ViewportHandle& viewport, sl::
 
 static sl::Result dummy_slDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
-    RecordGameDlssgRequest(options);
+    const auto gameOptions = CopyGameDlssgOptions(options);
+    State::Instance().slFGInputs.reportGameMode(gameOptions.mode);
+    RecordGameDlssgRequest(gameOptions);
     return sl::Result::eOk;
 }
 
@@ -652,6 +693,9 @@ sl::Result StreamlineHooks::hkslSetTag(const sl::ViewportHandle& viewport, const
     for (uint32_t i = 0; i < numTags; i++)
     {
         const auto typeEnum = (BufferType) tags[i].type;
+
+        if (State::Instance().activeFgInput == FGInput::DLSSG)
+            State::Instance().slFGInputs.reportTagState(tags[i]);
 
         if (tags[i].resource == nullptr || tags[i].resource->native == nullptr)
         {
@@ -745,6 +789,9 @@ sl::Result StreamlineHooks::hkslSetTagForFrame(const sl::FrameToken& frame, cons
     for (uint32_t i = 0; i < numResources; i++)
     {
         const auto typeEnum = (BufferType) resources[i].type;
+
+        if (State::Instance().activeFgInput == FGInput::DLSSG)
+            State::Instance().slFGInputs.reportTagState(resources[i]);
 
         if (resources[i].resource == nullptr || resources[i].resource->native == nullptr)
         {
@@ -1450,32 +1497,27 @@ bool StreamlineHooks::hkcommon_slOnPluginLoad(sl::param::IParameters* params, co
 
 sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
+    if (o_slDLSSGSetOptions == nullptr)
+        return sl::Result::eErrorFeatureMissing;
+
     lastDlssgViewport = viewport;
-    lastDlssgOptions = options;
 
     // Avoid reading past the game's struct's size
-    sl::DLSSGOptions newOptions {};
-    auto newStructVer = newOptions.structVersion;
+    sl::DLSSGOptions newOptions = CopyGameDlssgOptions(options);
 
-    if (options.structVersion == 1)
-        memcpy(&newOptions, &options, 104);
-    else if (options.structVersion == 2 || options.structVersion == 3)
-        memcpy(&newOptions, &options, 112);
-    else if (options.structVersion == 4 || options.structVersion == 5)
-        memcpy(&newOptions, &options, 120);
-    else
-        newOptions = options;
-
-    newOptions.structVersion = newStructVer;
+    // The game's options as a full struct, before our changes (replayed by updateDlssgOptions). A copy of the game's
+    // struct itself read past a smaller, older one.
+    lastDlssgOptions = newOptions;
 
     // What the game asked for, before any override. A struct too old to carry the field reads as 1 (2X).
     const unsigned int requestedCount = newOptions.numFramesToGenerate;
 
     auto& state = State::Instance();
+    state.slFGInputs.reportGameMode(newOptions.mode);
 
     // A game that reached the real plugin's SetOptions (not our slGetFeatureFunction stand-in) is followed the same way
     if (state.activeFgInput == FGInput::DLSSG)
-        RecordGameDlssgRequest(options);
+        RecordGameDlssgRequest(newOptions);
 
     // Disable game's DLSSG when we are trying to create our own instance of DLSSG
     if (state.activeFgInput != FGInput::DLSSG && state.activeFgOutput == FGOutput::DLSSG)
@@ -1545,11 +1587,12 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
         {
             sl::DLSSGState localState {};
             sl::DLSSGOptions localOptions {};
-            if (o_slDLSSGGetState(viewport, localState, &localOptions) == sl::Result::eOk)
+            if (o_slDLSSGGetState != nullptr &&
+                o_slDLSSGGetState(viewport, localState, &localOptions) == sl::Result::eOk)
             {
                 if (localState.numFramesToGenerateMax > 0 && localState.numFramesToGenerateMax < 6)
                 {
-                    state.dlssgMfgMax = localState.numFramesToGenerateMax;
+                    state.dlssgMfgMax = Nvngx_FG::limitToProvider(localState.numFramesToGenerateMax);
                     LOG_TRACE("Saving original numFramesToGenerateMax: {}", state.dlssgMfgMax.value());
 
                     // Volatile: the clamp holds for this run and leaves the ini setting alone.
@@ -1588,6 +1631,13 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
         }
     }
 
+    // Streamline's max can be over what an nvngx provider generates
+    if (newOptions.numFramesToGenerate > 1)
+    {
+        newOptions.numFramesToGenerate =
+            (uint32_t) Nvngx_FG::limitToProvider(static_cast<int>(newOptions.numFramesToGenerate));
+    }
+
     state.dlssgLastSetMode = newOptions.mode;
 
     const auto result = o_slDLSSGSetOptions(viewport, newOptions);
@@ -1601,6 +1651,9 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
 sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& state,
                                               const sl::DLSSGOptions* options)
 {
+    if (o_slDLSSGGetState == nullptr)
+        return sl::Result::eErrorFeatureMissing;
+
     sl::Result result {};
 
     const auto originalStructVersion = state.structVersion;
@@ -1654,6 +1707,10 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
         Config::Instance()->FGDLSSGOverrideForceDMFG.set_volatile_value(false);
     }
 
+    // Streamline's max can be over what an nvngx provider generates
+    if (originalStructVersion >= 2)
+        state.numFramesToGenerateMax = Nvngx_FG::limitToProvider(state.numFramesToGenerateMax);
+
     auto& optiState = State::Instance();
 
     if (optiState.streamlineVersion >= feature_version { 2, 7, 1 })
@@ -1666,7 +1723,7 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
             {
                 if (localState.numFramesToGenerateMax > 0 && localState.numFramesToGenerateMax < 6)
                 {
-                    optiState.dlssgMfgMax = localState.numFramesToGenerateMax;
+                    optiState.dlssgMfgMax = Nvngx_FG::limitToProvider(localState.numFramesToGenerateMax);
                     LOG_TRACE("Saving original numFramesToGenerateMax: {}", optiState.dlssgMfgMax.value());
 
                     // Volatile: the clamp holds for this run and leaves the ini setting alone.
@@ -1815,6 +1872,10 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
     {
         o_slDLSSGSetOptions = (decltype(&slDLSSGSetOptions)) LoadOriginal(o_dlssg_slGetPluginFunction)(functionName);
 
+        // Keep the pair from the plugin in use: the fallback below fills only an empty one, so it can hold a
+        // superseded plugin copy's (MSFS 2020)
+        o_slDLSSGGetState = (decltype(&slDLSSGGetState)) LoadOriginal(o_dlssg_slGetPluginFunction)("slDLSSGGetState");
+
         // Give steam overlay the original as it seems to be hooking it
         auto steamOverlay = KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
         if (steamOverlay != nullptr)
@@ -1829,6 +1890,8 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
     if (strcmp(functionName, "slDLSSGGetState") == 0)
     {
         o_slDLSSGGetState = (decltype(&slDLSSGGetState)) LoadOriginal(o_dlssg_slGetPluginFunction)(functionName);
+        o_slDLSSGSetOptions =
+            (decltype(&slDLSSGSetOptions)) LoadOriginal(o_dlssg_slGetPluginFunction)("slDLSSGSetOptions");
 
         // Give steam overlay the original as it seems to be hooking it
         auto steamOverlay = KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
@@ -2265,13 +2328,21 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
         return;
     }
 
-    // Interposer needs this or it might end in an infinite loop calling itself
-    static HMODULE last_slInterposer = nullptr;
+    // Interposer needs this or it might end in an infinite loop calling itself. The same module handle can also be a
+    // fresh image: the game (or an overlay) unloaded sl.interposer and loaded it again at the same address, and the old
+    // detours went with the old image. Its path and the bytes we wrote at slInit tell the two apart.
+    const bool hookedBefore = g_interposerHook.module != nullptr;
+    const bool oldImageGone = hookedBefore && ModulePathOf(g_interposerHook.module) != g_interposerHook.path;
 
-    if (last_slInterposer == slInterposer)
+    if (g_interposerHook.module == slInterposer && !oldImageGone &&
+        (g_interposerHook.init == nullptr ||
+         std::memcmp(g_interposerHook.init, g_interposerHook.patch, sizeof(g_interposerHook.patch)) == 0))
+    {
         return;
+    }
 
-    last_slInterposer = slInterposer;
+    if (g_interposerHook.module == slInterposer)
+        LOG_DEBUG("sl.interposer was loaded again at the same address, hooking the new image");
 
     // Looks like when reading DLL version load methods are called
     // To prevent loops disabling checks for sl.interposer.dll
@@ -2280,7 +2351,16 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
 
     if (o_slSetTag || o_slInit || o_slInit_sl1 || o_slSetTag_sl1 || o_slSetConstants_interposer_sl1 ||
         o_slEvaluateFeature_sl1)
-        unhookInterposer();
+    {
+        // Detaching from an image that is gone (or was replaced at the same address) would write into the new one
+        if (g_interposerHook.module == slInterposer || oldImageGone)
+            forgetInterposer();
+        else
+            unhookInterposer();
+    }
+
+    g_interposerHook = {};
+    g_interposerHook.module = slInterposer;
 
     {
         char dllPath[MAX_PATH];
@@ -2458,7 +2538,42 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
         }
     }
 
+    // What a later call with the same module compares against: our jump at slInit and the image's path
+    g_interposerHook.path = ModulePathOf(slInterposer);
+    if (o_slInit != nullptr || o_slInit_sl1 != nullptr)
+    {
+        g_interposerHook.init = KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit");
+        if (g_interposerHook.init != nullptr)
+            std::memcpy(g_interposerHook.patch, g_interposerHook.init, sizeof(g_interposerHook.patch));
+    }
+
     State::EnableChecks(owner);
+}
+
+// The image and its detours are gone (or were replaced), nothing to detach
+void StreamlineHooks::forgetInterposer()
+{
+    o_slInit = nullptr;
+    o_slInit_sl1 = nullptr;
+    o_slSetTag = nullptr;
+    o_slSetTagForFrame = nullptr;
+    o_slEvaluateFeature = nullptr;
+    o_slSetConstants = nullptr;
+    o_slSetTag_sl1 = nullptr;
+    o_slSetConstants_interposer_sl1 = nullptr;
+    o_slEvaluateFeature_sl1 = nullptr;
+    o_slGetNativeInterface = nullptr;
+    o_slSetD3DDevice = nullptr;
+    o_slGetNewFrameToken = nullptr;
+    o_slIsFeatureSupported = nullptr;
+    o_slIsFeatureLoaded = nullptr;
+    o_slGetFeatureRequirements = nullptr;
+    o_slGetFeatureVersion = nullptr;
+    o_slGetFeatureFunction = nullptr;
+    o_slSetFeatureLoaded = nullptr;
+    o_slAllocateResources = nullptr;
+    o_logCallback = nullptr;
+    o_logCallback_sl1 = nullptr;
 }
 
 // Streamline plugins (sl.dlss, sl.dlss_g, sl.reflex, sl.pcl, sl.common): one detour on each plugin's
