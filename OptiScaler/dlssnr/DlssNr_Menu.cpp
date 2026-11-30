@@ -5410,12 +5410,13 @@ static void RenderPassesPage(Config* config, float menuResScale)
         DeferredSlider("Intensity", &config->DlssNrIntensity, 0.0f, 2.0f, 1.0f);
         DeferredSlider("Local structure", &config->DlssNrLocalStructure, 0.0f, 2.0f, 1.0f);
         DeferredSlider("Local tone", &config->DlssNrLocalTone, 0.0f, 2.0f, 1.0f);
-        DeferredSlider("Skin structure", &config->DlssNrSkinStructure, -1.0f, 2.0f, -1.0f);
+        DeferredSlider("Skin structure", &config->DlssNrSkinStructure, -1.0f, 4.0f, -1.0f);
         bool mask = config->DlssNrAutoMask.value_or_default();
         if (ImGui::Checkbox("Auto skin mask", &mask))
             config->DlssNrAutoMask = mask;
-        HelpMarker("Uses the model's own skin detection for Skin structure. Accuracy varies. Separate from the "
-                   "colour mask below.");
+        HelpMarker("Uses the model's own skin detection for Skin structure. Accuracy varies. Off is what "
+                   "Magpie (大力喜鹊) does by default: no model mask, so the strength applies without a "
+                   "detection step. Separate from the colour mask below.");
     }
 
     // Pass 2 and Pass 3: the same controls on their own keys, each only while that pass runs
@@ -5434,7 +5435,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         DeferredSlider("Local structure", &structure, 0.0f, 2.0f, config->DlssNrLocalStructure.value_or_default(),
                        "%.2f", true);
         DeferredSlider("Local tone", &tone, 0.0f, 2.0f, 0.0f, "%.2f", true);
-        DeferredSlider("Skin structure", &skin, -1.0f, 2.0f, config->DlssNrSkinStructure.value_or_default(), "%.2f",
+        DeferredSlider("Skin structure", &skin, -1.0f, 4.0f, config->DlssNrSkinStructure.value_or_default(), "%.2f",
                        true);
         bool mask = autoMask.has_value() ? autoMask.value() : config->DlssNrAutoMask.value_or_default();
         if (ImGui::Checkbox("Auto skin mask", &mask))
@@ -5471,7 +5472,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         DeferredSlider("Local structure", &settings.structure, 0.0f, 2.0f,
                        config->DlssNrLocalStructure.value_or_default(), "%.2f", true);
         DeferredSlider("Local tone", &settings.tone, 0.0f, 2.0f, 0.0f, "%.2f", true);
-        DeferredSlider("Skin structure", &settings.skin, -1.0f, 2.0f, config->DlssNrSkinStructure.value_or_default(),
+        DeferredSlider("Skin structure", &settings.skin, -1.0f, 4.0f, config->DlssNrSkinStructure.value_or_default(),
                        "%.2f", true);
         bool mask = settings.autoMask.value_or(config->DlssNrAutoMask.value_or_default());
         if (ImGui::Checkbox("Auto skin mask", &mask))
