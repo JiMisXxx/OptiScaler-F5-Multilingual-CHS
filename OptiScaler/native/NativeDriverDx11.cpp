@@ -111,8 +111,14 @@ constexpr double kFpIdleMs = 10000.0; // as the other NR paths: ten seconds off,
 // NativeDriverVk.cpp LetGoWhenIdle). Never while Optical F5Low's NR or the virtual upscaler can use the same pass.
 void LetGoWhenIdle(uint64_t presentCount)
 {
-    const bool otherNrUser = native::NativeDriver::MotionUsed() ||
-                             Config::Instance()->DlssNrNativeUpscaler.value_or_default() || g_driver.NrOnlyRunning();
+    const auto& cfg = *Config::Instance();
+
+    // Only while Finished Picture is the placement. On a D3D11 game with DLSS on 12 the pass is the same one NR uses at
+    // the game's DLSS call (before or after SR): releasing it then threw away the running model every frame and made a
+    // new one (AC 2026-11-30: NR on and off, 6 GB of models, low fps). NR switched off has its own release.
+    const bool otherNrUser = !cfg.DlssNrFinishedPicture.value_or_default() || !cfg.DlssNrEnabled.value_or_default() ||
+                             native::NativeDriver::MotionUsed() || cfg.DlssNrNativeUpscaler.value_or_default() ||
+                             g_driver.NrOnlyRunning();
     const double nowMs = Util::MillisecondsNow();
 
     if (otherNrUser)
@@ -129,6 +135,9 @@ void LetGoWhenIdle(uint64_t presentCount)
         g_guideRunner.reset();
         return;
     }
+
+    // One try per idle period: a pass that still holds something is tried again kFpIdleMs later, not every present
+    g_fpActiveMs = nowMs;
 
     // Idle for seconds: its last list is long finished, so this does not wait
     g_guideRunner->WaitIdle();
