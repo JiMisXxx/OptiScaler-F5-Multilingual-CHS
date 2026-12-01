@@ -375,7 +375,8 @@ static const QuirkEntry quirkTable[] = {
     QUIRK_ENTRY("metro.exe", GameQuirk::DisableDxgiSpoofing),
 
     // BeamNG.drive
-    QUIRK_ENTRY("beamng.drive.x64.exe", GameQuirk::DisableDxgiSpoofing),
+    // Spoofing not required for DLSS inputs for both Dx12 and Vk, Auto Exposure required for XeSS
+    QUIRK_ENTRY("beamng.drive.x64.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::ForceAutoExposure),
 
     // Gears of War: E-Day
     // Fixes FSR-FG output freeze on boot
