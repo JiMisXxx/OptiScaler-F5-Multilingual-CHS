@@ -5,6 +5,8 @@
 // licence (see CREDITS). Weights copied verbatim from ModelAB_weights.fxh (commit 8ad93fee). OptiScaler port idea:
 // kedaitinh12 (optiscaler/OptiScaler PR #1316).
 //
+// The network's answer for a flat patch is subtracted (see the residual below), alpha is carried through.
+//
 // One compute pass instead of ReShade's two: each 16x16 group loads the luma of its 18x18 neighbourhood once into
 // group shared memory, every thread runs the network on its 3x3.
 //
@@ -332,17 +334,21 @@ float3 ApplyMasDebugTint(float3 color, float baseSharpness, float adaptiveSharpn
 // taps row major (0 1 2 / 3 4 5 / 6 7 8), weights as in ModelAB_weights.fxh
 // -----------------------------------------------------------------------------
 
-#define BABA_RUN_NET(P)                                                                                                \
-    float4 L1[3] = { P##Local_B[0], P##Local_B[1], P##Local_B[2] };                                                   \
+// Layer 1: 3x3 convolution, 12 channels as 3 float4 groups, then PReLU
+#define BABA_LAYER1(P)                                                                                                 \
+    float4 L1[3] = { P##Local_B[0], P##Local_B[1], P##Local_B[2] };                                                    \
     [unroll] for (int t = 0; t < 9; t++)                                                                               \
     {                                                                                                                  \
         L1[0] += taps[t] * P##Local_W[t * 3 + 0];                                                                      \
         L1[1] += taps[t] * P##Local_W[t * 3 + 1];                                                                      \
         L1[2] += taps[t] * P##Local_W[t * 3 + 2];                                                                      \
-    }                                                                                                                  \
+    }
+
+// PReLU of layer 1, then layers 2 and 3. Shared by the full and the flat patch evaluation
+#define BABA_TAIL(P)                                                                                                   \
     [unroll] for (int a = 0; a < 3; a++)                                                                               \
-        L1[a] = max(0.0, L1[a]) + min(0.0, L1[a]) * P##Local_A[a];                                                    \
-    float4 L2[3] = { P##Mix_B[0], P##Mix_B[1], P##Mix_B[2] };                                                         \
+        L1[a] = max(0.0, L1[a]) + min(0.0, L1[a]) * P##Local_A[a];                                                     \
+    float4 L2[3] = { P##Mix_B[0], P##Mix_B[1], P##Mix_B[2] };                                                          \
     [unroll] for (int g = 0; g < 3; g++)                                                                               \
     {                                                                                                                  \
         [unroll] for (int i = 0; i < 3; i++)                                                                           \
@@ -354,11 +360,24 @@ float3 ApplyMasDebugTint(float3 color, float baseSharpness, float adaptiveSharpn
         }                                                                                                              \
     }                                                                                                                  \
     [unroll] for (int b = 0; b < 3; b++)                                                                               \
-        L2[b] = max(0.0, L2[b]) + min(0.0, L2[b]) * P##Mix_A[b];                                                      \
+        L2[b] = max(0.0, L2[b]) + min(0.0, L2[b]) * P##Mix_A[b];                                                       \
     return P##Out_Bias + dot(L2[0], P##Out_W[0]) + dot(L2[1], P##Out_W[1]) + dot(L2[2], P##Out_W[2]);
 
-float RunNetA(float taps[9]) { BABA_RUN_NET(A_) }
-float RunNetB(float taps[9]) { BABA_RUN_NET(B_) }
+float RunNetA(float taps[9]) { BABA_LAYER1(A_) BABA_TAIL(A_) }
+float RunNetB(float taps[9]) { BABA_LAYER1(B_) BABA_TAIL(B_) }
+
+// The network's answer for a flat patch (all 9 taps = mean). Layer 1 then reduces to the bias plus the mean times the
+// summed weights, which are compile time constants
+#define BABA_FLAT_SUM(P, g)                                                                                            \
+    (P##Local_W[g] + P##Local_W[3 + g] + P##Local_W[6 + g] + P##Local_W[9 + g] + P##Local_W[12 + g] +                  \
+     P##Local_W[15 + g] + P##Local_W[18 + g] + P##Local_W[21 + g] + P##Local_W[24 + g])
+
+#define BABA_FLAT_LAYER1(P)                                                                                            \
+    float4 L1[3] = { P##Local_B[0] + mean * BABA_FLAT_SUM(P, 0), P##Local_B[1] + mean * BABA_FLAT_SUM(P, 1),           \
+                     P##Local_B[2] + mean * BABA_FLAT_SUM(P, 2) };
+
+float RunNetFlatA(float mean) { BABA_FLAT_LAYER1(A_) BABA_TAIL(A_) }
+float RunNetFlatB(float mean) { BABA_FLAT_LAYER1(B_) BABA_TAIL(B_) }
 
 // -----------------------------------------------------------------------------
 
@@ -389,7 +408,8 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
     if (p.x > maxPixel.x || p.y > maxPixel.y)
         return;
 
-    const float3 c = Source.Load(int3(p, 0)).rgb;
+    const float4 source = Source.Load(int3(p, 0));
+    const float3 c = source.rgb;
     const float intensity = ComputeAdaptiveSharpness(p);
 
     // Nothing to add; the debug views still need the network
@@ -400,7 +420,7 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
         if (Debug > 0 && DynamicSharpenEnabled > 0)
             passthrough = ApplyMasDebugTint(passthrough, Sharpness, intensity);
 
-        Dest[p] = float4(ClampOutput > 0 ? saturate(passthrough) : passthrough, 1.0);
+        Dest[p] = float4(ClampOutput > 0 ? saturate(passthrough) : passthrough, source.a);
         return;
     }
 
@@ -419,17 +439,12 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
     mean /= 9.0;
 
-    float flatTaps[9];
-
-    [unroll] for (int f = 0; f < 9; f++)
-        flatTaps[f] = mean;
-
-    float rawResidual = Model == 0 ? RunNetA(taps) - RunNetA(flatTaps) : RunNetB(taps) - RunNetB(flatTaps);
+    float rawResidual = Model == 0 ? RunNetA(taps) - RunNetFlatA(mean) : RunNetB(taps) - RunNetFlatB(mean);
     float normalizedResidual = saturate(abs(rawResidual) * 2.63); // 2.63 ~ 1/0.38
 
     if (ViewMode == 2)
     {
-        Dest[p] = float4(normalizedResidual.xxx, 1.0);
+        Dest[p] = float4(normalizedResidual.xxx, source.a);
         return;
     }
 
@@ -441,7 +456,7 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
     if (ViewMode == 1)
     {
-        Dest[p] = float4((0.5 + residual * intensity).xxx, 1.0);
+        Dest[p] = float4((0.5 + residual * intensity).xxx, source.a);
         return;
     }
 
@@ -477,5 +492,5 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
     if (Debug > 0 && DynamicSharpenEnabled > 0)
         outColor = ApplyMasDebugTint(outColor, Sharpness, intensity);
 
-    Dest[p] = float4(ClampOutput > 0 ? saturate(outColor) : outColor, 1.0);
+    Dest[p] = float4(ClampOutput > 0 ? saturate(outColor) : outColor, source.a);
 }

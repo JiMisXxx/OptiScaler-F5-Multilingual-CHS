@@ -357,7 +357,7 @@ std::vector<float> MakePicture(int w, int h, float lo, float hi, int seed)
             p[0] = v * (0.9f + 0.2f * Hash(x, y, 1));
             p[1] = v;
             p[2] = v * (0.8f + 0.3f * Hash(x, y, 2));
-            p[3] = 1;
+            p[3] = 0.25f + 0.5f * Hash(x, y, 5); // alpha has to come through untouched
         }
     return img;
 }
@@ -418,7 +418,9 @@ int main()
         std::vector<float> ref;
         ReferenceSdr(img, c.w, c.h, k, ref);
 
-        float maxDiff = 0, meanChange = 0;
+        float maxDiff = 0, meanChange = 0, alphaDiff = 0;
+        for (size_t i = 3; i < ref.size(); i += 4)
+            alphaDiff = std::max(alphaDiff, std::abs(gpuOut[i] - img[i]));
         for (size_t i = 0; i < ref.size(); i++)
         {
             if (i % 4 == 3)
@@ -428,7 +430,7 @@ int main()
         }
         meanChange /= (float) (ref.size() * 3 / 4);
 
-        bool ok = maxDiff < 1e-3f && (c.view != 0 || meanChange > 1e-4f);
+        bool ok = maxDiff < 1e-3f && (c.view != 0 || meanChange > 1e-4f) && alphaDiff == 0.0f;
         fails += !ok;
         printf("%s sdr %dx%d model %c view %d edge %+.1f strength %.1f: max diff %.2e, mean change %.4f\n",
                ok ? "PASS" : "FAIL", c.w, c.h, 'A' + c.model, c.view, c.edge, c.sharp, maxDiff, meanChange);
