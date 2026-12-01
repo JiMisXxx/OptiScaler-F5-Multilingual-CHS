@@ -321,7 +321,26 @@ class State
     // later
     std::atomic<bool> gameDlssgReplacedByOwnFg = false;
     sl::DLSSGMode dlssgLastSetMode = sl::DLSSGMode::eOff;
-    int dlssgDetectedInterpolationCount = 0;
+
+    // The game's DLSSG frame count from its DLSSG evaluates. It stops calling them in menus and loading screens,
+    // so the count expires instead of staying at the last value
+    // Time based: a game below 2 FPS reads as FG off
+    int DlssgDetectedInterpolationCount() const
+    {
+        return std::chrono::steady_clock::now() - _dlssgDetectedTime < std::chrono::milliseconds(500)
+                   ? _dlssgDetectedCount
+                   : 0;
+    }
+
+    void SetDlssgDetectedInterpolationCount(int count)
+    {
+        _dlssgDetectedCount = count;
+        _dlssgDetectedTime = std::chrono::steady_clock::now();
+    }
+
+    int _dlssgDetectedCount = 0;
+    std::chrono::steady_clock::time_point _dlssgDetectedTime {};
+
     // The game's own DLSS FG choice (slDLSSGSetOptions) with FG Input DLSSG; OptiScaler's FG follows it while
     // Enabled is auto (Config::IsFGEnabled). Written on the game's thread, read on render and present threads.
     std::atomic<FGFollowGame::Request> dlssgInputGameRequest {};

@@ -143,7 +143,7 @@ static ImVec2 lastPosition(-1000.0f, -1000.0f);
 // so there it is the count OptiScaler asked for while its frame generation runs.
 static int DlssgInterpolationCount(const State& state)
 {
-    if (const int reported = state.dlssgDetectedInterpolationCount; reported > 0)
+    if (const int reported = state.DlssgDetectedInterpolationCount(); reported > 0)
         return reported;
 
     const auto fg = state.CurrentFG();
@@ -6487,7 +6487,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
             {
                 ImGui::Text("Current DLSSG state:");
                 ImGui::SameLine();
-                if (auto count = state.dlssgDetectedInterpolationCount; count > 0)
+                if (auto count = state.DlssgDetectedInterpolationCount(); count > 0)
                 {
                     ImGui::TextColored(toneMapColor(ImVec4(0.f, 1.f, 0.25f, 1.f)),
                                        std::format("ON {}x", count + 1).c_str());
@@ -6723,10 +6723,10 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                 }
             }
 
-            if (bool disableHudless = config->NvngxFGDisableHudless.value_or_default();
+            if (bool disableHudless = config->FGDisableHudless.value_or_default();
                 ImGui::Checkbox("Disable HUDless", &disableHudless))
             {
-                config->NvngxFGDisableHudless = disableHudless;
+                config->FGDisableHudless = disableHudless;
             }
             ShowHelpMarker("Might be required for some sets of DispatchFlags");
         }
