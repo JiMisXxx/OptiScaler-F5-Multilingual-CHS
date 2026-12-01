@@ -198,6 +198,8 @@ bool RCAS_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* I
         sharpnessShader = SharpenShader::RCAS;
     }
 
+    SetTimedShader(sharpnessShader);
+
     if (sharpnessShader == SharpenShader::BabaNeural)
     {
         return DispatchBaba(InCmdList, InResource, InMotionVectors, InConstants, OutResource, currentHeap);

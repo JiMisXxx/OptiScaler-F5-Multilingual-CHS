@@ -312,6 +312,8 @@ bool RCAS_Dx11::Dispatch(ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
         sharpnessShader = SharpenShader::RCAS;
     }
 
+    SetTimedShader(sharpnessShader);
+
     if (sharpnessShader == SharpenShader::BabaNeural)
     {
         return DispatchBaba(InDevice, InContext, InResource, InMotionVectors, InConstants, OutResource);
