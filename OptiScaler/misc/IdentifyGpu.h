@@ -110,6 +110,9 @@ class IdentifyGpu
     // Startup nvapi check, getPrimaryGpu uses it while detection is running
     static void setNvidiaHint(bool nvidia) { nvidiaHint = nvidia; }
 
+    // D3DKMTQueryAdapterInfo on the adapter with that LUID, a failure status when it can't be opened
+    static NTSTATUS queryAdapterInfo(LUID luid, KMTQUERYADAPTERINFOTYPE type, void* data, UINT size);
+
     static void updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3D12CreateDevice = nullptr);
     static void updateInt8Support(bool sdkSupportsInt8, bool driverSupportsInt8);
 };

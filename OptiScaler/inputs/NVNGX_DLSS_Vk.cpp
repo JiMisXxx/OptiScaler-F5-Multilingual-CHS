@@ -616,9 +616,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
                             : nullptr;
         customRR != nullptr)
     {
-        if (customRR->VULKAN_GetFeatureRequirements != nullptr)
-            return customRR->VULKAN_GetFeatureRequirements(VulkanInstance, PhysicalDevice, FeatureDiscoveryInfo,
-                                                           OutSupported);
+        if (customRR->ngx.VULKAN_GetFeatureRequirements != nullptr)
+            return customRR->ngx.VULKAN_GetFeatureRequirements(VulkanInstance, PhysicalDevice, FeatureDiscoveryInfo,
+                                                               OutSupported);
 
         return Nvngx_RR::ReportSupported(OutSupported);
     }
@@ -993,6 +993,14 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
         state.SetDlssgDetectedInterpolationCount(frameCount);
         evalWithoutFG = 0;
         fgEvalSeen = true;
+
+        // Multi frame generation can evaluate once per generated frame, only the first one is a new game frame
+        uint32_t frameIndex = 1;
+        if (InParameters != nullptr)
+            InParameters->Get("DLSSG.MultiFrameIndex", &frameIndex);
+
+        if (state.activeFgInput == FGInput::NvngxFG && frameIndex <= 1)
+            state.gameFrameRate.Present(Util::MillisecondsNow());
     }
     else if (fgEvalSeen && ++evalWithoutFG == 6)
     {

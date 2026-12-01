@@ -11,6 +11,8 @@
 #include <inputs/FG/Streamline_Inputs.h>
 #include <inputs/FG/Streamline_Inputs_Sl1_Dx12.h>
 
+#include <menu/PresentRateMeter.h>
+
 #include <set>
 #include <deque>
 #include <algorithm>
@@ -286,6 +288,7 @@ class State
     // AMD driver flip metering
     bool amdFlipMeterCreated = false;
     uint32_t amdFlipMeterMode = 0;
+    std::optional<bool> amdFlipMeterSupported {}; // Set once the flip meter output has asked the driver
 
     // for realtime changes
     ankerl::unordered_dense::map<unsigned int, bool> changeBackend;
@@ -341,6 +344,9 @@ class State
     int _dlssgDetectedCount = 0;
     std::chrono::steady_clock::time_point _dlssgDetectedTime {};
 
+    // The game's own frames with the FG input NvngxFG, counted at its DLSSG evaluate (the output's presents are the
+    // generated rate, so the base rate can't come from them). Enabled by the menu only while that input is active.
+    PresentRateMeter gameFrameRate;
     // The game's own DLSS FG choice (slDLSSGSetOptions) with FG Input DLSSG; OptiScaler's FG follows it while
     // Enabled is auto (Config::IsFGEnabled). Written on the game's thread, read on render and present threads.
     std::atomic<FGFollowGame::Request> dlssgInputGameRequest {};

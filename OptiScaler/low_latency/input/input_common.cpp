@@ -1684,14 +1684,26 @@ void InputCommon::update()
         ReflexHooks::streamlineCap(streamlineInterval);
 }
 
+void InputCommon::fg_frame_type(bool interpolated)
+{
+    if (activeOutput != LowLatencyMode::AntiLag2)
+        return;
+
+    if (auto tech = currently_active_tech.load())
+        tech->set_async_marker(nullptr, { 0, MarkerType::OUT_OF_BAND_PRESENT_START, interpolated });
+}
+
 InputResult InputCommon::mark_present_start(IUnknown* pDevice)
 {
     auto fg = State::Instance().currentFG;
-    bool fsrfgTypesFrames =
-        State::Instance().activeFgOutput == FGOutput::FSRFG && fg != nullptr && fg->IsActive() && !fg->IsPaused();
 
-    // UE only sends simulation markers. AL2 sends present markers only when FSR-FG is the one typing the frames and
-    // AL2 itself doesn't report frame generation.
+    // The outputs that give AntiLag 2 the frame types, it then also needs the end of the game's frame
+    const auto fgOutput = State::Instance().activeFgOutput;
+    bool fsrfgTypesFrames = (fgOutput == FGOutput::FSRFG || fgOutput == FGOutput::FlipMeter) && fg != nullptr &&
+                            fg->IsActive() && !fg->IsPaused();
+
+    // UE only sends simulation markers. AL2 sends present markers only when FSR-FG or the Flip Meter output is the one
+    // typing the frames and AL2 itself doesn't report frame generation.
     bool marksEnds =
         activeInput == LowLatencyInput::UeLowLatency || (activeInput == LowLatencyInput::AntiLag2 && fsrfgTypesFrames &&
                                                          !reports_frame_generation(LowLatencyInput::AntiLag2));

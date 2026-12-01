@@ -1420,6 +1420,9 @@ class Config
     CustomOptional<bool> FGXeFGIgnoreInitChecks { false };
     CustomOptional<int> FGXeFGMaxInterpolations { 5 };
     CustomOptional<int> FGXeFGInterpolationCount { 1 };
+
+    // Flip Meter output (framegen/flipmeter): generated frames per game frame
+    CustomOptional<int> FGFlipMeterInterpolationCount { 1 };
     CustomOptional<bool> FGXeFGDynamicMFG { false };          // Count picked per frame, up to the InterpolationCount
     CustomOptional<float> FGXeFGFramerateTargetDMFG { 0.0f }; // 0: the FPS limit, else just under the refresh rate
     CustomOptional<int> FGXeFGRoundingDMFG { 1 };             // 0 at most, 1 around, 2 at least the target

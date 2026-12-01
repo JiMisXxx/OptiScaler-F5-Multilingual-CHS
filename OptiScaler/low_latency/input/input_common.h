@@ -218,6 +218,10 @@ class InputCommon
     static API uses_api();
     static InputResult mark_present_start(IUnknown* pDevice);
 
+    // The Flip Meter output presents its frames itself and knows the type of each one: AntiLag 2 gets it right before
+    // each present of a game frame with generated frames, as FSR-FG's swapchain does
+    static void fg_frame_type(bool interpolated);
+
     // Stops the output; the next call of the active input starts it again. `release` false lets go of it without a call
     // to its device, for a device that is gone.
     static void stop_output(bool release = true);

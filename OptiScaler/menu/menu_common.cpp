@@ -39,6 +39,8 @@
 
 #include <framegen/mfgunlock/Status.h>
 #include <framegen/nvngx/Nvngx_FG.h>
+#include <framegen/flipmeter/FlipMeterFG_Dx12.h>
+#include <framegen/flipmeter/FlipMeterSwapChain.h>
 #include <framegen/nvngx/DlssgPresetSupport.h>
 #include <misc/CustomProviders.h>
 #include <plugins/PluginApi.h>
@@ -1841,6 +1843,8 @@ struct MenuCommon::RenderMenuContext
     double frameRate = 0.0;
     // Current Vulkan FG output rate, kept separate from the long-term history.
     double fgOutputFrameTimeMs = 0.0;
+    // The game's own frame time with the NvngxFG input, 0 when it isn't measured
+    double baseFrameTimeMs = 0.0;
     float menuResScale = 1.0f;
     float fpsScale = 1.0f;
     float averageFrameTime = 0.0f;
@@ -1899,6 +1903,9 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
         frameTime /= (double) (fg->GetInterpolatedFrameCount() + 1);
         frameRate = 1000.0 / frameTime;
     }
+
+    state.gameFrameRate.SetEnabled(state.activeFgInput == FGInput::NvngxFG);
+    ctx.baseFrameTimeMs = state.gameFrameRate.FrameTime(now);
 
     ctx.fgOutputFrameTimeMs = fgOutputPresentRate.FrameTime(now);
     if (ctx.fgOutputFrameTimeMs > 0.0)
@@ -2537,8 +2544,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 (fg != nullptr && fg->IsGenerating()) ? (" (" + std::string(fg->Name()) + ")") : std::string();
 
             const int fakeFramesCount = DlssgInterpolationCount(state);
+
+            // The NvngxFG input generates through the game's DLSSG frame count, not IsGenerating()
+            bool nvngxFgGenerating = false;
+
             auto formatFg = [&](std::string_view name, int maxFakeFrames)
             {
+                nvngxFgGenerating = fakeFramesCount > 0 && fakeFramesCount <= maxFakeFrames;
+
                 if (fakeFramesCount > maxFakeFrames)
                     return std::format(" ({} Doesn't support more than {}x)", name, maxFakeFrames);
 
@@ -2549,7 +2562,16 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             };
 
             const FGNvngxReplacement activeNvngxFg = state.activeFgNvngx;
-            if (activeNvngxFg == FGNvngxReplacement::Arturs)
+
+            // The frames come from the replacement, but the count is the output's own, not the game's DLSSG one
+            if (state.activeFgOutput == FGOutput::FlipMeter)
+            {
+                if (fg != nullptr && fg->IsGenerating())
+                    fgText = std::format(" ({} x{})", fg->Name(), fg->GetInterpolatedFrameCount() + 1);
+                else
+                    fgText = " (Flip Meter off)";
+            }
+            else if (activeNvngxFg == FGNvngxReplacement::Arturs)
             {
                 fgText = formatFg("Enabler", Nvngx_FG::getMaxFakeFramesCount());
             }
@@ -2591,9 +2613,15 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                                      usesDx12CompatLayer ? " w/Dx12" : "");
             }
 
-            if (fg != nullptr && fg->IsGenerating())
+            // With the NvngxFG input the game's frames are measured, shown only while FG generates (also not when it
+            // is off or goes past what its replacement supports, then the shown rate is the game's own)
+            const bool nvngxBaseFps =
+                state.activeFgInput == FGInput::NvngxFG && nvngxFgGenerating && ctx.baseFrameTimeMs > 0.0;
+
+            if (nvngxBaseFps || (fg != nullptr && fg->IsGenerating()))
             {
-                const double baseFps = frameRate / (double) (fg->GetInterpolatedFrameCount() + 1);
+                const double baseFps = nvngxBaseFps ? 1000.0 / ctx.baseFrameTimeMs
+                                                    : frameRate / (double) (fg->GetInterpolatedFrameCount() + 1);
 
                 switch (overlayType)
                 {
@@ -4159,6 +4187,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         { FGOutput::DLSSG, "DLSSG", "DLSSG output\ncan be used in conjuction with Nukem's for example" },
         { FGOutput::XeFG, "XeFG", "XeFG - heaviest, but best universal FG\n\nXeFG 3 overall deals best with HUD\n\nEnable UI Composition if HUD ghosting" },
         { FGOutput::F5Low, "F5Low", "F5Low frame generation - our own, up to 6x\n\nSame options as XeFG, plus the Frame Generator\nthat makes the frames (XeFG Tensor: NVIDIA tensor cores)" },
+        { FGOutput::FlipMeter, "Flip Meter (WIP)", "Frames of a FG Nvngx Replacement, paced by AMD's driver flip metering\n\n- AMD only, needs driver support\n- Only generates in exclusive or borderless fullscreen\n- Works with Anti-Lag 2" },
     };
 
     // clang-format on
@@ -4233,6 +4262,13 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                 : f5lowAvailability.reason);
     else
         outputOptions[f5lowOutputIndex].set_disabled(!f5lowAvailability.available, f5lowAvailability.reason);
+
+    // Flip meter output requirements, the driver is only asked once its swapchain gets created
+    auto constexpr flipMeterOutputIndex = (uint32_t) FGOutput::FlipMeter;
+    outputOptions[flipMeterOutputIndex].set_disabled(state.swapchainApi != API::DX12, "Unsupported API");
+    outputOptions[flipMeterOutputIndex].set_disabled(primaryGpu.vendorId != VendorId::AMD, "Unsupported hardware");
+    outputOptions[flipMeterOutputIndex].set_disabled(!state.amdFlipMeterSupported.value_or(true),
+                                                     "Flip metering isn't supported by the driver");
     // Unsupported FG input selected
     const auto currentInputIndex = (uint32_t) state.activeFgInput;
     if (config->FGInput != FGInput::NoFG && inputOptions.size() > currentInputIndex &&
@@ -4335,7 +4371,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         config->FGOutput = FGOutput::NoFG;
         replaceFgOutputWithNvngx = true;
     }
-    else if (config->FGOutput == FGOutput::DLSSG)
+    else if (config->FGOutput == FGOutput::DLSSG || config->FGOutput == FGOutput::FlipMeter)
     {
         showNvngxFgDowndown = true;
     }
@@ -4346,6 +4382,11 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
     if (replaceFgOutputWithNvngx)
     {
         nvngxOptions[fgNvngxNoneIndex].label = "None";
+        nvngxOptions[fgNvngxNoneIndex].set_hidden(true);
+    }
+    else if (config->FGOutput == FGOutput::FlipMeter)
+    {
+        // The flip meter output has no frames of its own
         nvngxOptions[fgNvngxNoneIndex].set_hidden(true);
     }
 
@@ -4410,7 +4451,8 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         if (setupCard.IsOpen() && showNvngxFgDowndown)
         {
             nvngxCombo("FG Nvngx Replacement");
-            ShowTooltip("What backend to use instead of the real DLSSG");
+            ShowTooltip(config->FGOutput == FGOutput::FlipMeter ? "What backend generates the frames"
+                                                                : "What backend to use instead of the real DLSSG");
 
             // The preset means something to NVIDIA's own DLSS-G and to a custom replacement that reads it
             if (config->FGNvngxReplacement.value_or_default() == FGNvngxReplacement::None)
@@ -4457,10 +4499,11 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         }
 
         auto fgOutput = state.CurrentFG();
-        const bool hudApplies = fgOutput != nullptr &&
-                                (state.activeFgOutput == FGOutput::FSRFG || UsesXeFGApi(state.activeFgOutput) ||
-                                 state.activeFgOutput == FGOutput::DLSSG) &&
-                                state.activeFgInput != FGInput::NoFG && state.activeFgInput != FGInput::NvngxFG;
+        const bool hudApplies =
+            fgOutput != nullptr &&
+            (state.activeFgOutput == FGOutput::FSRFG || UsesXeFGApi(state.activeFgOutput) ||
+             state.activeFgOutput == FGOutput::DLSSG || state.activeFgOutput == FGOutput::FlipMeter) &&
+            state.activeFgInput != FGInput::NoFG && state.activeFgInput != FGInput::NvngxFG;
 
         // The input's UI and HUDless use, whatever the output
         if (hudApplies)
@@ -4730,6 +4773,9 @@ void MenuCommon::RenderFgStatusLine(RenderMenuContext& ctx)
         break;
     case FGOutput::DLSSG:
         in.outputLabel = "DLSSG";
+        break;
+    case FGOutput::FlipMeter:
+        in.outputLabel = "Flip Meter";
         break;
     default:
         break;
@@ -5918,6 +5964,165 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         }
     }
 
+    // Flip meter controls, the generated frames come from the Nvngx replacement
+    if (state.activeFgOutput == FGOutput::FlipMeter && state.activeFgInput != FGInput::NoFG &&
+        state.FGSwapchainExists() && fgOutput != nullptr)
+    {
+        ImGui::SeparatorText("Frame Generation (Flip Meter)");
+
+        auto flipMeter = dynamic_cast<FlipMeterFG_Dx12*>(fgOutput);
+        auto swapChain = flipMeter != nullptr ? flipMeter->SwapChain() : nullptr;
+        const int maxCount = flipMeter != nullptr ? flipMeter->MaxInterpolationCount() : 1;
+        const bool followsGame = config->FGFollowsGame();
+
+        RenderFGFollowGame();
+
+        ImGui::BeginDisabled(followsGame);
+        bool fgActive = config->IsFGEnabled();
+        if (ImGui::Checkbox("Active##flipmeter", &fgActive))
+        {
+            config->FGEnabled = fgActive;
+
+            if (config->IsFGEnabled())
+                state.fgChanged = true;
+        }
+        ImGui::EndDisabled();
+        ShowHelpMarker(followsGame ? "Follows the game's DLSS FG setting" : "Turns frame generation on or off");
+
+        if (maxCount > 1)
+        {
+            ImGui::SameLine(0.0f, 16.0f);
+            ImGui::BeginDisabled(followsGame);
+
+            const int chosen = std::clamp(
+                config->FGInterpolationCount(config->FGFlipMeterInterpolationCount.value_or_default(), maxCount), 1,
+                maxCount);
+
+            ImGui::PushItemWidth(95.0f * menuResScale);
+            if (ImGui::BeginCombo("Multiplier##flipmeter", (std::to_string(chosen + 1) + "X").c_str()))
+            {
+                for (int i = 1; i <= maxCount; i++)
+                {
+                    if (ImGui::Selectable((std::to_string(i + 1) + "X").c_str(), chosen == i))
+                        config->FGFlipMeterInterpolationCount = i;
+                }
+
+                ImGui::EndCombo();
+            }
+            ImGui::PopItemWidth();
+            ImGui::EndDisabled();
+
+            ShowHelpMarker("Frames shown per game frame (ini: [FlipMeter] InterpolationCount).\n"
+                           "At most what the driver paces and the replacement makes.");
+        }
+
+        if (swapChain != nullptr)
+        {
+            const auto status = swapChain->GetStatus();
+            const auto good = toneMapColor(ImVec4(0.f, 1.f, 0.25f, 1.f));
+            const auto bad = toneMapColor(ImVec4(1.f, 0.35f, 0.25f, 1.f));
+
+            // While no frames are generated the FG status already says it's off
+            if (status.metering && FAILED(status.presentResult))
+            {
+                ImGui::TextColored(bad, "Driver pacing: the driver doesn't pace the flips (%08X, status %u)",
+                                   (UINT) status.presentResult, status.presentStatus);
+
+                switch (status.presentStatus)
+                {
+                case AmdExtFlipMeterStatus_WindowNotEligible:
+                    ImGui::TextWrapped("The driver doesn't see the game as a fullscreen app flipped straight to the "
+                                       "display. Try exclusive fullscreen and closing overlays (Discord, Steam, Game "
+                                       "Bar, RTSS) and windows on top of the game.");
+                    ShowTooltip("Status 7: the driver's window manager doesn't report the swapchain's window\n"
+                                "in its fullscreen state, the window is likely composed by DWM\n"
+                                "or shown on an overlay plane");
+                    break;
+
+                case AmdExtFlipMeterStatus_NoPacingInfo:
+                    ImGui::TextWrapped("The driver got flips without usable pacing info.");
+                    ShowTooltip("Status 8: a flip came without a flip meter Present, with a target time of 0\n"
+                                "or with more generated frames than configured");
+                    break;
+
+                case AmdExtFlipMeterStatus_Retry:
+                    ImGui::TextWrapped("The driver has no pacing config for the swapchain.");
+                    break;
+
+                default:
+                    ImGui::TextWrapped("The driver hasn't reported on the flips yet.");
+                    break;
+                }
+            }
+            else if (status.metering)
+            {
+                ImGui::TextColored(good, "Driver pacing: %s, %uX",
+                                   status.mode == AmdExtFlipMeterMode_FrameIndex ? "frame index mode" : "adaptive mode",
+                                   status.generatedFrames + 1);
+                ShowTooltip("AMD driver flip metering holds the flips of the generated frames\n"
+                            "Adaptive mode is FSR's and paces one generated frame,\n"
+                            "frame index mode paces more");
+            }
+            else if (status.generatedFrames == 0)
+            {
+                ImGui::TextDisabled("Driver pacing: off while no frames are generated");
+                ShowTooltip("Frame generation is off, or the game doesn't send\n"
+                            "its inputs, like in menus and loading screens");
+            }
+            else
+            {
+                ImGui::TextColored(bad, "Driver pacing: off, only the game's frames are shown");
+            }
+
+            if (!status.coversOutput)
+                ImGui::TextColored(bad, "Needs exclusive fullscreen or a window covering the whole display");
+
+            if (FAILED(status.configResult))
+            {
+                ImGui::TextColored(bad, "The driver rejected the config: %08X, status %u", (UINT) status.configResult,
+                                   status.configStatus);
+            }
+
+            const int providerMax = FlipMeterFG_Dx12::ProviderMaxInterpolationCount();
+            const int driverMax = (int) swapChain->MaxGeneratedFrames();
+
+            if (driverMax < providerMax)
+            {
+                // The file's path or why it couldn't be written, kept while the menu is open
+                static std::optional<std::expected<std::filesystem::path, std::string>> regFile;
+
+                // At least 6X, like DLSSG, so other FG replacements don't need a new one. The driver allows 15.
+                const UINT regFrames = (UINT) std::clamp(std::max(providerMax, 5), 1, 15);
+
+                ImGui::TextColored(StatusWarn(), "The driver allows up to %dX, the FG replacement %dX", driverMax + 1,
+                                   providerMax + 1);
+                ImGui::TextWrapped("AMD's driver only paces 2X by default. More needs a registry setting.\n"
+                                   "Button below creates a .reg file next to the game's exe.\n"
+                                   "Run it and restart your computer.");
+
+                if (ImGui::Button("Create .reg file##flipmeter"))
+                    regFile = swapChain->WriteMaxGenFramesRegFile(regFrames);
+
+                ShowTooltip(std::format("Sets the DWORD Gmx_DriverFramePacingMaxGenFrames to {} ({}X) in the GPU's\n"
+                                        "driver key under HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\\n"
+                                        "{{4d36e968-e325-11ce-bfc1-08002be10318}}",
+                                        regFrames, regFrames + 1)
+                                .c_str());
+
+                if (regFile.has_value() && regFile->has_value())
+                {
+                    ImGui::TextColored(good, "Saved %s", wstring_to_string(regFile->value().wstring()).c_str());
+                    ImGui::TextWrapped("Double-click it and allow the change (needs admin), then restart Windows. "
+                                       "The file says how to undo it.");
+                }
+                else if (regFile.has_value())
+                {
+                    ImGui::TextColored(bad, "Couldn't create it: %s", regFile->error().c_str());
+                }
+            }
+        }
+    }
+
     // DLSSG controls
     if (state.activeFgOutput == FGOutput::DLSSG && state.activeFgInput != FGInput::NoFG &&
         state.FGSwapchainExists() && StreamlineProxy::LoadStreamline() && fgOutput)
@@ -6051,7 +6256,8 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         if (currentFeature != nullptr && !currentFeature->IsFrozen() &&
             ((state.activeFgOutput == FGOutput::FSRFG && FfxApiProxy::IsFGReady()) ||
              (UsesXeFGApi(state.activeFgOutput) && XeFGProxy::Module() != nullptr) ||
-             (state.activeFgOutput == FGOutput::DLSSG && StreamlineProxy::Module() != nullptr)))
+             (state.activeFgOutput == FGOutput::DLSSG && StreamlineProxy::Module() != nullptr) ||
+             state.activeFgOutput == FGOutput::FlipMeter))
         {
             if (!Config::Instance()->FGDisableHUDFix.value_or_default() &&
                 state.swapchainInteropApi == SwapchainInteropApi::None)

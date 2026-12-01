@@ -7,7 +7,8 @@
 //   custom\<name>\ffx_vk     Vulkan FFX upscaler
 //   custom\<name>\ffx_fg     DX12 FFX frame generation and its swapchain (an FSR FG provider)
 //   custom\<name>\ffx_fg_vk  Vulkan FFX frame generation and its swapchain
-//   custom\<name>\dlss       NGX runtime that runs DLSS (nvngx.dll)
+//   custom\<name>\dlss       NGX runtime that runs DLSS (nvngx.dll) on the APIs it exports CreateFeature for: DX11
+//                            natively or through DX12, DX12, Vulkan
 //   custom\<name>\dlssg      nvngx_dlssg.dll replacement (an FG Nvngx entry)
 //   custom\<name>\dlssd      nvngx_dlssd.dll replacement (ray reconstruction)
 // The dll may have any name; when the folder has several, the kind's standard name wins, else the first dll. For the
@@ -23,7 +24,9 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -259,19 +262,58 @@ inline bool IsLegacyFfxVkDll(const std::filesystem::path& path)
     return _wcsicmp(path.filename().c_str(), L"amd_fidelityfx_vk.dll") == 0;
 }
 
+// The first plugin that registered the name for that kind
+inline std::optional<PluginProvider> FindPlugin(const std::string& name, Kind kind)
+{
+    std::scoped_lock lock(pluginMutex);
+
+    for (auto& provider : pluginProviders)
+    {
+        if (provider.kind == kind && _stricmp(provider.name.c_str(), name.c_str()) == 0)
+            return provider;
+    }
+
+    return std::nullopt;
+}
+
+// Whether the name's provider of that kind has the export: a plugin's resolver, else the folder dll's export table,
+// read from an image mapped as a resource so none of its code runs (checked once per dll and export). It tells which
+// APIs a runtime can run on before the dll is loaded for real.
+inline bool HasExport(const std::string& name, Kind kind, const char* exportName)
+{
+    if (auto plugin = FindPlugin(name, kind))
+        return plugin->getProc(plugin->userData, exportName) != nullptr;
+
+    auto path = DllPath(name, kind);
+    if (path.empty())
+        return false;
+
+    static std::mutex cacheMutex;
+    static std::map<std::pair<std::wstring, std::string>, bool> cache;
+
+    std::scoped_lock lock(cacheMutex);
+    auto [it, inserted] = cache.try_emplace({ path.wstring(), exportName });
+
+    if (inserted)
+    {
+        auto image = KernelBaseProxy::LoadLibraryExW_()(path.c_str(), NULL,
+                                                        LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE);
+        it->second = ManualGetProcAddress(image, exportName) != nullptr;
+
+        if (image != nullptr)
+            KernelBaseProxy::FreeLibrary_()(image);
+    }
+
+    return it->second;
+}
+
 // The exports of name's kind: a plugin's first, then the folder's dll. Empty when there are none.
 inline Exports Load(const std::string& name, Kind kind)
 {
+    if (auto plugin = FindPlugin(name, kind))
     {
-        std::scoped_lock lock(pluginMutex);
-        for (auto& provider : pluginProviders)
-        {
-            if (provider.kind == kind && _stricmp(provider.name.c_str(), name.c_str()) == 0)
-            {
-                LOG_INFO("Custom {} {}: from a plugin", Info(kind).label, name);
-                return { .getProc = provider.getProc, .userData = provider.userData };
-            }
-        }
+        LOG_INFO("Custom {} {}: from a plugin", Info(kind).label, name);
+        return { .getProc = plugin->getProc, .userData = plugin->userData };
     }
 
     const auto path = DllPath(name, kind);
@@ -328,32 +370,39 @@ inline CustomOptional<Upscaler, SoftDefault>& UpscalerSetting(API api)
     return api == API::DX11 ? cfg->Dx11Upscaler : api == API::Vulkan ? cfg->VulkanUpscaler : cfg->Dx12Upscaler;
 }
 
-// Upscalers a custom name runs as on the API, the native one first (DX11 only through DX12, Vulkan also through it)
+// Upscalers a custom name runs as on the API, the native one first (DX11 FFX only through DX12, Vulkan also through
+// it). A DLSS runtime is one for the APIs it exports CreateFeature for: on DX11 natively when it has the DX11 export,
+// through DX12 when it has the DX12 one.
 inline std::vector<Upscaler> Upscalers(const std::string& name, API api)
 {
     std::vector<Upscaler> upscalers;
 
-    auto add = [&](Upscaler upscaler, Kind kind)
+    auto add = [&](Upscaler upscaler, Kind kind, const char* requiredExport = nullptr)
     {
-        if (Has(name, kind))
+        if (Has(name, kind) && (requiredExport == nullptr || HasExport(name, kind, requiredExport)))
             upscalers.push_back(upscaler);
     };
 
+    constexpr auto dx11Dlss = "NVSDK_NGX_D3D11_CreateFeature";
+    constexpr auto dx12Dlss = "NVSDK_NGX_D3D12_CreateFeature";
+    constexpr auto vkDlss = "NVSDK_NGX_VULKAN_CreateFeature";
+
     if (api == API::DX11)
     {
+        add(Upscaler::DLSS, Kind::Dlss, dx11Dlss);
         add(Upscaler::FFX_on12, Kind::Ffx);
-        add(Upscaler::DLSS_on12, Kind::Dlss);
+        add(Upscaler::DLSS_on12, Kind::Dlss, dx12Dlss);
     }
     else if (api == API::Vulkan)
     {
         add(Upscaler::FFX, Kind::FfxVk);
         add(Upscaler::FFX_on12, Kind::Ffx);
-        add(Upscaler::DLSS, Kind::Dlss);
+        add(Upscaler::DLSS, Kind::Dlss, vkDlss);
     }
     else
     {
         add(Upscaler::FFX, Kind::Ffx);
-        add(Upscaler::DLSS, Kind::Dlss);
+        add(Upscaler::DLSS, Kind::Dlss, dx12Dlss);
     }
 
     return upscalers;
