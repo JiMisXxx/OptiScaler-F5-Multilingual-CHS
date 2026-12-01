@@ -8769,6 +8769,9 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         const bool noCpuTemp = cpuSensors.known && !cpuSensors.temp;
         const bool noCpuHotspot = cpuSensors.known && !cpuSensors.hotspot;
 
+        // GPU and CPU rows sit side by side so the hardware section uses less vertical space.
+        ImGui::Columns(2, "FpsOverlayHardware", false);
+
         bool gpuTemp = config->FpsOverlayShowGpuTemp.value_or_default();
         if (ImGui::Checkbox("GPU Temperature", &gpuTemp))
             config->FpsOverlayShowGpuTemp = gpuTemp;
@@ -8788,6 +8791,8 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         if (ImGui::Checkbox("GPU Usage", &gpuUsage))
             config->FpsOverlayShowGpuUsage = gpuUsage;
         ShowTooltip("Busiest GPU engine utilization; appended to GPU temp/power when enabled");
+
+        ImGui::NextColumn();
 
         bool cpuTemp = config->FpsOverlayShowCpuTemp.value_or_default();
         // Keep an already enabled option editable so it can be turned off from the menu.
@@ -8821,6 +8826,8 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         if (ImGui::Checkbox("CPU Usage", &cpuUsage))
             config->FpsOverlayShowCpuUsage = cpuUsage;
         ShowTooltip("Total CPU utilization; appended to CPU temp when enabled");
+
+        ImGui::Columns(1);
 
         const char* fpsPosition[] = { "Top Left", "Top Right", "Bottom Left", "Bottom Right" };
         const char* selectedPosition = fpsPosition[config->FpsOverlayPosition.value_or_default()];
