@@ -153,6 +153,10 @@ static const QuirkEntry quirkTable[] = {
     // Kernel hooks required to unlock DLSS inputs, DoNotPreserveFGSwapChain for fixing XeFG
     QUIRK_ENTRY_UE(client, GameQuirk::DontUseNtDllHooks, GameQuirk::DoNotPreserveFGSwapChain),
 
+    // Jade Dynasty / Zhuxian
+    // Kernel hooks required to unlock DLSS inputs
+    QUIRK_ENTRY_UE(zhuxianclient, GameQuirk::DontUseNtDllHooks),
+
     // Zenless Zone Zero
     // IgnoreTagsWithoutHudlessForFG fixes flipped Unity MVs/Depth
     QUIRK_ENTRY("zenlesszonezero.exe", GameQuirk::IgnoreTagsWithoutHudlessForFG),
