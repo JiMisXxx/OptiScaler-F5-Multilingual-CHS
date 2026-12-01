@@ -14,6 +14,9 @@ class LibraryLoadHooks
     static bool StartsWithInsensitive(std::wstring_view str, std::wstring_view prefix);
 
   public:
+    // Blocked loads from MacType's global window hook
+    inline static std::atomic<uint32_t> macTypeRejections = 0;
+
     // A d3d12.dll the game loaded where OptiScaler could not set it up (a thread without a TLS array, its own load of
     // the file failed, or the binding was busy). Kept (one reference) until CatchUpDeferredLoads sets it up.
     static void RecordDeferredLoad(HMODULE module);
