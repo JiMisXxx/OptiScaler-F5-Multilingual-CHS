@@ -487,19 +487,31 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
 
     // The D3D12 feature gets the views at (0, 0), so only they are shared and copied back
     uint32_t zeroedSubrects = 0;
+    _croppedSubrects = 0;
     std::optional<D3D11_BOX> outputView;
 
     auto zeroSubrect = [&](SubrectSlot slot)
     {
         SetSubrectBase(InParameters, slot, 0, 0);
         zeroedSubrects |= 1u << (uint32_t) slot;
+        _croppedSubrects = zeroedSubrects;
     };
 
     do
     {
         // The D3D12 feature calls GetRenderResolution, without dimensions it's the creation size like DLSS
-        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &_renderWidth);
-        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &_renderHeight);
+        // Keeps the old size when the game gives none (0)
+        unsigned int subrectWidth = 0;
+        unsigned int subrectHeight = 0;
+        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &subrectWidth);
+        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &subrectHeight);
+
+        if (subrectWidth != 0 && subrectHeight != 0)
+        {
+            _renderWidth = subrectWidth;
+            _renderHeight = subrectHeight;
+        }
+
         ReadSubrects(InParameters);
 
         static constexpr std::pair<SubrectSlot, const char*> subrectInputs[] = {

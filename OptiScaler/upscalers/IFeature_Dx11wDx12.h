@@ -14,6 +14,9 @@
 class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 {
   private:
+    // Inputs the last evaluate cropped into copies at (0, 0), by SubrectSlot bit
+    uint32_t _croppedSubrects = 0;
+
     template <typename F, typename Default> auto CallFeature(F&& f, Default&& def)
     {
         if (auto feature = dx12Feature.get(); feature)
@@ -69,6 +72,10 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     bool Init(ID3D11Device* InDevice, ID3D11DeviceContext* InContext, NVSDK_NGX_Parameter* InParameters) final;
     bool Evaluate(ID3D11DeviceContext* DeviceContext, NVSDK_NGX_Parameter* InParameters) final;
     bool IsWithDx12() final { return true; }
+
+    // Whether the last evaluate gave the D3D12 feature a crop of this input starting at (0, 0), while the params
+    // keep the game's base. Finished Picture reads the shared copy, so it needs base 0 for these
+    bool SubrectCropped(SubrectSlot slot) const { return (_croppedSubrects & (1u << (uint32_t) slot)) != 0; }
     API Api() const override { return API::DX12; }
 
     std::optional<double> ReadUpscalerTime(void* deviceContextVoid) override

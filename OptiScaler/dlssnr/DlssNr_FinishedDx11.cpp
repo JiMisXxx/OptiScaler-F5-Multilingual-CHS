@@ -8,6 +8,7 @@
 #include <dlssnr/DlssNr_FinishedDx11Rules.h>
 #include <native/VkPresentBridge.h>
 #include <upscalers/IFeature_Dx11.h>
+#include <upscalers/IFeature_Dx11wDx12.h>
 #include <with_dx12/dx11_with_dx12.h>
 #include <with_dx12/with_dx12.h>
 
@@ -175,6 +176,20 @@ void OnEvaluate(ID3D11Device* device, ID3D11DeviceContext* context, NVSDK_NGX_Pa
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, &frame.depthBaseY);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, &frame.motionBaseX);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, &frame.motionBaseY);
+
+    // On the w/Dx12 path the shared depth and motion are crops that start at (0, 0), whatever base the game gave
+    if (feature->IsWithDx12())
+    {
+        if (auto* bridge = dynamic_cast<IFeature_Dx11wDx12*>(feature); bridge != nullptr)
+        {
+            if (bridge->SubrectCropped(SubrectSlot::Depth))
+                frame.depthBaseX = frame.depthBaseY = 0;
+
+            if (bridge->SubrectCropped(SubrectSlot::MV))
+                frame.motionBaseX = frame.motionBaseY = 0;
+        }
+    }
+
     params->Get(NVSDK_NGX_Parameter_MV_Scale_X, &frame.mvScaleX);
     params->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &frame.mvScaleY);
     frame.captureEpoch = state.frameCount;
