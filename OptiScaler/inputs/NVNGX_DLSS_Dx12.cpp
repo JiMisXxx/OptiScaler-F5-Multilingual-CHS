@@ -1283,6 +1283,13 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
         const bool countGiven = InParameters->Get("DLSSG.MultiFrameCount", &frameCount) == NVSDK_NGX_Result_Success;
         State::Instance().dlssgDetectedInterpolationCount = frameCount;
         State::Instance().dlssgLastEvaluateFrame = State::Instance().frameCount;
+
+        // Multi frame generation can evaluate once per generated frame, only the first one is a new game frame
+        uint32_t frameIndex = 1;
+        InParameters->Get("DLSSG.MultiFrameIndex", &frameIndex);
+
+        if (State::Instance().activeFgInput == FGInput::NvngxFG && frameIndex <= 1)
+            State::Instance().gameFrameRate.Present(Util::MillisecondsNow());
         State::Instance().dlssgLastEvaluateGenerates = !countGiven || frameCount > 0;
         ReflexHooks::setDlssgFrameCount(frameCount);
 

@@ -1840,6 +1840,8 @@ struct MenuCommon::RenderMenuContext
     double frameRate = 0.0;
     // Current Vulkan FG output rate, kept separate from the long-term history.
     double fgOutputFrameTimeMs = 0.0;
+    // The game's own frame time with the NvngxFG input, 0 when it isn't measured
+    double baseFrameTimeMs = 0.0;
     float menuResScale = 1.0f;
     float fpsScale = 1.0f;
     float averageFrameTime = 0.0f;
@@ -1898,6 +1900,9 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
         frameTime /= (double) (fg->GetInterpolatedFrameCount() + 1);
         frameRate = 1000.0 / frameTime;
     }
+
+    state.gameFrameRate.SetEnabled(state.activeFgInput == FGInput::NvngxFG);
+    ctx.baseFrameTimeMs = state.gameFrameRate.FrameTime(now);
 
     ctx.fgOutputFrameTimeMs = fgOutputPresentRate.FrameTime(now);
     if (ctx.fgOutputFrameTimeMs > 0.0)
@@ -2523,8 +2528,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 (fg != nullptr && fg->IsGenerating()) ? (" (" + std::string(fg->Name()) + ")") : std::string();
 
             const int fakeFramesCount = DlssgInterpolationCount(state);
+
+            // The NvngxFG input generates through the game's DLSSG frame count, not IsGenerating()
+            bool nvngxFgGenerating = false;
+
             auto formatFg = [&](std::string_view name, int maxFakeFrames)
             {
+                nvngxFgGenerating = fakeFramesCount > 0 && fakeFramesCount <= maxFakeFrames;
+
                 if (fakeFramesCount > maxFakeFrames)
                     return std::format(" ({} Doesn't support more than {}x)", name, maxFakeFrames);
 
@@ -2577,9 +2588,15 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                                      usesDx12CompatLayer ? " w/Dx12" : "");
             }
 
-            if (fg != nullptr && fg->IsGenerating())
+            // With the NvngxFG input the game's frames are measured, shown only while FG generates (also not when it
+            // is off or goes past what its replacement supports, then the shown rate is the game's own)
+            const bool nvngxBaseFps =
+                state.activeFgInput == FGInput::NvngxFG && nvngxFgGenerating && ctx.baseFrameTimeMs > 0.0;
+
+            if (nvngxBaseFps || (fg != nullptr && fg->IsGenerating()))
             {
-                const double baseFps = frameRate / (double) (fg->GetInterpolatedFrameCount() + 1);
+                const double baseFps =
+                    nvngxBaseFps ? 1000.0 / ctx.baseFrameTimeMs : frameRate / (double) (fg->GetInterpolatedFrameCount() + 1);
 
                 switch (overlayType)
                 {
