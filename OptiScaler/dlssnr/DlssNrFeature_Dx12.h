@@ -219,8 +219,10 @@ bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoc
 // one ReleaseFinishedIdle releases: the present-side Finished Picture passes keep it while this is recent.
 double UpscalerSeamUsedMs();
 // For a list of our own that NR may have recorded on and that is always reset before it records again (the Finished
-// Picture lists, Optical F5Low's producer): its recording ends at the GPU fence after this submit, not at the next
-// reset. Call right before the submit. A list left unused after a mode change otherwise stayed an open recording
+// Picture lists, Optical F5Low's producer): its recording ends at the GPU fence of its next submit, not at the next
+// reset. Call any time after NR recorded on it and before that submit. Contract: such a list is submitted exactly
+// once per reset; a second submit of the same recording would not be waited for, and a model parked meanwhile could
+// be freed while the GPU still runs it. A list left unused after a mode change otherwise stayed an open recording
 // forever, and every model parked after it (a weights switch, a placement change) waited for the long fallback timer
 // instead of a few frames: video memory over budget and low fps for many seconds.
 void MarkNrListSingleSubmit(ID3D12GraphicsCommandList* cmd);
