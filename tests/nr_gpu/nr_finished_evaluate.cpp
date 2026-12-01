@@ -4,7 +4,7 @@
 static bool paused = false;
 static unsigned captures = 0, preSrModels = 0, privateDlss = 0, cancels = 0;
 static void Expect(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
-enum class SwapchainInteropApi { None, Other };
+enum class SwapchainInteropApi { None, Dx11wDx12, VkwDx12 };
 enum class API { NotSelected, DX11, DX12, Vulkan };
 struct State
 {
@@ -60,8 +60,9 @@ int main() try
     Expect(preSrModels == 1 && privateDlss == 1, "Registered/FG-off deferred model path stopped running");
     beforeUpscale = false; Evaluate();
     Expect(privateDlss == 2, "Registered/FG-off deferred after seam stopped running");
-    // A D3D11 game's w/Dx12 bridge (a timing queue, D3D11 API, no frame generation): nothing at this seam and no refusal,
-    // its guides are taken at the D3D11 upscaler entry; with frame generation it is still refused
+    // A D3D11 game's w/Dx12 bridge (a timing queue, D3D11 API): nothing at this seam and no refusal, with and without
+    // OptiScaler's frame generation (Dx11wDx12SC): its guides are taken at the D3D11 upscaler entry and NR runs at the
+    // present (DLSS on 12 is on parity with native D3D12). Another bridge (VkwDx12) is still refused.
     timingQueue = reinterpret_cast<ID3D12CommandQueue*>(uintptr_t(3));
     State::Instance().api = API::DX11;
     for (unsigned mode : {1u, 2u})
@@ -72,8 +73,15 @@ int main() try
         Expect(captures == c && preSrModels == m && Late::says == s && cancels == x + 2,
                "D3D11 w/Dx12 seam ran NR or refused Finished Picture");
     }
-    State::Instance().swapchainInteropApi = SwapchainInteropApi::Other;
-    { const auto s = Late::says; Evaluate(); Expect(Late::says == s + 1, "D3D11 with frame generation not refused"); }
+    State::Instance().swapchainInteropApi = SwapchainInteropApi::Dx11wDx12;
+    {
+        const auto c = captures, m = preSrModels, s = Late::says;
+        Evaluate();
+        Expect(captures == c && preSrModels == m && Late::says == s,
+               "D3D11 with OptiScaler's frame generation ran NR at the seam or refused Finished Picture");
+    }
+    State::Instance().swapchainInteropApi = SwapchainInteropApi::VkwDx12;
+    { const auto s = Late::says; Evaluate(); Expect(Late::says == s + 1, "D3D11 under another bridge not refused"); }
     State::Instance().swapchainInteropApi = SwapchainInteropApi::None;
     State::Instance().api = API::Vulkan;
     { const auto s = Late::says; Evaluate(); Expect(Late::says == s + 1, "Vulkan w/Dx12 bridge not refused"); }
