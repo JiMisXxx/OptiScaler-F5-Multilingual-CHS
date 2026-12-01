@@ -1591,6 +1591,8 @@ static void printQuirks(flag_set<GameQuirk>& quirks)
 
     if (quirks & GameQuirk::HideFsr4)
         stringQuirks.push_back("Hide FSR 4 from the game's FFX version list");
+    if (quirks & GameQuirk::PadToMaxUpscaleSize)
+        stringQuirks.push_back("Keep DLSS/XeSS at the max FFX upscale size");
 
     state->detectedQuirks.append_range(stringQuirks);
     for (auto& stringQuirk : stringQuirks)
