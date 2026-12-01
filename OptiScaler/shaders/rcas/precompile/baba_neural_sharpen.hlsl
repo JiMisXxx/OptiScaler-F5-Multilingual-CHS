@@ -409,7 +409,22 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
     [unroll] for (int t = 0; t < 9; t++)
         taps[t] = TileAt(local + int2(t % 3 - 1, t / 3 - 1));
 
-    float rawResidual = Model == 0 ? RunNetA(taps) : RunNetB(taps);
+    // The network gives a small positive answer even on a flat patch (about +0.007 in its luma). Invisible on a
+    // display picture, but it lifts dark linear values (HDR input) by a visible factor. Its answer for a flat patch
+    // at the local mean is subtracted, so only the detail is sharpened.
+    float mean = 0.0;
+
+    [unroll] for (int m = 0; m < 9; m++)
+        mean += taps[m];
+
+    mean /= 9.0;
+
+    float flatTaps[9];
+
+    [unroll] for (int f = 0; f < 9; f++)
+        flatTaps[f] = mean;
+
+    float rawResidual = Model == 0 ? RunNetA(taps) - RunNetA(flatTaps) : RunNetB(taps) - RunNetB(flatTaps);
     float normalizedResidual = saturate(abs(rawResidual) * 2.63); // 2.63 ~ 1/0.38
 
     if (ViewMode == 2)

@@ -181,7 +181,14 @@ void ReferenceSdr(const std::vector<float>& in, int w, int h, const Constants& k
             for (int t = 0; t < 9; t++)
                 taps[t] = luma(x + t % 3 - 1, y + t / 3 - 1);
 
-            float raw = RunNetCpu(k.Model == 0 ? "A_" : "B_", taps);
+            // The shader subtracts the network's answer for a flat patch at the local mean
+            float mean = 0;
+            for (int t = 0; t < 9; t++)
+                mean += taps[t];
+            mean /= 9.0f;
+            const float flatTaps[9] = { mean, mean, mean, mean, mean, mean, mean, mean, mean };
+            const char* net = k.Model == 0 ? "A_" : "B_";
+            float raw = RunNetCpu(net, taps) - RunNetCpu(net, flatTaps);
             float nr = Saturate(std::abs(raw) * 2.63f);
 
             if (k.ViewMode == 2)
