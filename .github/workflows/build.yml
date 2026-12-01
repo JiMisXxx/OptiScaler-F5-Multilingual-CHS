@@ -10,6 +10,11 @@ on:
     - cron: '0 4 * * *' 
 
   workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build (empty: the highest release/X.Y.Z branch, the one new work goes into)'
+        required: false
+        default: ''
 #  push:
 #    branches: [ "master" ]
 #  pull_request:
@@ -24,6 +29,11 @@ env:
   # https://docs.github.com/actions/learn-github-actions/managing-complex-workflows#using-a-build-matrix
   BUILD_CONFIGURATION: Release
 
+  # f5low kit the nightly ships, pinned by its SHA-256 (the f5low-fg release asset, public). Repository variables
+  # NIGHTLY_F5LOW_KIT_URL / NIGHTLY_F5LOW_KIT_SHA256 override the pin; an empty URL packages without F5Low.
+  F5LOW_KIT_URL: ${{ vars.NIGHTLY_F5LOW_KIT_URL || 'https://github.com/janblade/f5low-fg/releases/download/v1.1.0.210/f5low-kit-1.1.0.210%2B411fa03.zip' }}
+  F5LOW_KIT_SHA256: ${{ vars.NIGHTLY_F5LOW_KIT_SHA256 || 'd382e42ab71d56b9bb9a23029e7e81e87073e6d8833e399c05c4dd98b3f76d86' }}
+
 permissions:
   contents: write
 
@@ -32,9 +42,31 @@ jobs:
     runs-on: windows-latest
 
     steps:
+    # New work lands in the current release/X.Y.Z branch; main only gets a release after it is published. The
+    # nightly builds that branch, so testers get what is staged, not the last release.
+    - name: Pick the branch to build
+      id: pick_branch
+      shell: pwsh
+      env:
+        WANTED: ${{ inputs.branch }}
+        REPO_URL: https://github.com/${{ github.repository }}
+      run: |
+        $branch = $env:WANTED
+        if (-not $branch) {
+            $heads = git ls-remote --heads $env:REPO_URL 'refs/heads/release/*' |
+                ForEach-Object { ($_ -split "`t")[1] -replace '^refs/heads/', '' } |
+                Where-Object { $_ -match '^release/\d+(\.\d+)+$' }
+            $branch = $heads | Sort-Object { [version]($_ -replace '^release/', '') } | Select-Object -Last 1
+            if (-not $branch) { $branch = 'main' }
+        }
+        if ($branch -notmatch '^[A-Za-z0-9._/-]+$') { throw "Not a branch name: $branch" }
+        Write-Output "Building $branch"
+        "branch=$branch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
     - uses: actions/checkout@v6
       with:
-        fetch-depth: 0            
+        ref: ${{ steps.pick_branch.outputs.branch }}
+        fetch-depth: 0
         submodules: 'true'
         
     - name: Check Existing Release
@@ -145,7 +177,27 @@ jobs:
       # Add additional options to the MSBuild command line here (like platform or verbosity level).
       # See https://docs.microsoft.com/visualstudio/msbuild/msbuild-command-line-reference
       run: msbuild /m /p:Configuration=${{env.BUILD_CONFIGURATION}} ${{env.SOLUTION_FILE_PATH}} /verbosity:minimal
-      
+
+    # Same host tests every PR runs (tests/host_tests.txt). Before anything is uploaded: a failing night keeps
+    # yesterday's nightly on the release.
+    - name: Host tests
+      shell: pwsh
+      run: |
+        ./tools/run_host_tests.ps1
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    - name: Fetch f5low kit
+      if: env.F5LOW_KIT_URL != ''
+      shell: pwsh
+      run: |
+        if ($env:F5LOW_KIT_URL -notmatch '^https://') { throw 'F5LOW_KIT_URL must be an https URL' }
+        if ($env:F5LOW_KIT_SHA256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'F5LOW_KIT_SHA256 must be a 64-digit SHA-256' }
+        $zip = Join-Path $env:RUNNER_TEMP 'f5low_kit.zip'
+        Invoke-WebRequest -Uri $env:F5LOW_KIT_URL -OutFile $zip
+        $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+        if ($hash -ne $env:F5LOW_KIT_SHA256.ToUpper()) { throw "f5low kit hash $hash, expected $($env:F5LOW_KIT_SHA256)" }
+        "F5LOW_KIT_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
     - name: Package via package_release.ps1
       # The Build step above already built both projects in OptiScaler.sln (OptiScaler and
       # dlssnr_forwarder), and the forwarder's own OutDir lands in the same shared x64\Release\a\
@@ -155,9 +207,14 @@ jobs:
       # build directory.
       shell: powershell
       run: |
-        # The nightly has no f5low kit (that comes from the f5low-fg release by hash, see
-        # package_release.yml), so it is packaged without F5Low instead of failing every night.
-        & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -NoF5Low
+        # With the pinned f5low kit (F5LOW_KIT_URL, checked again by package_release.ps1) the nightly carries F5Low
+        # like a release; without one it is packaged without F5Low.
+        if ($env:F5LOW_KIT_ZIP) {
+            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -F5LowKit $env:F5LOW_KIT_ZIP -F5LowKitSha256 $env:F5LOW_KIT_SHA256
+        }
+        else {
+            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -NoF5Low
+        }
         if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
       continue-on-error: false
 
@@ -211,6 +268,7 @@ jobs:
       shell: powershell
       run: |
         Write-Output "Fetching commits from the last 24 hours..."
+        $builtFrom = "Built from ``${{ steps.pick_branch.outputs.branch }}`` at $(git rev-parse --short HEAD)"
 
         # Get commit messages excluding .yml file commits
         $commits = git log --since="1 day ago" --pretty=format:"%h %s (%an)" --abbrev-commit --no-merges --first-parent
@@ -223,7 +281,7 @@ jobs:
 
           $ReleaseTag = "nightly"
           Write-Output "Updating existing release: $ReleaseTag"
-          gh release edit $ReleaseTag --notes "### Changes in the Last 24 Hours`n`nNo changes..."   
+          gh release edit $ReleaseTag --notes "$builtFrom`n`n### Changes in the Last 24 Hours`n`nNo changes..."
         }
         else {
           # Join commits into a newline-separated string
@@ -231,7 +289,7 @@ jobs:
           Write-Output "Commits: $formattedCommits`n"
   
           # Generate release notes
-          $releaseNotes = "### Changes in the Last 24 Hours`n`n$formattedCommits"
+          $releaseNotes = "$builtFrom`n`n### Changes in the Last 24 Hours`n`n$formattedCommits"
           
           $ReleaseTag = "nightly"
           Write-Output "Updating existing release: $ReleaseTag"
