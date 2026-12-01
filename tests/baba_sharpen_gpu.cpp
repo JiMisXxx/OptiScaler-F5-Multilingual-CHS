@@ -48,7 +48,6 @@ struct Constants
     int DisplaySizeMV;
     int Debug;
     float MotionSharpness;
-    float MotionTextureScale;
     float MvScaleX;
     float MvScaleY;
     float MotionThreshold;
@@ -59,7 +58,7 @@ struct Constants
     int MotionHeight;
     int HdrInput;
     int Padding0;
-    float pad[12];
+    float pad[13];
 };
 static_assert(sizeof(Constants) % 16 == 0);
 
@@ -369,7 +368,6 @@ Constants Base(int w, int h)
     k.DisplayWidth = k.MotionWidth = w;
     k.DisplayHeight = k.MotionHeight = h;
     k.DisplaySizeMV = 1;
-    k.MotionTextureScale = 1.0f;
     k.MvScaleX = k.MvScaleY = 1.0f;
     k.MotionScaleLimit = 10.0f;
     return k;

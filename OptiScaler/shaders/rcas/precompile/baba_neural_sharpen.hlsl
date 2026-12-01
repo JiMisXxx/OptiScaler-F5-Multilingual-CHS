@@ -35,7 +35,6 @@ cbuffer Params : register(b0)
     int Debug; // MAS debug tint
 
     float MotionSharpness;
-    float MotionTextureScale;
     float MvScaleX;
     float MvScaleY;
 
@@ -305,7 +304,7 @@ float ComputeAdaptiveSharpness(int2 p)
 
     if (DynamicSharpenEnabled > 0)
     {
-        int2 mp = DisplaySizeMV > 0 ? p : int2((float2(p) + 0.5) * MotionTextureScale);
+        int2 mp = DisplaySizeMV > 0 ? p : int2((float2(p) + 0.5) * (float2(MotionWidth, MotionHeight) / float2(DisplayWidth, DisplayHeight)));
         mp = clamp(mp, int2(0, 0), int2(MotionWidth - 1, MotionHeight - 1));
         float2 mv = Motion.Load(int3(mp, 0)).rg;
 
