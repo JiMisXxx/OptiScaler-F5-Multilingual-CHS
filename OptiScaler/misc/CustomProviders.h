@@ -371,7 +371,7 @@ inline CustomOptional<Upscaler, SoftDefault>& UpscalerSetting(API api)
 }
 
 // Upscalers a custom name runs as on the API, the native one first (DX11 FFX only through DX12, Vulkan also through
-// it). A DLSS runtime is one for the APIs it exports CreateFeature for: on DX11 natively when it has the DX11 export,
+// it; DX11 DLSS through DX12 comes before the native export). A DLSS runtime is one for the APIs it exports CreateFeature for: on DX11 natively when it has the DX11 export,
 // through DX12 when it has the DX12 one.
 inline std::vector<Upscaler> Upscalers(const std::string& name, API api)
 {
@@ -389,9 +389,11 @@ inline std::vector<Upscaler> Upscalers(const std::string& name, API api)
 
     if (api == API::DX11)
     {
-        add(Upscaler::DLSS, Kind::Dlss, dx11Dlss);
+        // The first one is what a custom name resolves to: DLSS through DX12 stays ahead of the native DX11 DLSS
+        // (the only D3D11 route with Neural Rendering), the native one is picked in the menu
         add(Upscaler::FFX_on12, Kind::Ffx);
         add(Upscaler::DLSS_on12, Kind::Dlss, dx12Dlss);
+        add(Upscaler::DLSS, Kind::Dlss, dx11Dlss);
     }
     else if (api == API::Vulkan)
     {
