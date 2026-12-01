@@ -57,10 +57,12 @@ bool XeLL::init(IUnknown* pDevice)
         return false;
     }
 
-    // Match the ReShade layer used by Streamline and the frame-generation queues.
+    // XeLL only times frames and draws nothing ReShade has to see: its context is made on the real device behind
+    // ReShade's proxy in every load order. With ReShade loaded by OptiScaler, a context on ReShade's proxy device
+    // crashed in D3D12 on the game's first Reflex markers after a resize (FF7 Rebirth, reading address -1 in D3D12Core
+    // from xellAddMarkerData).
     Microsoft::WRL::ComPtr<IUnknown> originalDevice;
-    if (!ReShadeLoadedAfterOpti())
-        originalDevice.Attach(Util::GetReShadeOriginal(pDevice));
+    originalDevice.Attach(Util::GetReShadeOriginal(pDevice));
 
     auto device = originalDevice != nullptr ? originalDevice.Get() : pDevice;
 
