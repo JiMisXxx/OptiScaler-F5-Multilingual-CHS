@@ -327,22 +327,29 @@ class State
 
     // The game's DLSSG frame count from its DLSSG evaluates. It stops calling them in menus and loading screens,
     // so the count expires instead of staying at the last value
-    // Time based: a game below 2 FPS reads as FG off
+    // Time based: a game below 2 FPS reads as FG off. For menu, status and display only
     int DlssgDetectedInterpolationCount() const
     {
-        return std::chrono::steady_clock::now() - _dlssgDetectedTime < std::chrono::milliseconds(500)
-                   ? _dlssgDetectedCount
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto last = _dlssgDetectedTime.load(std::memory_order_relaxed);
+        return std::chrono::steady_clock::duration(now - last) < std::chrono::milliseconds(500)
+                   ? _dlssgDetectedCount.load(std::memory_order_relaxed)
                    : 0;
     }
 
+    // The last count the game's DLSSG reported, until it reports 0 (FG off or released). Does not expire in menus and
+    // loading screens: for decisions like the low latency output, which must not flip every time the game pauses
+    int DlssgLastInterpolationCount() const { return _dlssgDetectedCount.load(std::memory_order_relaxed); }
+
     void SetDlssgDetectedInterpolationCount(int count)
     {
-        _dlssgDetectedCount = count;
-        _dlssgDetectedTime = std::chrono::steady_clock::now();
+        _dlssgDetectedCount.store(count, std::memory_order_relaxed);
+        _dlssgDetectedTime.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                 std::memory_order_relaxed);
     }
 
-    int _dlssgDetectedCount = 0;
-    std::chrono::steady_clock::time_point _dlssgDetectedTime {};
+    std::atomic<int> _dlssgDetectedCount = 0;
+    std::atomic<int64_t> _dlssgDetectedTime = 0; // steady_clock ticks
 
     // The game's own frames with the FG input NvngxFG, counted at its DLSSG evaluate (the output's presents are the
     // generated rate, so the base rate can't come from them). Enabled by the menu only while that input is active.
