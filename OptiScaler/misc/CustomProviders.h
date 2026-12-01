@@ -371,8 +371,8 @@ inline CustomOptional<Upscaler, SoftDefault>& UpscalerSetting(API api)
 }
 
 // Upscalers a custom name runs as on the API, the native one first (DX11 FFX only through DX12, Vulkan also through
-// it; DX11 DLSS through DX12 comes before the native export). A DLSS runtime is one for the APIs it exports CreateFeature for: on DX11 natively when it has the DX11 export,
-// through DX12 when it has the DX12 one.
+// it; DX11 DLSS through DX12 comes before the native export). A DLSS runtime is one for the APIs it exports
+// CreateFeature for: on DX11 natively when it has the DX11 export, through DX12 when it has the DX12 one.
 inline std::vector<Upscaler> Upscalers(const std::string& name, API api)
 {
     std::vector<Upscaler> upscalers;

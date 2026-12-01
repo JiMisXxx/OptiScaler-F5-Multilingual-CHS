@@ -297,9 +297,8 @@ lloutput::OutputPlan InputCommon::plan_output(API api, IUnknown* pDevice)
     in.frameCapOnly = Config::Instance()->FramerateFrameCapOnly.value_or_default();
     // Another XeFG behind the game's DLSS-G (DLSS Enabler's) knows its frames and paces with XeLL: not multi frame for
     // the plan, taking XeLL away under it hangs the GPU
-    in.multiFrame =
-        (state.DlssgLastInterpolationCount() > 1 || state.dlssgLastSetMode == sl::DLSSGMode::eDynamic) &&
-        !xefg_sends_markers();
+    in.multiFrame = (state.DlssgLastInterpolationCount() > 1 || state.dlssgLastSetMode == sl::DLSSGMode::eDynamic) &&
+                    !xefg_sends_markers();
     in.inputFeedsXell = incompatibility(activeInput.load(), LowLatencyMode::XeLL) == nullptr;
     return lloutput::PlanOutput(in);
 }
