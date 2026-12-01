@@ -1004,8 +1004,9 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
         return;
     }
     // Each finished-picture slot resets its list before recording again. It may remain in the pool unused
-    // after a mode change, so Superior can retire this recording after the GPU fence without waiting for that reset.
-    SuperiorRun::MarkSingleSubmit(cmd);
+    // after a mode change, so NR and Superior retire this recording after the GPU fence without waiting for that reset
+    // (NR's own tracker too: models parked later otherwise waited for the fallback timer).
+    MarkNrListSingleSubmit(cmd);
     ID3D12CommandList* lists[] = { cmd };
     queue->ExecuteCommandLists(1, lists);
     slot.done = slot.ready + 1;
@@ -1466,6 +1467,8 @@ bool ApplyFinishedGameGuides(ID3D12CommandQueue* queue, ID3D12GraphicsCommandLis
                                                colorSpace, pictureState, epoch, false, &game);
     if (!ran)
         NativeInputSkipped();
+    // Only ever our own lists (the producer, the guide runner), reset before they record again
+    MarkNrListSingleSubmit(cmd);
     return ran;
 }
 
@@ -1479,6 +1482,8 @@ bool ApplyNativeInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd,
                                                colorSpace, pictureState, epoch, false);
     if (!ran)
         NativeInputSkipped();
+    // Only ever our own lists (the producer, the guide runner), reset before they record again
+    MarkNrListSingleSubmit(cmd);
     return ran;
 }
 
@@ -1491,5 +1496,7 @@ bool ApplyVirtualUpscalerInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandL
                                                colorSpace, pictureState, epoch, true);
     if (!ran)
         NativeInputSkipped();
+    // Only ever our own lists (the producer, the guide runner), reset before they record again
+    MarkNrListSingleSubmit(cmd);
     return ran;
 }

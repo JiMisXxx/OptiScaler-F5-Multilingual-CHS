@@ -218,6 +218,12 @@ bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoc
 // Util::MillisecondsNow() when NR last ran at the game's upscaler call (before or after SR), 0 never. That pass is the
 // one ReleaseFinishedIdle releases: the present-side Finished Picture passes keep it while this is recent.
 double UpscalerSeamUsedMs();
+// For a list of our own that NR may have recorded on and that is always reset before it records again (the Finished
+// Picture lists, Optical F5Low's producer): its recording ends at the GPU fence after this submit, not at the next
+// reset. Call right before the submit. A list left unused after a mode change otherwise stayed an open recording
+// forever, and every model parked after it (a weights switch, a placement change) waited for the long fallback timer
+// instead of a few frames: video memory over budget and low fps for many seconds.
+void MarkNrListSingleSubmit(ID3D12GraphicsCommandList* cmd);
 // A native-input frame went by without NR (NR off, a mode without NR, the virtual upscaler's own pass): the next NR frame
 // starts its history over instead of blending with the picture from before the gap. The two entries above do this
 // themselves for a frame they did not run on.

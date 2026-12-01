@@ -8414,6 +8414,16 @@ void Shutdown()
 
 double UpscalerSeamUsedMs() { return g_seamUsedMs.load(std::memory_order_relaxed); }
 
+void MarkNrListSingleSubmit(ID3D12GraphicsCommandList* cmd)
+{
+    if (cmd == nullptr)
+        return;
+
+    std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
+    NrLifetime().MarkSingleSubmit(cmd);
+    SuperiorRun::MarkSingleSubmit(cmd);
+}
+
 bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoch)
 {
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
@@ -8436,6 +8446,8 @@ bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoc
         g_compose.reset();
     }
 
+    // The guide runner's own list, reset before it records again
+    MarkNrListSingleSubmit(cmd);
     return holds;
 }
 } // namespace DlssNr
