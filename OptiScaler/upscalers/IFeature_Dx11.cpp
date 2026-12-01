@@ -120,10 +120,13 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
     ComPtr<ID3D11RenderTargetView> restoreRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11RenderTargetView* rawRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ComPtr<ID3D11DepthStencilView> restoreDSV = nullptr;
+    ComPtr<ID3D11ComputeShader> restoreCS = nullptr;
     const UINT uavCount = Device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1
                               ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
 
     // backup compute shader resources
+    InDeviceContext->CSGetShader(restoreCS.GetAddressOf(), nullptr, nullptr);
+
     for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
     {
         InDeviceContext->CSGetShaderResources(i, 1, restoreSRVs[i].GetAddressOf());
@@ -506,6 +509,9 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
                 Imgui = std::make_unique<Menu_Dx11>(GetForegroundWindow(), Device);
         }
     }
+
+    // The copy and the passes change the compute shader
+    InDeviceContext->CSSetShader(restoreCS.Get(), nullptr, 0);
 
     // Restore null bindings too, but batch the API calls rather than adding hundreds of
     // per-slot calls to the ordinary D3D11 path.
