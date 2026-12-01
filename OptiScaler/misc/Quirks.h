@@ -70,6 +70,9 @@ enum class GameQuirk : uint64_t
 
     // Local Streamline Finished Picture handoff.
     Kcd2NrBeforeFg,
+
+    PadToMaxUpscaleSize, // FFX inputs: DLSS/XeSS stay at the max upscale size, padded inputs instead of a recreation
+                         // for every upscaleSize change (Split Fiction)
     // Don't forget to add the new entry to printQuirks
     _
 };
@@ -684,6 +687,10 @@ static const QuirkEntry quirkTable[] = {
     // DOOM: The Dark Ages
     // Disabled Dxgi spoofing to avoid crash on boot, D3D12 for FSR 4 w/dx12
     QUIRK_ENTRY("doomthedarkages.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::ForceCreateD3D12Device),
+
+    // Split Fiction
+    // Changes FFX upscaleSize with the split screen, recreating DLSS/XeSS for each change stutters
+    QUIRK_ENTRY("splitfiction.exe", GameQuirk::PadToMaxUpscaleSize),
 
 };
 
