@@ -690,7 +690,8 @@ static const QuirkEntry quirkTable[] = {
 
     // Split Fiction
     // Changes FFX upscaleSize with the split screen, recreating DLSS/XeSS for each change stutters
-    QUIRK_ENTRY("splitfiction.exe", GameQuirk::PadToMaxUpscaleSize),
+    // Dxgi spoofing disabled
+    QUIRK_ENTRY("splitfiction.exe", GameQuirk::PadToMaxUpscaleSize, GameQuirk::DisableDxgiSpoofing),
 
 };
 
