@@ -5678,9 +5678,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     // Read the exposure scan's candidates on the pass's own command list, once a frame, with what is known about the
     // frame's brightness for its recording: Automatic's raw reading (Automatic only) and the game's exposure (read on
-    // Game exposure, paired on Automatic while scanning). The first view of a multi-monitor frame only.
+    // Game exposure, paired on Automatic while scanning). The first view of a multi-monitor frame only. Not on a
+    // finished picture (NoteFinishedPicture): Tick then only lets go of what the scan holds, without recording a copy.
     if (!g_viewSecondary)
     {
+        DlssNr::ExposureScan::NoteFinishedPicture(frame.FinishedPicture);
         DlssNr::ExposureScan::FrameExposure scanFrame;
         scanFrame.handed = (ID3D12Resource*) frame.ExposureTexture;
         scanFrame.meter = whitePointSource == 3 ? g_nr.autoExposureRawValue : 0.0f;
