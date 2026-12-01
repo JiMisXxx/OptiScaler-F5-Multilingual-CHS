@@ -480,6 +480,8 @@ void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3
         HRESULT factoryResult = E_FAIL;
         {
             DxgiProxy::ScopedFactoryCreation factoryCreation {};
+            // DXVK's dxgi creates a Vulkan instance, which must not be taken for the game's
+            ScopedCreatingD3DDevice creatingFactory {};
             factoryResult = DxgiProxy::CreateDxgiFactory_()(__uuidof(factory), (IDXGIFactory**) factory.GetAddressOf());
         }
 

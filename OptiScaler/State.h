@@ -748,6 +748,19 @@ class ScopedSkipVulkanHooks
     static bool Active() { return depth > 0; }
 };
 
+// Per thread, set while vkCreateInstance runs: layers (the Steam overlay) load dlls from inside it
+class ScopedCreatingVulkanInstance
+{
+  private:
+    inline static thread_local int depth = 0;
+
+  public:
+    ScopedCreatingVulkanInstance() { ++depth; }
+    ~ScopedCreatingVulkanInstance() { --depth; }
+
+    static bool Active() { return depth > 0; }
+};
+
 class ScopedVulkanCreatingSC
 {
   private:

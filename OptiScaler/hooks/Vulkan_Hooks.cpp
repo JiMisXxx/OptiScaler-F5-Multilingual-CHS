@@ -766,6 +766,7 @@ static VkResult hkvkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, cons
     VkResult result;
     {
         ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+        ScopedCreatingVulkanInstance creatingInstance {};
         result = o_vkCreateInstance(&localCreateInfo, pAllocator, pInstance);
     }
 
