@@ -67,6 +67,7 @@ enum class GameQuirk : uint64_t
     CreateSLOnThe2ndDevice,
     Kcd2DlssgHdr10,
     REFrameworkCompat, // misc/REFrameworkCompat.h, resolved with [Hotfix] REFrameworkCompat
+    HideFsr4,          // FFX inputs: game's options menu breaks when every upscaler it knows is available (BeamNG)
 
     // Local Streamline Finished Picture handoff.
     Kcd2NrBeforeFg,
@@ -380,7 +381,10 @@ static const QuirkEntry quirkTable[] = {
 
     // BeamNG.drive
     // Spoofing not required for DLSS inputs for both Dx12 and Vk, Auto Exposure required for XeSS
-    QUIRK_ENTRY("beamng.drive.x64.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::ForceAutoExposure),
+    // FSR 4 is hidden from the game's FFX version list, it stays selectable in the OptiScaler menu. The game's options
+    // menu errors out when every upscaler it knows is available
+    QUIRK_ENTRY("beamng.drive.x64.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::ForceAutoExposure,
+                GameQuirk::HideFsr4),
 
     // Gears of War: E-Day
     // Fixes FSR-FG output freeze on boot

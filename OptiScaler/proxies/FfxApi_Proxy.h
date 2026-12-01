@@ -1591,6 +1591,61 @@ class FfxApiProxy
         return D3D12_QuerySdk(context, desc);
     }
 
+    // The upscaler version list for a game that breaks when it knows every upscaler (GameQuirk::HideFsr4): the
+    // versions of FSR 4 and newer are left out. Same contract as FFX, a non-zero count is the capacity of the arrays.
+    template <typename QueryFn>
+    static ffxReturnCode_t QueryUpscalerVersionsWithoutFsr4(ffxQueryDescGetVersions* desc, QueryFn query)
+    {
+        if (desc->outputCount == nullptr)
+            return FFX_API_RETURN_ERROR_PARAMETER;
+
+        ffxQueryDescGetVersions fullQuery = *desc;
+        uint64_t fullCount = 0;
+        fullQuery.outputCount = &fullCount;
+        fullQuery.versionIds = nullptr;
+        fullQuery.versionNames = nullptr;
+
+        if (auto result = query(&fullQuery.header); result != FFX_API_RETURN_OK)
+            return result;
+
+        std::vector<uint64_t> ids(fullCount);
+        std::vector<const char*> names(fullCount);
+        fullQuery.versionIds = ids.data();
+        fullQuery.versionNames = names.data();
+
+        if (auto result = query(&fullQuery.header); result != FFX_API_RETURN_OK)
+            return result;
+
+        auto capacity = *desc->outputCount;
+        uint64_t count = 0;
+
+        for (size_t i = 0; i < fullCount && i < ids.size(); i++)
+        {
+            if (names[i] != nullptr && std::atoi(names[i]) >= 4)
+            {
+                LOG_DEBUG("Hiding upscaler version {} from the game", names[i]);
+                continue;
+            }
+
+            if (capacity != 0)
+            {
+                if (count >= capacity)
+                    break;
+
+                if (desc->versionIds != nullptr)
+                    desc->versionIds[count] = ids[i];
+
+                if (desc->versionNames != nullptr)
+                    desc->versionNames[count] = names[i];
+            }
+
+            count++;
+        }
+
+        *desc->outputCount = count;
+        return FFX_API_RETURN_OK;
+    }
+
     // Versions of the FFX SDK frame generation, the driver's ML FG is given to the SDK through AmdExtFfxApi.
     // A custom module is asked for its own instead.
     static ffxReturnCode_t D3D12_QueryFgVersions(void* device, std::vector<uint64_t>& ids,
