@@ -5350,9 +5350,12 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                     config->FSRFGEnableWatermark = fgwm;
                     Util::SetFlagEnvVar(L"MLFI-WATERMARK", fgwm);
 
-                    // The driver reads the variable on context creation
+                    // The driver reads the variable on context creation, the swapchain context too
                     if (config->IsFGEnabled())
+                    {
                         state.fgChanged = true;
+                        state.scChanged = true;
+                    }
                 }
             }
 
@@ -6696,9 +6699,12 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                         config->FSRFGEnableWatermark = fgwm;
                         Util::SetFlagEnvVar(L"MLFI-WATERMARK", fgwm);
 
-                        // The driver reads the variable on context creation
+                        // The driver reads the variable on context creation, the swapchain context too
                         if (config->IsFGEnabled())
+                        {
                             state.fgChanged = true;
+                            state.scChanged = true;
+                        }
                     }
                 }
             }
