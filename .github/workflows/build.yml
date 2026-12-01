@@ -10,6 +10,11 @@ on:
     - cron: '0 4 * * *' 
 
   workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build (empty: the highest release/X.Y.Z branch, the one new work goes into)'
+        required: false
+        default: ''
 #  push:
 #    branches: [ "master" ]
 #  pull_request:
@@ -24,6 +29,11 @@ env:
   # https://docs.github.com/actions/learn-github-actions/managing-complex-workflows#using-a-build-matrix
   BUILD_CONFIGURATION: Release
 
+  # f5low kit the nightly ships, pinned by its SHA-256 (the f5low-fg release asset, public). Repository variables
+  # NIGHTLY_F5LOW_KIT_URL / NIGHTLY_F5LOW_KIT_SHA256 override the pin; an empty URL packages without F5Low.
+  F5LOW_KIT_URL: ${{ vars.NIGHTLY_F5LOW_KIT_URL || 'https://github.com/janblade/f5low-fg/releases/download/v1.1.0.210/f5low-kit-1.1.0.210%2B411fa03.zip' }}
+  F5LOW_KIT_SHA256: ${{ vars.NIGHTLY_F5LOW_KIT_SHA256 || 'd382e42ab71d56b9bb9a23029e7e81e87073e6d8833e399c05c4dd98b3f76d86' }}
+
 permissions:
   contents: write
 
@@ -32,52 +42,33 @@ jobs:
     runs-on: windows-latest
 
     steps:
+    # New work lands in the current release/X.Y.Z branch; main only gets a release after it is published. The
+    # nightly builds that branch, so testers get what is staged, not the last release.
+    - name: Pick the branch to build
+      id: pick_branch
+      shell: pwsh
+      env:
+        WANTED: ${{ inputs.branch }}
+        REPO_URL: https://github.com/${{ github.repository }}
+      run: |
+        $branch = $env:WANTED
+        if (-not $branch) {
+            $heads = git ls-remote --heads $env:REPO_URL 'refs/heads/release/*' |
+                ForEach-Object { ($_ -split "`t")[1] -replace '^refs/heads/', '' } |
+                Where-Object { $_ -match '^release/\d+(\.\d+)+$' }
+            $branch = $heads | Sort-Object { [version]($_ -replace '^release/', '') } | Select-Object -Last 1
+            if (-not $branch) { $branch = 'main' }
+        }
+        if ($branch -notmatch '^[A-Za-z0-9._/-]+$') { throw "Not a branch name: $branch" }
+        Write-Output "Building $branch"
+        "branch=$branch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
     - uses: actions/checkout@v6
       with:
-        fetch-depth: 0            
+        ref: ${{ steps.pick_branch.outputs.branch }}
+        fetch-depth: 0
         submodules: 'true'
         
-    - name: Check Existing Release
-      id: check_release
-      uses: actions/github-script@v8
-      with:
-        script: |
-          const releaseTag = "nightly";
-          try {
-            const release = await github.rest.repos.getReleaseByTag({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag: releaseTag,
-            });
-            core.setOutput("release_exists", true);
-            core.setOutput("release_id", release.data.id);
-            core.setOutput("upload_url", release.data.upload_url);
-          } catch (error) {
-            if (error.status === 404) {
-              core.setOutput("release_exists", false);
-            } else {
-              throw error;
-            }
-          }
-
-    - name: Create Nightly Release (if not exists)
-      id: create_release
-      if: steps.check_release.outputs.release_exists == 'false'
-      uses: actions/github-script@v8
-      with:
-        script: |
-          const release = await github.rest.repos.createRelease({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            tag_name: "nightly",
-            name: "Nightly Builds",
-            body: "This is an automated nightly build release.",
-            draft: false,
-            prerelease: true,
-          });
-          core.setOutput("release_id", release.data.id);
-          core.setOutput("upload_url", release.data.upload_url);
-       
     - name: Extract OptiScaler Version
       id: get_version
       working-directory: ${{ github.workspace }}
@@ -145,7 +136,27 @@ jobs:
       # Add additional options to the MSBuild command line here (like platform or verbosity level).
       # See https://docs.microsoft.com/visualstudio/msbuild/msbuild-command-line-reference
       run: msbuild /m /p:Configuration=${{env.BUILD_CONFIGURATION}} ${{env.SOLUTION_FILE_PATH}} /verbosity:minimal
-      
+
+    # Same host tests every PR runs (tests/host_tests.txt). Before anything is uploaded: a failing night keeps
+    # yesterday's nightly on the release.
+    - name: Host tests
+      shell: pwsh
+      run: |
+        ./tools/run_host_tests.ps1
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    - name: Fetch f5low kit
+      if: env.F5LOW_KIT_URL != ''
+      shell: pwsh
+      run: |
+        if ($env:F5LOW_KIT_URL -notmatch '^https://') { throw 'F5LOW_KIT_URL must be an https URL' }
+        if ($env:F5LOW_KIT_SHA256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'F5LOW_KIT_SHA256 must be a 64-digit SHA-256' }
+        $zip = Join-Path $env:RUNNER_TEMP 'f5low_kit.zip'
+        Invoke-WebRequest -Uri $env:F5LOW_KIT_URL -OutFile $zip
+        $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+        if ($hash -ne $env:F5LOW_KIT_SHA256.ToUpper()) { throw "f5low kit hash $hash, expected $($env:F5LOW_KIT_SHA256)" }
+        "F5LOW_KIT_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
     - name: Package via package_release.ps1
       # The Build step above already built both projects in OptiScaler.sln (OptiScaler and
       # dlssnr_forwarder), and the forwarder's own OutDir lands in the same shared x64\Release\a\
@@ -155,9 +166,14 @@ jobs:
       # build directory.
       shell: powershell
       run: |
-        # The nightly has no f5low kit (that comes from the f5low-fg release by hash, see
-        # package_release.yml), so it is packaged without F5Low instead of failing every night.
-        & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -NoF5Low
+        # With the pinned f5low kit (F5LOW_KIT_URL, checked again by package_release.ps1) the nightly carries F5Low
+        # like a release; without one it is packaged without F5Low.
+        if ($env:F5LOW_KIT_ZIP) {
+            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -F5LowKit $env:F5LOW_KIT_ZIP -F5LowKitSha256 $env:F5LOW_KIT_SHA256
+        }
+        else {
+            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -NoF5Low
+        }
         if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
       continue-on-error: false
 
@@ -169,40 +185,34 @@ jobs:
         archive: false
         if-no-files-found: error
 
-    - name: Remove Previous Artifacts
-      # Restored: upstream disabled this (186c667a, "Keep artifacts from the previous days in
-      # the nightly release"), which on this fork meant 18 builds and 966.7 MB accumulating
-      # with zero downloads across any of them. Runs before the new asset uploads below, since
-      # it deletes every existing asset on the release -- after the new upload would delete the
-      # thing just uploaded too.
-      if: steps.check_release.outputs.release_exists == 'true'
-      uses: actions/github-script@v8
-      with:
-        script: |
-          const releaseId = ${{ steps.check_release.outputs.release_id }};
-          const assets = await github.rest.repos.listReleaseAssets({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            release_id: releaseId,
-          });
-
-          for (const asset of assets.data) {
-            await github.rest.repos.deleteReleaseAsset({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              asset_id: asset.id,
-            });
-            console.log(`Deleted asset: ${asset.name}`);
-          }
-
-    - name: Upload Artifact to Release
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: nightly
-        files: ${{ github.workspace }}/release/*.zip
+    # The nightly release is made again every night on the commit just built: the "nightly" tag and the release's
+    # source downloads match the zip, and the release sorts first on the Releases page (GitHub sorts by creation;
+    # the one release made in 2026-09 was sitting below all later versions with its tag on a 2026-09 commit). It
+    # stays a pre-release, so the stable release keeps "Latest". The download link .../releases/download/nightly/<zip>
+    # does not change.
+    - name: Publish the nightly release
+      shell: pwsh
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-            
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        $sha = git rev-parse HEAD
+        $zips = @(Get-ChildItem "${{ github.workspace }}/release/*.zip")
+        if ($zips.Count -eq 0) { throw 'No zip to publish' }
+
+        gh release view nightly *> $null
+        if ($LASTEXITCODE -eq 0) {
+            gh release delete nightly --cleanup-tag --yes
+            if ($LASTEXITCODE -ne 0) { throw 'Could not delete the old nightly release' }
+        }
+        else {
+            # A tag without its release (a run that failed between the two calls)
+            git push origin :refs/tags/nightly 2>$null
+        }
+        $global:LASTEXITCODE = 0
+
+        gh release create nightly $zips.FullName --target $sha --prerelease --title "Nightly Builds" --notes "Nightly build, notes follow."
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the nightly release' }
+
     - name: Get Commit Messages From Last Day and Update the Release
       id: commit_messages
       working-directory: ${{ github.workspace }}
@@ -211,11 +221,29 @@ jobs:
       shell: powershell
       run: |
         Write-Output "Fetching commits from the last 24 hours..."
+        $builtFrom = "Built from ``${{ steps.pick_branch.outputs.branch }}`` at $(git rev-parse --short HEAD)"
 
         # Get commit messages excluding .yml file commits
-        $commits = git log --since="1 day ago" --pretty=format:"%h %s (%an)" --abbrev-commit --no-merges --first-parent
+        # Work reaches the release branch as merged PRs: list the branch's own first-parent commits (merges included;
+        # with --no-merges as well nothing was left) and show a PR merge as "#N <PR title> (author)".
+        $us = [string][char]0x1f
+        $rs = [string][char]0x1e
+        $raw = (git log --since="1 day ago" --first-parent --pretty=format:"%h$us%s$us%b$us%an$rs") -join "`n"
+        $commits = @()
+        foreach ($record in ($raw -split $rs)) {
+            $fields = $record.Trim() -split $us
+            if ($fields.Count -lt 4 -or -not $fields[0]) { continue }
+            $subject = $fields[1]
+            if ($subject -match '^Merge pull request #(\d+) from ([^/]+)/') {
+                $title = ($fields[2] -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+                if (-not $title) { $title = $subject }
+                $commits += "#$($Matches[1]) $($title.Trim()) ($($Matches[2]))"
+            }
+            elseif ($subject -notmatch '^Merge ') {
+                $commits += "$($fields[0]) $subject ($($fields[3].Trim()))"
+            }
+        }
         
-        $commits = $commits -split "`n"
 
         # If no commits are found, cancel the workflow
         if (-not $commits) {          
@@ -223,7 +251,7 @@ jobs:
 
           $ReleaseTag = "nightly"
           Write-Output "Updating existing release: $ReleaseTag"
-          gh release edit $ReleaseTag --notes "### Changes in the Last 24 Hours`n`nNo changes..."   
+          gh release edit $ReleaseTag --notes "$builtFrom`n`n### Changes in the Last 24 Hours`n`nNo changes..."
         }
         else {
           # Join commits into a newline-separated string
@@ -231,7 +259,7 @@ jobs:
           Write-Output "Commits: $formattedCommits`n"
   
           # Generate release notes
-          $releaseNotes = "### Changes in the Last 24 Hours`n`n$formattedCommits"
+          $releaseNotes = "$builtFrom`n`n### Changes in the Last 24 Hours`n`n$formattedCommits"
           
           $ReleaseTag = "nightly"
           Write-Output "Updating existing release: $ReleaseTag"
