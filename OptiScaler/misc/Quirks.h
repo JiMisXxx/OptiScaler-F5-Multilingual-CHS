@@ -514,9 +514,9 @@ static const QuirkEntry quirkTable[] = {
 
     // CONTROL Resonant
     // SL spoof enough to unlock everything DLSS, SimulateWaitableObject required to avoid a freeze with DLSSG inputs
-    // Preserving the FG swapchain crashes the DLSSG inputs
-    QUIRK_ENTRY("controlresonant.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::DoNotPreserveFGSwapChain,
-                GameQuirk::SimulateWaitableObject),
+    // The FG swapchain is preserved again (the old default was meant for DLSSG inputs); should fix XeFG crashes on
+    // Intel
+    QUIRK_ENTRY("controlresonant.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::SimulateWaitableObject),
 
     // SL spoof enough to unlock everything DLSS/No spoof needed for DLSS inputs
     //
