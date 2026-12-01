@@ -273,6 +273,8 @@ class DECLSPEC_UUID("6d0a3c0e-4c6b-4a5e-9d3f-0c5d1f6f1b77") FlipMeterSwapChain f
     UINT _setBusy[2] {};             // Queued frames per set
     UINT64 _setReleased[2] {};       // _presenterCopies fence value the presenter's copies of a set are done at
     bool _stopPresenter = false;
+    bool _presenterExited = false; // Under _presenterMutex, set by the presenter as it leaves
+    bool _presenterStuck = false;  // Stop timed out, the thread was detached and everything it uses is leaked
     std::atomic<HRESULT> _lastResult = S_OK;
     HANDLE _timer = nullptr;      // High resolution, for the presenter's waits
     HANDLE _readyEvent = nullptr; // Presenter's wait for a frame's copies

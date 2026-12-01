@@ -22,6 +22,7 @@ constexpr UINT64 MeteringCheckInterval = 30;
 // Waits on the GPU and on the presenter thread have an end, a stuck driver or device must not hang the game's thread
 constexpr DWORD GpuWaitMs = 5000;
 constexpr auto PresenterWait = std::chrono::milliseconds(3000);
+constexpr auto PresenterStopWait = std::chrono::milliseconds(5000);
 
 static INT64 QpcNow()
 {
@@ -746,7 +747,12 @@ void FlipMeterSwapChain::PresenterLoop()
             _presenterCv.wait(lock, [this] { return _stopPresenter || !_queued.empty(); });
 
             if (_stopPresenter)
+            {
+                _presenterExited = true;
+                lock.unlock();
+                _presenterCv.notify_all();
                 return;
+            }
 
             frame = _queued.front();
         }
@@ -916,9 +922,28 @@ void FlipMeterSwapChain::StopPresenter()
 
     // The process is going down, its threads are gone already and the loader may be waiting for us
     if (State::Instance().isShuttingDown)
+    {
         _presenter.detach();
+    }
     else
-        _presenter.join();
+    {
+        std::unique_lock lock(_presenterMutex);
+
+        if (_presenterCv.wait_for(lock, PresenterStopWait, [this] { return _presenterExited; }))
+        {
+            lock.unlock();
+            _presenter.join();
+        }
+        else
+        {
+            // Stuck in a present or a wait on the GPU: it still uses this object, its copies and the real swapchain,
+            // so none of them are freed (Shutdown leaves them)
+            LOG_ERROR("The presenter didn't stop in time, detaching it and leaking what it uses");
+            _presenterStuck = true;
+            _presenter.detach();
+            return;
+        }
+    }
 
     std::scoped_lock lock(_presenterMutex);
     _queued.clear();
@@ -955,6 +980,14 @@ HRESULT FlipMeterSwapChain::Resize(UINT bufferCount, UINT width, UINT height, DX
         return DXGI_ERROR_INVALID_CALL;
 
     const bool idle = WaitForGpu();
+
+    // The real swapchain's buffers can still be in use by a copy that never finished: resizing them under it would be
+    // a use after free, so the game gets the error instead
+    if (!idle)
+    {
+        LOG_ERROR("The GPU or the presenter didn't finish in time, not resizing the real swapchain");
+        return DXGI_ERROR_INVALID_CALL;
+    }
 
     if (_metering)
         ApplyConfig(false);
@@ -1036,6 +1069,10 @@ void FlipMeterSwapChain::Shutdown(bool releaseReal)
         _shutDown = true;
 
         StopPresenter();
+
+        if (_presenterStuck)
+            return;
+
         const bool idle = WaitForGpu();
 
         if (_flipMeter != nullptr)
@@ -1105,6 +1142,10 @@ ULONG STDMETHODCALLTYPE FlipMeterSwapChain::Release()
     if (count == 0)
     {
         Shutdown(true);
+
+        // A presenter that never stopped still uses this object: it stays, with its queues and device
+        if (_presenterStuck)
+            return 0;
 
         if (_queue != nullptr)
             _queue->Release();
