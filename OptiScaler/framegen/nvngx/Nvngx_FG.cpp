@@ -770,6 +770,9 @@ NVSDK_NGX_Result Nvngx_FG::VULKAN_EvaluateFeature(VkCommandBuffer InCmdList, con
         }
     }
 
+    if (Config::Instance()->FGDisableHudless.value_or_default())
+        InParameters->Set("DLSSG.HUDLess", (void*) nullptr);
+
     // LOG_TRACE("Handle received from the game: {:X}", (uint64_t) InFeatureHandle);
 
     NvngxVkLayouts::inEvaluate = true;
