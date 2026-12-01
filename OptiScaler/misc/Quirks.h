@@ -616,6 +616,15 @@ static const QuirkEntry quirkTable[] = {
     // The Game Pass build runs this exe instead (its log shows the elevation still firing under this name)
     QUIRK_ENTRY("acodyssey_plus.exe", GameQuirk::SkipD3D11FeatureLevelElevation),
 
+    // Assassin's Creed Origins, Assassin's Creed Odyssey, Tom Clancy's Ghost Recon Wildlands
+    // Disabled spoofing for DLSS mods
+    QUIRK_ENTRY("acorigins.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("acorigins_plus.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("acodyssey.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("acodyssey_plus.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("grw.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("grw_plus.exe", GameQuirk::DisableDxgiSpoofing),
+
     // Assassin's Creed Unity and Assassin's Creed Syndicate
     // The same D3D11CreateDevice error at startup with the elevation to 11_1 (same engine as Odyssey)
     QUIRK_ENTRY("acu.exe", GameQuirk::SkipD3D11FeatureLevelElevation),
