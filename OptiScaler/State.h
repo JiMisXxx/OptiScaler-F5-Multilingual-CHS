@@ -288,6 +288,7 @@ class State
     // AMD driver flip metering
     bool amdFlipMeterCreated = false;
     uint32_t amdFlipMeterMode = 0;
+    std::optional<bool> amdFlipMeterSupported {}; // Set once the flip meter output has asked the driver
 
     // for realtime changes
     ankerl::unordered_dense::map<unsigned int, bool> changeBackend;
