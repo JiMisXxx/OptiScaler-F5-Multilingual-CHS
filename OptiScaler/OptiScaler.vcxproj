@@ -518,6 +518,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\output_scaling\precompile\bcds_lanczos3_Shader_Dx11.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_lanczos3_Shader_Vk.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader_Vk.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader_Vk.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader_Vk.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcus_Shader_Vk.h" />
     <ClInclude Include="shaders\rcas\RCAS_Vk.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Vk.h" />
@@ -818,6 +820,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\output_scaling\precompile\bcds_catmull_Shader_Dx11.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader_Dx11.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader_Dx11.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader_Dx11.h" />
     <ClInclude Include="shaders\output_scaling\precompile\BCUS_Shader.h" />
     <ClInclude Include="shaders\output_scaling\precompile\BCUS_Shader_Dx11.h" />
     <ClInclude Include="shaders\rcas\RCAS_Common.h" />

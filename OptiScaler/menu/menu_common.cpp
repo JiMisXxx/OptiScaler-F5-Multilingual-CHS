@@ -7801,7 +7801,12 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                         { Scaler::Kaiser3, "Kaiser3",
                             "Similar to Lanczos3.\nFar less prone to artefacting than Lanczos3, but much heavier on the GPU.\nConsidered the best along with Lanczos3." },
                         { Scaler::Magic, "MAGIC",
-                            "Specialised to prevent artifacts.\nEliminates harsh halos for a natural look, but can appear slightly soft." }
+                            "Specialised to prevent artifacts.\nEliminates harsh halos for a natural look, but can appear slightly soft." },
+                        { Scaler::MitchellNetravali, "Mitchell-Netravali",
+                            "Mitchell-Netravali cubic (B=C=1/3).\nFour samples per axis; can alias at 2x and above." },
+                        { Scaler::EwaRobidoux, "EWA Robidoux",
+                            "Robidoux cubic, made for EWA (radial).\nNewer and a bit blurry, with a wider footprint "
+                            "that costs more at higher downscale ratios." }
                     };
                     // clang-format on
 

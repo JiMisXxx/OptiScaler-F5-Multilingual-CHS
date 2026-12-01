@@ -200,6 +200,8 @@ enum class Scaler : uint32_t
     Kaiser2 = 5,
     Kaiser3 = 6,
     Magic = 7,
+    MitchellNetravali = 8,
+    EwaRobidoux = 9,
     Count
 };
 
