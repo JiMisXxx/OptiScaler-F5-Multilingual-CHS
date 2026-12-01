@@ -189,6 +189,14 @@ enum FpsOverlay : uint32_t
     FpsOverlay_COUNT,
 };
 
+enum FpsOverlayClockMode : uint32_t
+{
+    FpsOverlayClock_Disabled,
+    FpsOverlayClock_12Hour,
+    FpsOverlayClock_24Hour,
+    FpsOverlayClockMode_COUNT,
+};
+
 // Output scaling downscaler
 enum class Scaler : uint32_t
 {
@@ -1088,6 +1096,8 @@ class Config
     /// 3 +Upscaler Time, 4 +Frame Time Graph, 5 +Upscaler Time Graph
     /// 6 +Reflex timings
     CustomOptional<FpsOverlay> FpsOverlayType { FpsOverlay_JustFPS };
+    /// 0 Disabled, 1 12-hour clock, 2 24-hour clock (Simple and above)
+    CustomOptional<FpsOverlayClockMode> FpsOverlayClock { FpsOverlayClock_Disabled };
     CustomOptional<int> FpsShortcutKey { VK_PRIOR };
     CustomOptional<int> FpsCycleShortcutKey { VK_NEXT };
     CustomOptional<bool> FpsOverlayHorizontal { false };

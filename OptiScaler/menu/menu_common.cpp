@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <ctime>
 
 #include <dlssnr/DlssNr.h>
 #include <dlssnr/DlssNr_VulkanRoute.h>
@@ -2998,6 +2999,45 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     }
                 }
 #endif
+            }
+
+            // The clock is the last row: one centered line, with a small translucent divider above it.
+            const auto clockMode = static_cast<FpsOverlayClockMode>(std::clamp(
+                static_cast<uint32_t>(config->FpsOverlayClock.value_or_default()), 0U, FpsOverlayClockMode_COUNT - 1));
+
+            if (overlayType >= FpsOverlay_Simple && clockMode != FpsOverlayClock_Disabled)
+            {
+                char clockBuffer[16] {};
+                std::time_t nowSeconds = std::time(nullptr);
+                std::tm localTime {};
+
+                const char* format = clockMode == FpsOverlayClock_12Hour ? "%I:%M %p" : "%H:%M";
+                if (localtime_s(&localTime, &nowSeconds) == 0 &&
+                    std::strftime(clockBuffer, sizeof(clockBuffer), format, &localTime) != 0)
+                {
+                    std::string clockText = StrFmt("Time: %s", clockBuffer);
+                    const float textWidth = ImGui::CalcTextSize(clockText.c_str()).x;
+                    const float paddingX = ImGui::GetStyle().WindowPadding.x;
+                    const float contentWidth = ImGui::GetWindowWidth() - paddingX * 2.0f;
+                    const float centerX = paddingX + contentWidth * 0.5f;
+                    const float halfDivider = (textWidth + 12.0f * fpsScale) * 0.5f;
+
+                    if (horizontal)
+                        ImGui::NewLine();
+
+                    ImGui::Spacing();
+
+                    const float dividerY = ImGui::GetCursorScreenPos().y;
+                    const float screenCenterX = ImGui::GetWindowPos().x + centerX;
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(screenCenterX - halfDivider, dividerY),
+                        ImVec2(screenCenterX + halfDivider, dividerY + std::max(1.0f, fpsScale)),
+                        ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, 0.25f)));
+
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f * fpsScale));
+                    ImGui::SetCursorPosX(centerX - textWidth * 0.5f);
+                    ImGui::TextUnformatted(clockText.c_str());
+                }
             }
         }
 
@@ -8862,6 +8902,27 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
                                    "runs from the start of the simulation to the GPU finishing the frame, or to "
                                    "Present when GPU timing is not available. It does not include the mouse or the "
                                    "monitor.");
+
+        const auto overlayType = static_cast<FpsOverlay>(
+            std::clamp(static_cast<uint32_t>(config->FpsOverlayType.value_or_default()), 0U, FpsOverlay_COUNT - 1));
+        const auto clockMode = static_cast<FpsOverlayClockMode>(std::clamp(
+            static_cast<uint32_t>(config->FpsOverlayClock.value_or_default()), 0U, FpsOverlayClockMode_COUNT - 1));
+        const char* clockOptions[] = { "Disabled", "12-Hour Clock", "24-Hour Clock" };
+
+        ImGui::BeginDisabled(overlayType < FpsOverlay_Simple);
+        if (ImGui::BeginCombo("Clock", clockOptions[static_cast<size_t>(clockMode)]))
+        {
+            for (int n = 0; n < IM_ARRAYSIZE(clockOptions); n++)
+            {
+                if (ImGui::Selectable(clockOptions[n], static_cast<int>(clockMode) == n))
+                    config->FpsOverlayClock = static_cast<FpsOverlayClockMode>(n);
+            }
+
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        ShowTooltip("Shows the local computer time on a centered line at the bottom of the overlay. Needs Simple or "
+                    "above.");
 
         float fpsAlpha = config->FpsOverlayAlpha.value_or_default();
         if (ImGui::SliderFloat("Background Alpha", &fpsAlpha, 0.0f, 1.0f, "%.2f"))
