@@ -5,6 +5,7 @@
 # see which other tests already pass and can be added.
 
 deferred_module_scan_smoke
+di_filter_smoke
 drs_caller_rule_smoke
 dxvk_output_order_smoke
 exe_tls_callbacks_smoke

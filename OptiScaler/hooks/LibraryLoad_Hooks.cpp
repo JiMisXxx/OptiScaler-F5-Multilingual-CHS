@@ -36,6 +36,37 @@
 
 // #define LOG_LIB_OPERATIONS
 
+namespace
+{
+bool IsInSystemDirectory(const std::filesystem::path& path)
+{
+    static const std::wstring sysDir = []
+    {
+        wchar_t buffer[MAX_PATH] {};
+        GetSystemDirectoryW(buffer, MAX_PATH);
+        auto dir = std::filesystem::path(buffer).lexically_normal().wstring();
+        to_lower_in_place(dir);
+        return dir;
+    }();
+
+    if (!path.has_parent_path())
+        return false;
+
+    auto dir = path.parent_path().lexically_normal().wstring();
+    to_lower_in_place(dir);
+    return dir == sysDir;
+}
+
+bool IsSystemModule(HMODULE module)
+{
+    wchar_t modulePath[MAX_PATH] {};
+    if (module == nullptr || GetModuleFileNameW(module, modulePath, MAX_PATH) == 0)
+        return false;
+
+    return IsInSystemDirectory(modulePath);
+}
+} // namespace
+
 HMODULE LibraryLoadHooks::LoadLibraryCheckA(std::string libName, LPCSTR lpLibFullPath)
 {
     auto fullPath = std::string(lpLibFullPath);
@@ -190,6 +221,16 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
     if ((State::Instance().workingMode != WorkingMode::Dxgi || !State::Instance().SkipDxgiLoadChecks()) &&
         CheckDllNameW(&libName, &dllNamesW))
     {
+        // A load by system directory path wants the system dll. When the chained original is not the system one
+        // (DXVK's dxgi as dxgi-original.dll), serving Opti would hand it that original instead. The Vulkan loader
+        // enumerates adapters through system dxgi while DXVK creates its instance, so that re-enters DXVK and
+        // deadlocks.
+        if (IsInSystemDirectory(path) && !IsSystemModule(originalModule))
+        {
+            LOG_INFO("{} call, original is not the system dll, loading the system dll", libNameA);
+            return NtdllProxy::LoadLibraryExW_Ldr(libName.c_str(), NULL, 0);
+        }
+
         if (!State::Instance().ServeOriginal())
         {
             LOG_INFO("{} call, returning this dll!", libNameA);
@@ -387,6 +428,12 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
     if (CheckDllNameW(&libName, &blockedDllNamesW))
     {
         LOG_DEBUG("Blocking dll: {}", wstring_to_string(libName));
+
+        // MacType injects through a global window hook, win32k retries the blocked load
+        // for every hooked message and that costs a lot of performance with high polling rate mice
+        if (normalizedPath.contains(L"mactype"))
+            macTypeRejections.fetch_add(1, std::memory_order_relaxed);
+
         return (HMODULE) 1337;
     }
     else if (Config::Instance()->DisableOverlays.value_or_default() && CheckDllNameW(&libName, &blockOverlayNamesW))
@@ -421,7 +468,8 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
             // Loaded from inside a DXGI factory creation on this thread (dxvk's Vulkan instance loading an overlay's
             // Vulkan layer): calling CreateDXGIFactory again would wait on that factory's own lock for ever. Only the
             // hook order is lost; see DxgiProxy::ScopedFactoryCreation.
-            if (DxgiProxy::Module() != nullptr && DxgiProxy::InsideFactoryCreation())
+            if (DxgiProxy::Module() != nullptr &&
+                (DxgiProxy::InsideFactoryCreation() || ScopedCreatingVulkanInstance::Active()))
             {
                 LOG_INFO("Overlay {} loaded inside a DXGI factory creation, not calling CreateDxgiFactory methods",
                          dllName);
@@ -429,6 +477,9 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
             else if (DxgiProxy::Module() != nullptr)
             {
                 DxgiProxy::ScopedFactoryCreation factoryCreation {};
+                // As dxgi.dll these resolve to the original's unhooked exports. Mark the creation as Opti's own,
+                // otherwise the Vulkan hooks treat DXVK's instance and device as a Vulkan game's
+                ScopedCreatingD3DDevice creatingD3DDevice {};
                 LOG_INFO("Calling CreateDxgiFactory methods for overlay!");
                 IDXGIFactory* factory = nullptr;
                 IDXGIFactory1* factory1 = nullptr;

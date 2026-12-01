@@ -59,6 +59,8 @@ const char* OutputName(FGOutput output)
         return "XeFG";
     case FGOutput::F5Low:
         return "F5Low";
+    case FGOutput::FlipMeter:
+        return "Flip Meter";
     default:
         return "none";
     }

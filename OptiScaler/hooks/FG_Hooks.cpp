@@ -5,6 +5,8 @@
 #include <output/SdrToHdr_Create.h>
 
 #include <framegen/ffx/FSRFG_Dx12.h>
+#include <framegen/flipmeter/FlipMeterFG_Dx12.h>
+#include <framegen/nvngx/Nvngx_FG.h>
 #include <framegen/xefg/XeFG_Dx12.h>
 #include <framegen/xefg/XeFG_ShownRate.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
@@ -374,6 +376,16 @@ static bool CheckForFGStatus()
         Config::Instance()->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::None);
         State::Instance().activeFgNvngx = Config::Instance()->FGNvngxReplacement.value_or_default();
     }
+    // The flip meter output only presents, its frames come from an Nvngx replacement
+    else if (State::Instance().activeFgOutput == FGOutput::FlipMeter && !Nvngx_FG::isDx12Available())
+    {
+        ImGui::InsertNotification(
+            { ImGuiToastType::Error, 20000, "Can't init Flip Meter Output\nNo usable FG Nvngx Replacement selected" });
+
+        LOG_DEBUG("No Nvngx replacement for the flip meter output, disabling FGOutput");
+        Config::Instance()->FGOutput.set_volatile_value(FGOutput::NoFG);
+        State::Instance().activeFgOutput = Config::Instance()->FGOutput.value_or_default();
+    }
 
     if (State::Instance().activeFgOutput == FGOutput::NoFG)
     {
@@ -418,6 +430,10 @@ HRESULT FGHooks::CreateSwapChain(IDXGIFactory* pFactory, IUnknown* pDevice, DXGI
         else if (State::Instance().activeFgOutput == FGOutput::DLSSG)
         {
             State::Instance().currentFG = new DLSSG_Dx12();
+        }
+        else if (State::Instance().activeFgOutput == FGOutput::FlipMeter)
+        {
+            State::Instance().currentFG = new FlipMeterFG_Dx12();
         }
     }
 
@@ -544,6 +560,10 @@ HRESULT FGHooks::CreateSwapChainForHwnd(IDXGIFactory* pFactory, IUnknown* pDevic
         else if (State::Instance().activeFgOutput == FGOutput::DLSSG)
         {
             State::Instance().currentFG = new DLSSG_Dx12();
+        }
+        else if (State::Instance().activeFgOutput == FGOutput::FlipMeter)
+        {
+            State::Instance().currentFG = new FlipMeterFG_Dx12();
         }
     }
 
@@ -1876,7 +1896,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     sl::FrameToken* localToken = nullptr;
     sl::Result tokenResult = sl::Result::eErrorReflexAPI;
     if (willPresent && fg != nullptr && !fgFeatureActive)
-        state.dlssgDetectedInterpolationCount = 0;
+        state.SetDlssgDetectedInterpolationCount(0);
 
     if (willPresent && fgFeatureActive && state.activeFgOutput == FGOutput::DLSSG)
     {

@@ -175,6 +175,7 @@ bool FSR2FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
 
     NVSDK_NGX_Resource_VK* paramColor = nullptr;
     InParameters->Get(NVSDK_NGX_Parameter_Color, (void**) &paramColor);
+    paramColor = SubrectInput(InCmdBuffer, paramColor, SubrectSlot::Color);
 
     if (paramColor)
     {
@@ -193,16 +194,35 @@ bool FSR2FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
 
     NVSDK_NGX_Resource_VK* paramVelocity = nullptr;
     InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, (void**) &paramVelocity);
+    paramVelocity = SubrectInput(InCmdBuffer, paramVelocity, SubrectSlot::MV);
 
     if (paramVelocity)
     {
         LOG_DEBUG("MotionVectors exist..");
 
-        params.motionVectors = ffxGetTextureResourceVK(
-            &_context, paramVelocity->Resource.ImageViewInfo.Image, paramVelocity->Resource.ImageViewInfo.ImageView,
-            paramVelocity->Resource.ImageViewInfo.Width, paramVelocity->Resource.ImageViewInfo.Height,
-            paramVelocity->Resource.ImageViewInfo.Format, (wchar_t*) L"FSR2_MotionVectors",
-            FFX_RESOURCE_STATE_COMPUTE_READ);
+        auto& mvInfo = paramVelocity->Resource.ImageViewInfo;
+        VkImage mvImage = mvInfo.Image;
+        VkImageView mvView = mvInfo.ImageView;
+        VkFormat mvFormat = mvInfo.Format;
+
+        // Normalized 16-bit MV formats get copied into an R16G16_SFLOAT image
+        if (mvFormat == VK_FORMAT_R16G16_SNORM || mvFormat == VK_FORMAT_R16G16_UNORM)
+        {
+            if (!_velocityConvert)
+                _velocityConvert = std::make_unique<VelocityConvert_Vk>("VelocityConvert", Device, PhysicalDevice);
+
+            if (_velocityConvert->CanRender() &&
+                _velocityConvert->Dispatch(InCmdBuffer, mvView, { mvInfo.Width, mvInfo.Height }))
+            {
+                mvImage = _velocityConvert->GetImage();
+                mvView = _velocityConvert->GetImageView();
+                mvFormat = VK_FORMAT_R16G16_SFLOAT;
+            }
+        }
+
+        params.motionVectors =
+            ffxGetTextureResourceVK(&_context, mvImage, mvView, mvInfo.Width, mvInfo.Height, mvFormat,
+                                    (wchar_t*) L"FSR2_MotionVectors", FFX_RESOURCE_STATE_COMPUTE_READ);
     }
     else
     {
@@ -230,6 +250,7 @@ bool FSR2FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
 
     NVSDK_NGX_Resource_VK* paramDepth = nullptr;
     InParameters->Get(NVSDK_NGX_Parameter_Depth, (void**) &paramDepth);
+    paramDepth = SubrectInput(InCmdBuffer, paramDepth, SubrectSlot::Depth);
 
     if (paramDepth)
     {
@@ -278,9 +299,15 @@ bool FSR2FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
 
     NVSDK_NGX_Resource_VK* paramReactiveMask = nullptr;
     InParameters->Get("FSR.reactive", (void**) &paramReactiveMask);
+    // The DLSS subrect base is for the bias mask, not for the FSR mask
+    paramReactiveMask = MaskInput(paramReactiveMask);
 
     NVSDK_NGX_Resource_VK* paramReactiveMask2 = nullptr;
     InParameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, (void**) &paramReactiveMask2);
+
+    // Used only without the FSR mask
+    if (paramReactiveMask == nullptr)
+        paramReactiveMask2 = SubrectInput(InCmdBuffer, MaskInput(paramReactiveMask2), SubrectSlot::Mask);
 
     if (!Config::Instance()->DisableReactiveMask.value_or(paramReactiveMask == nullptr &&
                                                           paramReactiveMask2 == nullptr))

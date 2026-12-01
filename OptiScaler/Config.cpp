@@ -159,6 +159,8 @@ bool Config::Reload(std::filesystem::path iniPath)
                     FGOutput.set_from_config(FGOutput::DLSSG);
                 else if (lstrcmpiA(FGOutputString.value().c_str(), "f5low") == 0)
                     FGOutput.set_from_config(FGOutput::F5Low);
+                else if (lstrcmpiA(FGOutputString.value().c_str(), "flipmeter") == 0)
+                    FGOutput.set_from_config(FGOutput::FlipMeter);
             }
 
             {
@@ -187,8 +189,9 @@ bool Config::Reload(std::filesystem::path iniPath)
                                                               return std::nullopt; // auto, or anything else: game
                                                           }));
 
-            const bool canUseNvngxReplacement =
-                FGInput.value_or_default() == FGInput::NvngxFG || FGOutput.value_or_default() == FGOutput::DLSSG;
+            const bool canUseNvngxReplacement = FGInput.value_or_default() == FGInput::NvngxFG ||
+                                                FGOutput.value_or_default() == FGOutput::DLSSG ||
+                                                FGOutput.value_or_default() == FGOutput::FlipMeter;
 
             FGNvngxCustomName.clear();
 
@@ -324,6 +327,12 @@ bool Config::Reload(std::filesystem::path iniPath)
             FGXeFGInterpolationCount.set_from_config(readInt("XeFG", "InterpolationCount"));
             if (FGXeFGInterpolationCount.has_value() && FGXeFGInterpolationCount.value() < 1)
                 FGXeFGInterpolationCount.reset();
+
+            // Flip Meter output: generated frames per game frame, clamped again where the output reads it
+            FGFlipMeterInterpolationCount.set_from_config(readInt("FlipMeter", "InterpolationCount"));
+            if (FGFlipMeterInterpolationCount.has_value() &&
+                (FGFlipMeterInterpolationCount.value() < 1 || FGFlipMeterInterpolationCount.value() > 15))
+                FGFlipMeterInterpolationCount.reset();
 
             FGXeFGDynamicMFG.set_from_config(readBool("XeFG", "DynamicMFG"));
             FGXeFGFramerateTargetDMFG.set_from_config(readFloat("XeFG", "FramerateTargetDMFG"));
@@ -575,7 +584,10 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             NvngxFGDispatchFlags.set_from_config(readUInt("NvngxFG", "DispatchFlags"));
             NvngxFGShowDebug.set_from_config(readBool("NvngxFG", "ShowDebug"));
-            NvngxFGDisableHudless.set_from_config(readBool("NvngxFG", "DisableHudless"));
+
+            // Older configs keep it in [NvngxFG], it only applied with DLSSG via Nvngx as FG Input
+            if (FGInput.value_or_default() == FGInput::NvngxFG)
+                FGDisableHudless.set_from_config(readBool("NvngxFG", "DisableHudless"));
         }
 
         // Logging
@@ -2351,6 +2363,8 @@ bool Config::SaveIni()
                 FGOutputString = "DLSSG";
             else if (FGOutputHeld.value() == FGOutput::F5Low)
                 FGOutputString = "F5Low";
+            else if (FGOutputHeld.value() == FGOutput::FlipMeter)
+                FGOutputString = "FlipMeter";
         }
         ini.SetValue("FrameGen", "FGOutput", FGOutputString.c_str());
         ini.SetValue("F5Low", "FrameGenerator", F5Low::GeneratorText(Instance()->F5LowGenerator.value_for_config()));
@@ -2459,6 +2473,8 @@ bool Config::SaveIni()
                      GetIntValue(Instance()->FGXeFGMaxInterpolations.value_for_config()).c_str());
         ini.SetValue("XeFG", "InterpolationCount",
                      GetIntValue(Instance()->FGXeFGInterpolationCount.value_for_config()).c_str());
+        ini.SetValue("FlipMeter", "InterpolationCount",
+                     GetIntValue(Instance()->FGFlipMeterInterpolationCount.value_for_config()).c_str());
         ini.SetValue("XeFG", "DynamicMFG", GetBoolValue(Instance()->FGXeFGDynamicMFG.value_for_config()).c_str());
         ini.SetValue("XeFG", "FramerateTargetDMFG",
                      GetFloatValue(Instance()->FGXeFGFramerateTargetDMFG.value_for_config()).c_str());
@@ -2701,8 +2717,6 @@ bool Config::SaveIni()
         ini.SetValue("NvngxFG", "DispatchFlags",
                      GetIntValue(Instance()->NvngxFGDispatchFlags.value_for_config(), true).c_str());
         ini.SetValue("NvngxFG", "ShowDebug", GetBoolValue(Instance()->NvngxFGShowDebug.value_for_config()).c_str());
-        ini.SetValue("NvngxFG", "DisableHudless",
-                     GetBoolValue(Instance()->NvngxFGDisableHudless.value_for_config()).c_str());
     }
 
     // Sharpness

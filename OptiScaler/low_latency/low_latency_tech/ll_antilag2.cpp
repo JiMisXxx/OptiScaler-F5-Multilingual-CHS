@@ -42,7 +42,23 @@ inline HRESULT AntiLag2::al2_sleep()
 
 void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
 {
-    AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, interpolated);
+    // The Flip Meter output can show several generated frames per game frame, AntiLag 2 only pairs one generated
+    // frame with one real one. A present that follows a generated frame is reported as a generated and then a real
+    // frame, so every extra frame still comes as a pair (a workaround to make AntiLag 2 work with multi frame
+    // generation). FSR-FG's frame types go through unchanged.
+    if (State::Instance().activeFgOutput != FGOutput::FlipMeter)
+    {
+        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, interpolated);
+        return;
+    }
+
+    const bool afterGenerated = std::exchange(previous_interpolated, interpolated);
+
+    if (afterGenerated || interpolated)
+        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, true);
+
+    if (afterGenerated || !interpolated)
+        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
 }
 
 bool AntiLag2::init(IUnknown* pDevice)
