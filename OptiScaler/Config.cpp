@@ -686,6 +686,12 @@ bool Config::Reload(std::filesystem::path iniPath)
                 FpsOverlayType.set_from_config((FpsOverlay) std::clamp(setting.value(), 0U, FpsOverlay_COUNT - 1));
             }
 
+            if (auto setting = readUInt("Menu", "FpsOverlayClock"); setting.has_value())
+            {
+                FpsOverlayClock.set_from_config(
+                    (FpsOverlayClockMode) std::clamp(setting.value(), 0U, FpsOverlayClockMode_COUNT - 1));
+            }
+
             FpsShortcutKey.set_from_config(readInt("Menu", "FpsShortcutKey"));
             FpsCycleShortcutKey.set_from_config(readInt("Menu", "FpsCycleShortcutKey"));
             FpsOverlayHorizontal.set_from_config(readBool("Menu", "FpsOverlayHorizontal"));
@@ -2800,6 +2806,7 @@ bool Config::SaveIni()
 
         ini.SetValue("Menu", "FpsOverlayPos", GetIntValue(Instance()->FpsOverlayPosition.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayType", GetIntValue(Instance()->FpsOverlayType.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayClock", GetIntValue(Instance()->FpsOverlayClock.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayHorizontal",
                      GetBoolValue(Instance()->FpsOverlayHorizontal.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowRatio",
