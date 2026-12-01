@@ -187,12 +187,37 @@ bool ApplyFinishedGameGuides(ID3D12CommandQueue* queue, ID3D12GraphicsCommandLis
                              ID3D12Resource* depth, ID3D12Resource* motion, const FinishedGameFrame& game,
                              DXGI_COLOR_SPACE_TYPE colorSpace, D3D12_RESOURCE_STATES pictureState,
                              unsigned long long epoch);
+// Finished Picture on a Direct3D 11 game that calls its own upscaler (dlssnr/DlssNr_FinishedDx11Rules.h,
+// shaders/dlssnr/DlssNr_FinishedDx11.inl). At the game's D3D11 upscaler call: copies its depth (may be null) and
+// motion, D3D12 resources shared from D3D11 and resting in COMMON, into a ring slot on `queue` (the paired D3D12
+// device's queue), with what the call said about the frame (`frame`, captureEpoch = State::frameCount). False: no copy
+// this frame (the reason is in FinishedPictureStatus()). The caller makes D3D11 wait for this queue before it
+// overwrites the shared textures.
+struct FinishedDx11Guides
+{
+    ID3D12Resource* depth = nullptr;  // null: no depth. Rests in COMMON, the game's typed format and allocation.
+    ID3D12Resource* motion = nullptr; // rests in COMMON, the game's typed format and allocation
+    FinishedGameFrame frame;
+    double ageMs = 0.0; // CPU time from the capture to this take
+};
+bool CaptureFinishedDx11(ID3D12CommandQueue* queue, ID3D12Resource* depth, ID3D12Resource* motion,
+                         const FinishedGameFrame& frame);
+// At the game's present (present count `present`): the newest capture, if it is of this picture and no present took it.
+// Used on `queue` (the same queue as the captures) by a list sent after this; call FinishedDx11Used(queue) after that
+// list was sent (or not), so the slot can be written again once the GPU is past it.
+bool TakeFinishedDx11(ID3D12CommandQueue* queue, uint64_t present, FinishedDx11Guides& out);
+void FinishedDx11Used(ID3D12CommandQueue* queue);
+// The game called its D3D11 upscaler with Finished Picture on in the last presents.
+bool FinishedDx11Recent(uint64_t present);
 // Finished Picture on a Vulkan game has been idle for a while (or NR is off): lets go of the pass the way a
 // switched-off NR does (the models and surfaces are parked, freed once the GPU is done with `cmd` and a few epochs went
 // by), and of the HDR10 scratch pair and the composition pass once nothing is parked any more. Call it every present
 // while it returns true, on a list that is then executed, with the caller's present count as `epoch`; the caller has
 // waited for its own last list.
 bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoch);
+// Util::MillisecondsNow() when NR last ran at the game's upscaler call (before or after SR), 0 never. That pass is the
+// one ReleaseFinishedIdle releases: the present-side Finished Picture passes keep it while this is recent.
+double UpscalerSeamUsedMs();
 // A native-input frame went by without NR (NR off, a mode without NR, the virtual upscaler's own pass): the next NR frame
 // starts its history over instead of blending with the picture from before the gap. The two entries above do this
 // themselves for a frame they did not run on.

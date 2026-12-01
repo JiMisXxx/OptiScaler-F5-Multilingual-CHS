@@ -395,6 +395,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="hooks\DxvkOutputs.h" />
     <ClInclude Include="hooks\DxgiSwapchainSizing.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_DeferredSr.inl" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_FinishedDx11.inl" />
     <ClInclude Include="shaders\dlssnr\DlssNr_DetailReuse.inl" />
     <ClInclude Include="shaders\dlssnr\DlssNr_EditCache.inl" />
     <ClInclude Include="shaders\dlssnr\DlssNr_EditCacheConstants.h" />
@@ -541,6 +542,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_FinishedVk.h" />
     <ClInclude Include="dlssnr\DlssNr_FinishedVkGuides.h" />
     <ClInclude Include="dlssnr\DlssNr_FinishedVkRules.h" />
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11Rules.h" />
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11.h" />
     <ClInclude Include="dlssnr\DlssNr_ColourEncodingStatus.h" />
     <ClInclude Include="dlssnr\DlssNr_NativeMode.h" />
     <ClInclude Include="dlssnr\DlssNr_LutStatus.h" />
@@ -1221,6 +1224,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="dlssnr\DlssNr_ExposureScan_Dx11.cpp" />
     <ClCompile Include="dlssnr\DlssNr_ExposureScan_Vk.cpp" />
     <ClCompile Include="dlssnr\DlssNr_FinishedVk.cpp" />
+    <ClCompile Include="dlssnr\DlssNr_FinishedDx11.cpp" />
     <ClCompile Include="dlssnr\DlssNr_ColourEncodingStatus.cpp" />
     <ClCompile Include="dlssnr\DlssNr_LutStatus.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Proxy.cpp" />

@@ -3,6 +3,7 @@
 
 #include "DlssNr.h"
 #include "DlssNr_ExposureScan.h"
+#include "DlssNr_FinishedDx11Rules.h"
 #include "DlssNr_LookPresets.h"
 #include "DlssNr_NativeBlend.h"
 #include "DlssNr_Profiles.h"
@@ -1512,11 +1513,27 @@ static bool IsNativeDx12Game()
            (!feature || (feature->Api() == API::DX12 && !feature->IsWithDx12()));
 }
 
-// Finished Picture runs on a native DirectX 12 game and on a native Vulkan one; not through dxvk (Direct3D 11 calls) or
-// a bridge (the Vulkan frame generation bridge, a Direct3D 11 or Vulkan game on a Direct3D 12 backend).
+// Finished Picture runs on a native DirectX 12 game, a native Vulkan one, and a Direct3D 11 one whose upscaler runs on
+// D3D11 or w/Dx12 (dlssnr/DlssNr_FinishedDx11Rules.h); not on dxvk, nor a Vulkan game on a Direct3D 12 backend.
+static DlssNr::FinishedDx11Rules::Availability FinishedPictureAvailability(IFeature* feature)
+{
+    return DlssNr::FinishedDx11Rules::FinishedPictureAvailability(
+        feature != nullptr, State::Instance().api == API::DX11, VkPresentBridge::DxvkGame(),
+        feature != nullptr && feature->IsWithDx12(),
+        feature != nullptr && (feature->Api() == API::DX12 || feature->Api() == API::Vulkan));
+}
+
 static bool FinishedPictureGame(IFeature* feature)
 {
-    return !feature || (!feature->IsWithDx12() && (feature->Api() == API::DX12 || feature->Api() == API::Vulkan));
+    return FinishedPictureAvailability(feature) == DlssNr::FinishedDx11Rules::Availability::Available;
+}
+
+// The menu line for a game Finished Picture does not run on
+static const char* FinishedPictureUnavailableText(IFeature* feature)
+{
+    return FinishedPictureAvailability(feature) == DlssNr::FinishedDx11Rules::Availability::NotOnDxvk
+               ? "Finished Picture is not available on dxvk."
+               : "Finished Picture needs a native DirectX 12, DirectX 11 or Vulkan game.";
 }
 
 // The game's own frame generation runs with no picture handoff, so NR on the finished picture pauses every frame.
@@ -1563,7 +1580,7 @@ static void RenderRunningStatus(Config* config, const NrCommon& nr)
             else if (ImGui::SmallButton("Retry"))
                 RetryNr();
         }
-        else if (feature && feature->Api() == API::DX11 && !feature->IsWithDx12())
+        else if (feature && feature->Api() == API::DX11 && !feature->IsWithDx12() && !finishedPicture)
         {
             ImGui::TextWrapped("NR needs the D3D12 bridge on D3D11. Choose an upscaler marked w/Dx12 and restart.");
         }
@@ -2742,7 +2759,7 @@ static void RenderStatusPage(Config* config, float /*menuResScale*/, const NrCom
                    "instead.");
 
         if (blendUnsupported && !nativeBlend)
-            ImGui::TextWrapped("Finished Picture needs a native DirectX 12 or Vulkan game.");
+            ImGui::TextWrapped("%s", FinishedPictureUnavailableText(State::Instance().currentFeature));
 
         // Not greyed: the player may turn the game's frame generation off afterwards.
         if (GameFgPausesFinishedPicture())
@@ -3674,7 +3691,8 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
                    "After Super Resolution (default): on the upscaled picture.\n"
                    "Before Super Resolution: on the smaller picture; cheaper.\n"
                    "Finished Picture: after the game's effects; may help green noise, but also changes HUD and menus "
-                   "(DirectX 12 and native Vulkan). On DirectX 12, with native Streamline 2 frame generation and a "
+                   "(DirectX 12, DirectX 11 without OptiScaler's frame generation, and native Vulkan; not on dxvk). "
+                   "On DirectX 12, with native Streamline 2 frame generation and a "
                    "registered application-picture handoff, NR runs before interpolation; otherwise it pauses. With "
                    "Optical F5Low's upscaler pass and XeFG or F5Low frame generation, NR runs on the pass's output "
                    "instead, before frame generation. On Vulkan it needs frame generation off, and does not run "
@@ -3686,7 +3704,7 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         {
             // A native Vulkan game runs it too (dlssnr/DlssNr_FinishedVk.h): its status line is NR's own, below
             if (!FinishedPictureGame(State::Instance().currentFeature))
-                ImGui::TextWrapped("Finished Picture needs a native DirectX 12 or Vulkan game.");
+                ImGui::TextWrapped("%s", FinishedPictureUnavailableText(State::Instance().currentFeature));
             else if (GameFgPausesFinishedPicture())
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, kWarnAmber);

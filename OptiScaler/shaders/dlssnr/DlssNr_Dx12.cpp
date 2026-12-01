@@ -54,6 +54,7 @@
 #include "DlssNr_ExposureMeter.h"
 #include "DlssNr_FinishedReady.h"
 #include <dlssnr/DlssNr_OpticalMotion.h>
+#include <dlssnr/DlssNr_FinishedDx11Rules.h>
 #include <native/NativeLowLatencyRule.h>
 #include <dlssnr/DlssNr_StreamlinePicture.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
@@ -7187,12 +7188,18 @@ void RetryAfterFailure()
 }
 
 #include "DlssNr_Late.inl"
+#include "DlssNr_FinishedDx11.inl"
 
 // Reads the game's parameter block and runs the pass on what it finds.
 //
 // This is the call site's job, not the pass's. A caller that has the resources in hand -- a
 // reprojection stage, a frame generation path, anything that is not the upscaler seam -- calls
 // RunPass directly and never touches an NGX parameter block.
+// When NR last ran at the game's upscaler call (before or after SR, not Finished Picture): the present-side Finished
+// Picture pass shares this pass's model on a D3D11 game (DLSS on 12) and on the Vulkan bridge, and must not release it
+// while this placement uses it (UpscalerSeamUsedMs)
+std::atomic<double> g_seamUsedMs { 0.0 };
+
 void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* params, bool beforeUpscale,
                       ID3D12CommandQueue* timingQueue, bool rayReconstruction, unsigned long long submissionEpoch,
                       uint32_t gameFeature)
@@ -7411,11 +7418,24 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
     {
         if (!cfg.DlssNrEnabled.value_or_default())
         { DeferredSr::Cancel(); Late::Cancel(); return; }
+        // A D3D11 game's DLSS w/Dx12 (frame generation off): nothing at this seam. Its guides are copied after the
+        // call returns, at the D3D11 upscaler entry (dlssnr/DlssNr_FinishedDx11.cpp), for every D3D11 upscaler alike,
+        // and NR runs at the game's present (native/NativeDriverDx11.cpp). Running before SR stays refused there.
+        // With OptiScaler's frame generation too (Dx11wDx12SC): NR runs at its present, before frame generation takes
+        // the picture (NativeMotionDx11::OnFGPresent), as native D3D12 Finished Picture runs before FG
+        if (timingQueue && State::Instance().api == API::DX11 &&
+            (State::Instance().swapchainInteropApi == SwapchainInteropApi::None ||
+             State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12))
+        {
+            DeferredSr::Cancel();
+            Late::Cancel();
+            return;
+        }
         if (timingQueue || State::Instance().swapchainInteropApi != SwapchainInteropApi::None)
         {
             DeferredSr::Cancel();
             Late::Cancel();
-            Late::Say("Finished Picture needs a native DirectX 12 or Vulkan game.");
+            Late::Say("Finished Picture does not run through this swap chain bridge.");
             return;
         }
         // Refuse before capture, pre-SR NR and private DLSS, not only when Present discards output.
@@ -7446,6 +7466,8 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
         return;
     }
     Late::Cancel();
+    if (cfg.DlssNrEnabled.value_or_default())
+        g_seamUsedMs.store(Util::MillisecondsNow(), std::memory_order_relaxed);
     if (!cfg.DlssNrEnabled.value_or_default() || !cfg.DlssNrDeferredDlss.value_or_default() || rayReconstruction)
     {
         DeferredSr::Cancel();
@@ -8389,6 +8411,8 @@ void Shutdown()
     Late::nativeHdr = {};
     g_compose.reset();
 }
+
+double UpscalerSeamUsedMs() { return g_seamUsedMs.load(std::memory_order_relaxed); }
 
 bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoch)
 {

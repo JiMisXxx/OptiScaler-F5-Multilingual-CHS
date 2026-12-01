@@ -835,12 +835,13 @@ class Config
     // when unset) as a synthetic upscaler call (render size == output size, no jitter: no reconstruction; the backend's
     // pass runs only with NativeUpscalerPass true), so frame generation with the Upscaler input works in a
     // game that never calls an upscaler. Takes
-    // priority over NativeInput. Changes apply at once. In a D3D11 game, FGInput=Upscaler replaces the game's swap chain
-    // with with_dx12::Dx11wDx12SC; this and NativeInput then run from its present (native/NativeDriverDx11.cpp's
-    // OnFGPresent, with_dx12/dx11_with_dx12_sc.cpp's _ApplyNativeInputToFGBackBuffer), while Finished Picture NR (the
-    // D3D12 swap chain path) does nothing there. The menu's "NR + frame generation" mode (Optical F5Low page): it
-    // sets NativeDepthFinder, NativeMotion and this together, clears NativeInput, and switches NR Pass at: off Finished
-    // Picture if it was on (see dlssnr/DlssNr_NativeMode.h). See native/VirtualUpscalerDriver.h.
+    // priority over NativeInput. Changes apply at once. In a D3D11 game, FGInput=Upscaler replaces the game's swap
+    // chain with with_dx12::Dx11wDx12SC; this and NativeInput then run from its present (native/NativeDriverDx11.cpp's
+    // OnFGPresent, with_dx12/dx11_with_dx12_sc.cpp's _ApplyNativeInputToFGBackBuffer); Finished Picture on a D3D11 game
+    // that calls its own upscaler runs there too, before frame generation (RunGameGuides). The menu's "NR + frame
+    // generation" mode (Optical F5Low page): it sets NativeDepthFinder, NativeMotion and this together, clears
+    // NativeInput, and switches NR Pass at: off Finished Picture if it was on (see dlssnr/DlssNr_NativeMode.h). See
+    // native/VirtualUpscalerDriver.h.
     CustomOptional<bool> DlssNrNativeUpscaler { false };
     // NativeUpscalerPass: with NativeUpscaler on, whether the upscaler backend evaluates the picture (Neural Rendering on
     // or off). Auto (unset) and false: it does not. The backend only keeps frame generation's Upscaler input alive, and
