@@ -271,9 +271,26 @@ jobs:
         $builtFrom = "Built from ``${{ steps.pick_branch.outputs.branch }}`` at $(git rev-parse --short HEAD)"
 
         # Get commit messages excluding .yml file commits
-        $commits = git log --since="1 day ago" --pretty=format:"%h %s (%an)" --abbrev-commit --no-merges --first-parent
+        # Work reaches the release branch as merged PRs: list the branch's own first-parent commits (merges included;
+        # with --no-merges as well nothing was left) and show a PR merge as "#N <PR title> (author)".
+        $us = [string][char]0x1f
+        $rs = [string][char]0x1e
+        $raw = (git log --since="1 day ago" --first-parent --pretty=format:"%h$us%s$us%b$us%an$rs") -join "`n"
+        $commits = @()
+        foreach ($record in ($raw -split $rs)) {
+            $fields = $record.Trim() -split $us
+            if ($fields.Count -lt 4 -or -not $fields[0]) { continue }
+            $subject = $fields[1]
+            if ($subject -match '^Merge pull request #(\d+) from ([^/]+)/') {
+                $title = ($fields[2] -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+                if (-not $title) { $title = $subject }
+                $commits += "#$($Matches[1]) $($title.Trim()) ($($Matches[2]))"
+            }
+            elseif ($subject -notmatch '^Merge ') {
+                $commits += "$($fields[0]) $subject ($($fields[3].Trim()))"
+            }
+        }
         
-        $commits = $commits -split "`n"
 
         # If no commits are found, cancel the workflow
         if (-not $commits) {          
