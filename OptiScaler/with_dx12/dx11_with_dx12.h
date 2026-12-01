@@ -148,7 +148,9 @@ class Dx11WithDx12
 
     static bool SyncDx11ToDx12();
     static bool SyncDx12ToDx11();
-    static bool CopyUpscalerOutputToDx11(UINT frameIndex);
+    // InView: rectangle of the shared output copied to InDstX/InDstY, nullptr copies the whole texture
+    static bool CopyUpscalerOutputToDx11(UINT frameIndex, const D3D11_BOX* InView = nullptr, UINT InDstX = 0,
+                                         UINT InDstY = 0);
 
     static bool CheckMask(ResourceMask mask, ResourceMask resource);
 
