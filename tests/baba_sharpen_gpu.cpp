@@ -500,6 +500,34 @@ int main()
         }
     }
 
+    // flat dark patches: nothing to sharpen, so nothing may be added (the network alone answers about +0.007 there,
+    // which lifted dark linear values before its flat patch answer was subtracted)
+    {
+        int w = 40, h = 40;
+        for (int model = 0; model < 2; model++)
+            for (float level : { 0.0001f, 0.002f, 0.02f, 0.2f })
+            {
+                std::vector<float> img(w * h * 4);
+                for (int i = 0; i < w * h; i++)
+                {
+                    img[i * 4 + 0] = img[i * 4 + 1] = img[i * 4 + 2] = level;
+                    img[i * 4 + 3] = 1.0f;
+                }
+                auto k = Base(w, h);
+                k.HdrInput = 1;
+                k.Sharpness = 2.0f;
+                k.Model = model;
+                auto out = gpu.Run(img, w, h, k);
+                float worst = 0;
+                for (int i = 0; i < w * h; i++)
+                    worst = std::max(worst, std::abs(out[i * 4 + 1] / level - 1.0f));
+                bool ok = worst < 1e-3f;
+                fails += !ok;
+                printf("%s flat patch %.4f model %c: worst relative change %.2e\n", ok ? "PASS" : "FAIL", level,
+                       'A' + model, worst);
+            }
+    }
+
     printf("%s (%d failed)\n", fails ? "FAILED" : "ALL PASS", fails);
     return fails ? 1 : 0;
 }

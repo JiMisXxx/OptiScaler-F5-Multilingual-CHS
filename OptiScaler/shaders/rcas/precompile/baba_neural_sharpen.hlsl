@@ -366,18 +366,71 @@ float3 ApplyMasDebugTint(float3 color, float baseSharpness, float adaptiveSharpn
 float RunNetA(float taps[9]) { BABA_LAYER1(A_) BABA_TAIL(A_) }
 float RunNetB(float taps[9]) { BABA_LAYER1(B_) BABA_TAIL(B_) }
 
-// The network's answer for a flat patch (all 9 taps = mean). Layer 1 then reduces to the bias plus the mean times the
-// summed weights, which are compile time constants
-#define BABA_FLAT_SUM(P, g)                                                                                            \
-    (P##Local_W[g] + P##Local_W[3 + g] + P##Local_W[6 + g] + P##Local_W[9 + g] + P##Local_W[12 + g] +                  \
-     P##Local_W[15 + g] + P##Local_W[18 + g] + P##Local_W[21 + g] + P##Local_W[24 + g])
+// BEGIN GENERATED FLAT PATCH (tools/gen_baba_flat.py)
+// Network answer for a flat patch (all 9 taps = mean). With one input and PReLU activations it is piecewise
+// linear in mean: a base line plus a hinge at every breakpoint, the same function as RunNetA/B on a flat patch
+// (float32 differs ~1e-6). Exact for any mean. Regenerate with tools/gen_baba_flat.py if the weights change.
+float RunNetFlatA(float mean)
+{
+    float r = -3.9019019 + 0.546646152 * (mean - -7.13224087);
+    r += 0.00874072098 * max(mean - -6.13224087, 0.0);
+    r += -0.161559872 * max(mean - -2.51984802, 0.0);
+    r += 0.236969792 * max(mean - -0.707216964, 0.0);
+    r += 0.0909796854 * max(mean - -0.431024405, 0.0);
+    r += 0.986959893 * max(mean - -0.393120241, 0.0);
+    r += -0.0126240685 * max(mean - -0.342916063, 0.0);
+    r += -0.218456128 * max(mean - -0.288253671, 0.0);
+    r += -0.00634175929 * max(mean - -0.188603808, 0.0);
+    r += -1.06977892 * max(mean - -0.166516498, 0.0);
+    r += 0.29133488 * max(mean - -0.134214626, 0.0);
+    r += -0.127722376 * max(mean - -0.116665666, 0.0);
+    r += 0.37837272 * max(mean - -0.029243185, 0.0);
+    r += -0.828078986 * max(mean - -0.0286011566, 0.0);
+    r += 0.131543844 * max(mean - -0.0248930743, 0.0);
+    r += 0.248268477 * max(mean - -0.0182633031, 0.0);
+    r += -0.32018676 * max(mean - -0.0153030933, 0.0);
+    r += -0.150968174 * max(mean - 0.0142510684, 0.0);
+    r += -0.0572397387 * max(mean - 0.0247515684, 0.0);
+    r += 0.000115763535 * max(mean - 0.0550066773, 0.0);
+    r += 0.0305009873 * max(mean - 0.0970190306, 0.0);
+    r += 0.0681568495 * max(mean - 0.135350655, 0.0);
+    r += -0.225701032 * max(mean - 0.16767087, 0.0);
+    r += 0.138205237 * max(mean - 0.176185386, 0.0);
+    r += 0.0379811556 * max(mean - 0.614819645, 0.0);
+    r += 0.312393273 * max(mean - 0.87862861, 0.0);
+    r += -0.325835521 * max(mean - 0.879908311, 0.0);
+    return r;
+}
 
-#define BABA_FLAT_LAYER1(P)                                                                                            \
-    float4 L1[3] = { P##Local_B[0] + mean * BABA_FLAT_SUM(P, 0), P##Local_B[1] + mean * BABA_FLAT_SUM(P, 1),           \
-                     P##Local_B[2] + mean * BABA_FLAT_SUM(P, 2) };
-
-float RunNetFlatA(float mean) { BABA_FLAT_LAYER1(A_) BABA_TAIL(A_) }
-float RunNetFlatB(float mean) { BABA_FLAT_LAYER1(B_) BABA_TAIL(B_) }
+float RunNetFlatB(float mean)
+{
+    float r = -7.31707361 + 0.9881247 * (mean - -7.33907306);
+    r += -0.0116653469 * max(mean - -6.33907306, 0.0);
+    r += -0.106688302 * max(mean - -1.54762899, 0.0);
+    r += 0.24397645 * max(mean - -0.853032169, 0.0);
+    r += -0.418580678 * max(mean - -0.794003818, 0.0);
+    r += 0.0136815823 * max(mean - -0.670213588, 0.0);
+    r += 1.09211718 * max(mean - -0.480572785, 0.0);
+    r += -0.88947729 * max(mean - -0.478424577, 0.0);
+    r += 1.34960286 * max(mean - -0.409868462, 0.0);
+    r += -1.11449681 * max(mean - -0.200443822, 0.0);
+    r += -0.395228421 * max(mean - -0.0118680346, 0.0);
+    r += -3.19110155 * max(mean - 0.00632336345, 0.0);
+    r += 2.92045777 * max(mean - 0.00779963788, 0.0);
+    r += -0.545743344 * max(mean - 0.0141646869, 0.0);
+    r += 0.481058718 * max(mean - 0.0357847242, 0.0);
+    r += -0.74665312 * max(mean - 0.0409117462, 0.0);
+    r += 0.248145308 * max(mean - 0.0582469816, 0.0);
+    r += -0.287864644 * max(mean - 0.0862950278, 0.0);
+    r += -0.287965472 * max(mean - 0.0877899551, 0.0);
+    r += 0.666144589 * max(mean - 0.0947852013, 0.0);
+    r += -0.00776714227 * max(mean - 0.807396932, 0.0);
+    r += -0.189051204 * max(mean - 1.0197797, 0.0);
+    r += -0.0227799605 * max(mean - 1.32739829, 0.0);
+    r += 0.0473390024 * max(mean - 1.772652, 0.0);
+    return r;
+}
+// END GENERATED FLAT PATCH
 
 // -----------------------------------------------------------------------------
 
