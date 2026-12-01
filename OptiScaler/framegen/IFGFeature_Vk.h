@@ -4,6 +4,7 @@
 
 #include <shaders/ui_unblend/UiUnblend_Vk.h>
 #include <shaders/resource_flip/RF_Vk.h>
+#include <shaders/velocity_convert/VC_Vk.h>
 
 #include <vulkan/vulkan.h>
 
@@ -46,6 +47,7 @@ class IFGFeature_Vk : public virtual IFGFeature
     std::atomic<uint8_t> _uiUnblendPending[BUFFER_COUNT] {};
     std::unique_ptr<RF_Vk> _depthFlip;
     std::unique_ptr<RF_Vk> _mvFlip;
+    std::unique_ptr<VelocityConvert_Vk> _velocityConvert;
 
     std::vector<VkDeviceQueueCreateInfo> _queueCreateInfos;
     std::vector<std::vector<float>> _queuePriorities;
