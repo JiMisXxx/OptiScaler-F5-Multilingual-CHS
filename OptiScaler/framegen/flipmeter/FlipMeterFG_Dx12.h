@@ -56,6 +56,9 @@ class FlipMeterFG_Dx12 : public virtual IFGFeature_Dx12
     static constexpr UINT IdleAfterFrames = 4;
     UINT _framesWithoutInputs = 0;
 
+    // Count the swapchain proxy was last told, _framesToInterpolate is what is shown (0 while not metering)
+    UINT _proxyCount = 0;
+
     // Generated frames per game frame the output currently aims for
     UINT TargetCount() const;
 

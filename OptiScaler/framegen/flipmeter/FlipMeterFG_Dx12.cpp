@@ -367,6 +367,7 @@ void FlipMeterFG_Dx12::Activate()
     _framesWithoutInputs = 0;
     _maxInterpolationCount = MaxInterpolationCount();
     _framesToInterpolate = (int) TargetCount();
+    _proxyCount = (UINT) _framesToInterpolate;
 
     _proxy->SetGeneratedPerFrame(_framesToInterpolate);
 }
@@ -780,6 +781,7 @@ bool FlipMeterFG_Dx12::Dispatch(int fIndex)
         {
             LOG_INFO("No Depth or Velocity for {} frames, metering off until they come back", IdleAfterFrames);
             _framesToInterpolate = 0;
+            _proxyCount = 0;
             _proxy->SetGeneratedPerFrame(0);
         }
         else if (_framesWithoutInputs < IdleAfterFrames)
@@ -794,16 +796,21 @@ bool FlipMeterFG_Dx12::Dispatch(int fIndex)
 
     const UINT count = TargetCount();
 
-    if (count != (UINT) _framesToInterpolate)
+    if (count != _proxyCount)
     {
-        LOG_INFO("Interpolation count changed {} -> {}", _framesToInterpolate, count);
-        _framesToInterpolate = (int) count;
+        LOG_INFO("Interpolation count changed {} -> {}", _proxyCount, count);
+        _proxyCount = count;
         _proxy->SetGeneratedPerFrame(count);
     }
 
     // The swapchain only shows generated frames while the driver paces them, it applies a new count with its next
-    // present
-    if (count == 0 || !_proxy->IsMetering())
+    // present. Until then nothing is generated: the count and IsGenerating() say so, or the FPS cap and the base FPS
+    // would be divided by frames that are never shown
+    const bool metering = _proxy->IsMetering();
+    _framesToInterpolate = metering ? (int) count : 0;
+    _generationOff = !metering;
+
+    if (count == 0 || !metering)
         return false;
 
     auto depth = GetResource(FG_ResourceType::Depth, fIndex);
