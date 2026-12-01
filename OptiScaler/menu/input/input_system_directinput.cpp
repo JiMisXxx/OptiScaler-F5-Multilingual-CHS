@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "input_system_internal.h"
+#include "input_system_di_filter.h"
 
 #include <hooks/Kernel_Hooks.h>
 
@@ -1286,7 +1287,7 @@ HRESULT WINAPI hkDirectInputGetDeviceData(void* device, DWORD objectDataSize, LP
         std::unique_lock lock(_state.Mutex);
 
         // Never walk past the buffer the game handed in, whatever count comes back.
-        const DWORD entries = (std::min)(*inOut, requested);
+        const DWORD entries = (std::min) (*inOut, requested);
         const DWORD time = GetTickCount();
 
         for (DWORD i = 0; i < entries; i++)
@@ -1331,27 +1332,9 @@ HRESULT WINAPI hkDirectInputGetDeviceData(void* device, DWORD objectDataSize, LP
 
     for (int reads = 1;; ++reads)
     {
-        for (DWORD i = 0; i < count; ++i)
-        {
-            auto* event = reinterpret_cast<DIDEVICEOBJECTDATA_DX3*>(reinterpret_cast<BYTE*>(data) + i * objectDataSize);
-            const bool isButton = IsDirectInputButton(kind, event->dwOfs);
-            const bool isDown = (event->dwData & 0x80) != 0;
-
-            // The menu's own tick counts as menu time, it has the key that closed it
-            const bool blocked =
-                shouldBlock || (blockedUntil.has_value() && static_cast<LONG>(event->dwTimeStamp - *blockedUntil) <= 0);
-
-            if (blocked && !(isButton && !isDown && downSeenByGame[event->dwOfs]))
-                continue;
-
-            if (isButton && !peek)
-                downSeenByGame[event->dwOfs] = isDown;
-
-            if (kept != i)
-                std::memmove(reinterpret_cast<BYTE*>(data) + kept * objectDataSize, event, objectDataSize);
-
-            kept++;
-        }
+        kept = FilterDirectInputEvents(reinterpret_cast<BYTE*>(data), objectDataSize, count, shouldBlock, blockedUntil,
+                                       peek, downSeenByGame,
+                                       [kind](DWORD offset) { return IsDirectInputButton(kind, offset); });
 
         if (kept != 0 || count == 0 || count < requested || peek || reads == MaxReads)
             break;
