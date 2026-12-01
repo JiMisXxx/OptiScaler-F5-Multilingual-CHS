@@ -7,11 +7,11 @@
 using Microsoft::WRL::ComPtr;
 
 ID3D11Resource* IFeature_Dx11::SubrectInput(ID3D11DeviceContext* InContext, ID3D11Resource* InResource,
-                                            SubrectSlot InSlot)
+                                            SubrectSlot InSlot, bool InFullView)
 {
     const auto& rect = GetSubrect(InSlot);
 
-    if (InResource == nullptr || !rect.HasOffset())
+    if (InResource == nullptr || (!rect.HasOffset() && !InFullView))
         return InResource;
 
     ComPtr<ID3D11Texture2D> texture;
@@ -21,6 +21,9 @@ ID3D11Resource* IFeature_Dx11::SubrectInput(ID3D11DeviceContext* InContext, ID3D
 
     D3D11_TEXTURE2D_DESC desc {};
     texture->GetDesc(&desc);
+
+    if (!rect.HasOffset() && !rect.IsPartOf(desc.Width, desc.Height))
+        return InResource;
 
     if (!SubrectFits(InSlot, rect, desc.Width, desc.Height))
         return InResource;
@@ -36,6 +39,7 @@ ID3D11Resource* IFeature_Dx11::SubrectInput(ID3D11DeviceContext* InContext, ID3D
         return InResource;
     }
 
+    _subrectCopied[(size_t) InSlot] = copy->Buffer();
     return copy->Buffer();
 }
 
@@ -92,6 +96,7 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
     }
 
     auto result = true;
+    _subrectCopied = {};
 
     ComPtr<ID3D11ShaderResourceView> restoreSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
     ComPtr<ID3D11SamplerState> restoreSamplerStates[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
@@ -178,6 +183,12 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
     InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, &paramMotion);
     InParameters->Get(NVSDK_NGX_Parameter_Depth, &paramDepth);
 
+    // The output base is needed before EvaluateInternal, which reads them again with this frame's render size.
+    // Kept as a copy, the backend reads the zeroed base when we place the output.
+    ReadSubrects(InParameters);
+    const Subrect outputRect = GetSubrect(SubrectSlot::Output);
+    bool placeOutput = false;
+
     // Order is important as that's the order of shader dispatch
     std::vector<ShaderPass> pipeline;
 
@@ -209,6 +220,13 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
                   return true;
               } });
     }
+
+    // RCAS works on the view at (0, 0), reuse the backend's copies or crop for native subrect backends
+    auto viewInput = [&](SubrectSlot slot, ID3D11Resource* resource)
+    {
+        auto copied = _subrectCopied[(size_t) slot];
+        return copied != nullptr ? copied : SubrectInput(InDeviceContext, resource, slot, placeOutput);
+    };
 
     _actualSharpness.reset();
     if (useRcas)
@@ -267,9 +285,11 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
                                      rcasConstants.CameraFar = Config::Instance()->FsrCameraFar.value_or_default();
                                  }
 
-                                 if (!RCAS->Dispatch(Device, InDeviceContext, (ID3D11Texture2D*) input,
-                                                     (ID3D11Texture2D*) paramMotion, rcasConstants,
-                                                     (ID3D11Texture2D*) output, (ID3D11Texture2D*) paramDepth))
+                                 auto motion = (ID3D11Texture2D*) viewInput(SubrectSlot::MV, paramMotion);
+                                 auto depth = (ID3D11Texture2D*) viewInput(SubrectSlot::Depth, paramDepth);
+
+                                 if (!RCAS->Dispatch(Device, InDeviceContext, (ID3D11Texture2D*) input, motion,
+                                                     rcasConstants, (ID3D11Texture2D*) output, depth))
                                  {
                                      Config::Instance()->RcasEnabled.set_volatile_value(false);
                                      return false;
@@ -340,6 +360,51 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
                              } });
     }
 
+    // The upscaler and the passes work on the view at (0, 0) of our buffers, this last pass writes it to the output
+    // base. Upscalers write only their view by themselves, at (0, 0) or at the base for native subrect ones, but the
+    // passes write the whole texture over the other views.
+    const bool nativeSubrects = upscaler == Upscaler::XeSS || upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD;
+
+    D3D11_TEXTURE2D_DESC outputDesc {};
+    ComPtr<ID3D11Texture2D> outputTexture;
+
+    if (paramOutput != nullptr && paramOutput->QueryInterface(IID_PPV_ARGS(&outputTexture)) == S_OK)
+        outputTexture->GetDesc(&outputDesc);
+
+    if (outputTexture && outputRect.IsPartOf(outputDesc.Width, outputDesc.Height) &&
+        (!pipeline.empty() || (outputRect.HasOffset() && !nativeSubrects)) &&
+        SubrectFits(SubrectSlot::Output, outputRect, outputDesc.Width, outputDesc.Height))
+    {
+        auto& slotCopy = SubrectCopy[(size_t) SubrectSlot::Output];
+
+        if (slotCopy == nullptr)
+            slotCopy = std::make_unique<RC_Dx11>("Subrect Copy", Device);
+
+        // By value, the lambdas run after this scope
+        RC_Dx11* copy = slotCopy.get();
+
+        if (copy->IsInit())
+        {
+            pipeline.push_back(
+                { // Setup
+                  [&, copy](ID3D11Resource* nextOutput) -> ID3D11Resource*
+                  {
+                      if (!copy->CreateBufferResource(Device, nextOutput, outputRect.Width, outputRect.Height))
+                          return nullptr;
+
+                      placeOutput = true;
+                      return copy->Buffer();
+                  },
+
+                  // Dispatch
+                  [&, copy](ID3D11Resource* input, ID3D11Resource* output) -> bool
+                  {
+                      return copy->Dispatch(InDeviceContext, (ID3D11Texture2D*) input, (ID3D11Texture2D*) output, 0, 0,
+                                            outputRect.X, outputRect.Y, outputRect.Width, outputRect.Height);
+                  } });
+        }
+    }
+
     // RCAS setup and DLSS zero the game's sharpness, restored after EvaluateInternal
     float originalSharpness = 0.0f;
     bool hasSharpness =
@@ -361,6 +426,12 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
     // Upscaler will write to the first active shader, or just output
     InParameters->Set(NVSDK_NGX_Parameter_Output, currentTarget);
 
+    if (placeOutput)
+    {
+        InParameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0u);
+        InParameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0u);
+    }
+
     UpscalerTime->Start(InDeviceContext);
 
     auto evalResult = EvaluateInternal(InDeviceContext, InParameters);
@@ -369,6 +440,12 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
 
     // The game's own output goes back on every exit
     InParameters->Set(NVSDK_NGX_Parameter_Output, paramOutput);
+
+    if (placeOutput)
+    {
+        InParameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, outputRect.X);
+        InParameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, outputRect.Y);
+    }
 
     if (hasSharpness)
         InParameters->Set(NVSDK_NGX_Parameter_Sharpness, originalSharpness);
