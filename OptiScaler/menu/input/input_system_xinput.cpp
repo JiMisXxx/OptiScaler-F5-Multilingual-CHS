@@ -302,6 +302,10 @@ bool RemoveXInputHooksLocked()
     {
         auto& hooks = XInputModules[i];
 
+        // An unloaded module took its hooks with it, there is nothing to detach (and the trampolines are gone)
+        if (hooks.Module != nullptr && GetModuleHandleW(XInputModuleNames[i]) != hooks.Module)
+            continue;
+
         if (hooks.GetState != nullptr)
             DetourDetach(reinterpret_cast<PVOID*>(&hooks.GetState), XInputGetStateDetours[i]);
 
