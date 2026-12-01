@@ -36,10 +36,10 @@ bool Nvngx_RRDllProxy::InitDx12(ID3D12Device* InDevice)
 
     if (ngx.D3D12_Init_Ext != nullptr)
         result = ngx.D3D12_Init_Ext(state.NVNGX_ApplicationId, state.NVNGX_ApplicationDataPath.c_str(), InDevice,
-                                state.NVNGX_Version, &fcInfo);
+                                    state.NVNGX_Version, &fcInfo);
     else
         result = ngx.D3D12_Init(state.NVNGX_ApplicationId, state.NVNGX_ApplicationDataPath.c_str(), InDevice, &fcInfo,
-                            state.NVNGX_Version);
+                                state.NVNGX_Version);
 
     LOG_INFO("Result: {:X}", (UINT) result);
 
@@ -65,10 +65,11 @@ bool Nvngx_RRDllProxy::InitVulkan(VkInstance InInstance, VkPhysicalDevice InPD, 
     NVSDK_NGX_Result result;
 
     if (ngx.VULKAN_Init_Ext2 != nullptr)
-        result =
-            ngx.VULKAN_Init_Ext2(appId, dataPath, InInstance, InPD, InDevice, InGIPA, InGDPA, state.NVNGX_Version, &fcInfo);
+        result = ngx.VULKAN_Init_Ext2(appId, dataPath, InInstance, InPD, InDevice, InGIPA, InGDPA, state.NVNGX_Version,
+                                      &fcInfo);
     else if (ngx.VULKAN_Init != nullptr)
-        result = ngx.VULKAN_Init(appId, dataPath, InInstance, InPD, InDevice, InGIPA, InGDPA, &fcInfo, state.NVNGX_Version);
+        result =
+            ngx.VULKAN_Init(appId, dataPath, InInstance, InPD, InDevice, InGIPA, InGDPA, &fcInfo, state.NVNGX_Version);
     else
         result = ngx.VULKAN_Init_Ext(appId, dataPath, InInstance, InPD, InDevice, state.NVNGX_Version, &fcInfo);
 

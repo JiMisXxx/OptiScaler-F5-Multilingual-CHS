@@ -44,7 +44,8 @@ bool DLSSFeatureDx11::InitInternal(ID3D11DeviceContext* InContext, NVSDK_NGX_Par
 
     do
     {
-        // A custom NGX runtime (custom\<name>\dlss) keeps its own init state in its module; NVIDIA's uses the shared one
+        // A custom NGX runtime (custom\<name>\dlss) keeps its own init state in its module; NVIDIA's uses the shared
+        // one
         if (_custom != nullptr && !_custom->dx11Inited)
         {
             // LoadCustom already checked its functions

@@ -46,6 +46,6 @@ void Nvngx_Custom::LoadLibraries()
     }
 
     LOG_INFO("Custom Nvngx FG provider {} ready (D3D12 {}, Vulkan {}, max fake frames {}, antighosting {}.{})", _name,
-             ngx.D3D12_Init != nullptr, ngx.VULKAN_Init != nullptr, getMaxFakeFramesCount(),
-             antighostingVersion.major, antighostingVersion.minor);
+             ngx.D3D12_Init != nullptr, ngx.VULKAN_Init != nullptr, getMaxFakeFramesCount(), antighostingVersion.major,
+             antighostingVersion.minor);
 }
