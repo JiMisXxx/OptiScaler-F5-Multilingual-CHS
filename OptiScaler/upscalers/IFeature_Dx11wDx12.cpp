@@ -417,7 +417,7 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
     ID3D11UnorderedAccessView* restoreUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
     ID3D11RenderTargetView* restoreRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* restoreDSV = nullptr;
-    ComPtr<ID3D11ComputeShader> restoreCS = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> restoreCS = nullptr;
 
     // Feature level 11.0 has 8 UAV slots, the others are invalid calls there
     const UINT uavSlots =

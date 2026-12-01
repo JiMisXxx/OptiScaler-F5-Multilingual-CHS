@@ -521,7 +521,6 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
     for (UINT i = 0; i < uavCount; i++)
         rawUAVs[i] = restoreUAVs[i].Get();
     // Remove our UAVs first so restoring SRVs cannot collide with stale write bindings.
-    ID3D11UnorderedAccessView* nullUAVs[D3D11_1_UAV_SLOT_COUNT] {};
     InDeviceContext->CSSetUnorderedAccessViews(0, uavCount, nullUAVs, nullptr);
     InDeviceContext->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, rawSRVs);
     InDeviceContext->CSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, rawSamplers);
