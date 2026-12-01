@@ -71,8 +71,10 @@ enum class GameQuirk : uint64_t
     // Local Streamline Finished Picture handoff.
     Kcd2NrBeforeFg,
 
-    PadToMaxUpscaleSize, // FFX inputs: DLSS/XeSS stay at the max upscale size, padded inputs instead of a recreation
-                         // for every upscaleSize change (Split Fiction)
+    // FFX inputs: DLSS/XeSS stay at the max upscale size, padded inputs instead of a recreation for every
+    // upscaleSize change (Split Fiction)
+    PadToMaxUpscaleSize,
+
     // Don't forget to add the new entry to printQuirks
     _
 };
