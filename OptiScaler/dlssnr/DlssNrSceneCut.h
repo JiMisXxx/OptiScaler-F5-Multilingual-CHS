@@ -5,8 +5,10 @@
 //
 // The detector's answer arrives a few evaluates after the frame it judged (a readback, read once the GPU is past it).
 // By then the game may have flagged a reset itself: a cut it flagged on the frame before, on, or after the cut frame
-// counts as flagged by the game, and is not acted on. One it did not flag resets the model, in the Act mode only, and
-// at most once in kQuiet evaluates (a white flash is two cuts: into the white and back out).
+// counts as flagged by the game, and is not acted on. So does a cut on the evaluate right after one the game flagged:
+// a cut the picture takes a few frames to make (a blur or a quick dissolve) is found on each of them, and the game's
+// reset at its start covered the run. One it did not flag resets the model, in the Act mode only, and at most once in
+// kQuiet evaluates (a white flash is two cuts: into the white and back out).
 
 #include <cstdint>
 
@@ -30,7 +32,7 @@ constexpr float kThreshold = 0.45f;
 
 struct Outcome
 {
-    bool gameFlagged = false; // the game reset within a frame of the cut
+    bool gameFlagged = false; // the game reset within a frame of the cut, or of the found cut run it continues
     bool reset = false;       // reset the model now
 };
 
@@ -44,7 +46,9 @@ class Policy
     Outcome Found(unsigned long long cut, unsigned long long now, Mode mode)
     {
         Outcome o;
-        o.gameFlagged = GameResetBetween(cut == 0 ? 0 : cut - 1, cut + 1);
+        o.gameFlagged = GameResetBetween(cut == 0 ? 0 : cut - 1, cut + 1) || (_runFlagged && cut == _lastCut + 1);
+        _lastCut = cut;
+        _runFlagged = o.gameFlagged;
         ++found;
         ++(o.gameFlagged ? flagged : silent);
 
@@ -64,6 +68,8 @@ class Policy
         for (unsigned long long& r : _gameResets)
             r = 0;
         _quietUntil = 0;
+        _lastCut = 0;
+        _runFlagged = false;
     }
 
     unsigned long long found = 0;   // cuts the detector found
@@ -85,5 +91,7 @@ class Policy
     unsigned long long _gameResets[kKept] = {}; // evaluate + 1 of the latest game resets; 0 = none
     unsigned _next = 0;
     unsigned long long _quietUntil = 0;
+    unsigned long long _lastCut = 0; // the evaluate of the last cut found
+    bool _runFlagged = false;        // ... and whether the game flagged it (or the run it continued)
 };
 } // namespace DlssNrSceneCut
