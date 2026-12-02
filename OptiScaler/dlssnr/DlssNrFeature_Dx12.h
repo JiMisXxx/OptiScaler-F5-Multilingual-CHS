@@ -187,13 +187,7 @@ bool ApplyVirtualUpscalerInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandL
 // guides measured on this very picture in a list sent before this one on `queue`; NR takes `motion` (RGBA16F at the
 // picture's size, .xy in pixels, current to previous, resting in NON_PIXEL_SHADER_RESOURCE) and `mask` (the trust mask)
 // in place of the game's motion, the depth stays the game's. `reset`: the flow does not continue the last frame's.
-// Null: the game's motion.
-struct FinishedGameFlow
-{
-    ID3D12Resource* motion = nullptr;
-    ID3D12Resource* mask = nullptr;
-    bool reset = false;
-};
+// Null: the game's motion. (FinishedGameFlow is in DlssNr_FinishedGameFrame.h.)
 bool ApplyFinishedGameGuides(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd, ID3D12Resource* color,
                              ID3D12Resource* depth, ID3D12Resource* motion, const FinishedGameFrame& game,
                              DXGI_COLOR_SPACE_TYPE colorSpace, D3D12_RESOURCE_STATES pictureState,
