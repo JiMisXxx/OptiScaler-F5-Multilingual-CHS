@@ -36,8 +36,8 @@ void UpdateGameInputIntegration()
 
     // GameInputCreate is deliberately not patched. This runs every frame on the present thread
     // (on XeFG's presenter thread with frame generation), and GetModuleHandle sees GameInput.dll
-    // while the game is still loading it on another thread, so the patch can hit a code page
-    // whose protection the loader or another hook is changing: access violation writing
+    // while the game is still loading it on another thread. Most likely the patch then hit a
+    // code page whose protection the loader or another hook was changing: access violation writing
     // GameInput.dll+0x3880 (Kingdom Come: Deliverance II, #403). The hook only fed diagnostic
     // counters and did not block anything.
 }
