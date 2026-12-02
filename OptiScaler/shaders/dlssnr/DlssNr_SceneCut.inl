@@ -1,7 +1,7 @@
 // Scene cuts the game does not flag, on DLSS-NR's game input, on the D3D12 pass (menu: NR Options, "Reset NR on scene
 // cuts the game does not flag"; ini [DlssNr] SceneCut). That pass also runs a Vulkan game's Finished Picture (the game's
 // own guides, ApplyFinishedGameGuides) on the private D3D12 device, so it is found there too; NR at the game's DLSS call
-// on Vulkan (dlssnr/DlssNrFeature_Vk.cpp) has no detector yet.
+// on Vulkan has a detector of its own (dlssnr/DlssNr_SceneCut_Vk.inl, SceneCut=2 only).
 //
 // Everything that forgets the last scene -- the model's own history, Reuse detail between frames -- waits for the game's
 // reset flag. A game that cuts without it shows the old scene fading out over several frames. The scene-cut detector
