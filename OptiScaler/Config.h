@@ -308,7 +308,8 @@ class Config
     CustomOptional<bool> DlssNrRunBeforeSr { false };
     CustomOptional<bool> DlssNrFinishedPicture { false };
     // [DlssNr] MotionSource=auto|game|optical (auto = game): true takes Optical F5Low's flow as NR's motion at the
-    // Finished Picture while the game's own upscaler keeps running (native D3D12; dlssnr/DlssNr_OpticalMotion.h).
+    // Finished Picture while the game's own upscaler keeps running (native D3D12, and native Vulkan with the game's
+    // DLSS; dlssnr/DlssNr_OpticalMotion.h).
     CustomOptional<bool> DlssNrMotionSourceOptical { false };
     // Finished Picture on a game that renders on another queue than it presents on: how the present waits for the
     // frame (DlssNr_CrossQueueGate.h). 0 never (skip frames still rendering, as 0.1.39), 1 always, 2 always except

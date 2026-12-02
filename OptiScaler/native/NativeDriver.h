@@ -83,6 +83,25 @@ class NativeDriver
     // for the debug view the menu shows, `flowPreviewView` which (native/FlowDebugViews.h).
     RunResult RunFrame(IFrameSource& source, bool flowPreview, int flowPreviewView = 0);
 
+    // [DlssNr] MotionSource=optical on a native Vulkan game at the Finished Picture (native/NativeDriverVk.cpp): the
+    // adapter already acquired `input` with the game's guides (hasGameGuides; the depth, when there is one, R32_FLOAT
+    // at the game's allocation resting in COMMON). Measures the flow on input.picture with that depth, on
+    // source.Queue(), guides only, in a list sent before the caller's own Finished Picture list on the same queue; no
+    // Acquire, no Return, the picture is left as it came. `continues`: the last call was for the present right before
+    // (DlssNr::OpticalMotion::FlowContinues); otherwise the producer starts over. True with `flow` set when this
+    // present's guides were built and sent; they stay the producer's (the caller holds them while its list reads them).
+    struct GameGuideFlow
+    {
+        ID3D12Resource* motion = nullptr; // TrustMaskDx12::GuideMotion(), NON_PIXEL_SHADER_RESOURCE
+        ID3D12Resource* mask = nullptr;   // TrustMaskDx12::Mask()
+        bool reset = false;               // the flow does not continue the last frame's
+        // The producer's list for this present was sent, so its previous picture is now this one: the next present
+        // continues from it, also on the first frame after a reset, which builds no guides yet (no flow without a
+        // previous picture)
+        bool submitted = false;
+    };
+    bool RunFlowOnGameGuides(IFrameSource& source, const FrameInput& input, bool continues, GameGuideFlow& flow);
+
     // ImGui: one line for the mode in effect (waiting/failed, NR or the stabiliser on this picture, or why not).
     void DrawStatus();
 
@@ -108,6 +127,11 @@ class NativeDriver
   private:
     // Sets the producer's flow and trust settings from [DlssNr] NativeMotionProfile (and its Custom list)
     void ApplyMotionProfile();
+    // A producer on `device` (made, or made again for another device). False when it could not start: the status is
+    // Failed with the reason.
+    bool EnsureProducer(ID3D12Device* device);
+    // The depth view's look settings ([DlssNr] NativeDepthLinearize, ...), on the producer's flow
+    void ApplyDepthLook();
     void ReleaseVirtualUpscaler();
     void PauseVirtualUpscaler();
     void LogDiagnostics();

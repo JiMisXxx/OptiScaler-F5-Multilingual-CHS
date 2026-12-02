@@ -876,6 +876,9 @@ int main(int argc, char** argv)
             differs = plain.empty() || guideDepth.size() != plain.size() ? 1.0 : (double) n / plain.size();
         };
 
+        // The state the depth rests in: the D3D12 Finished Picture pass's copy (COPY_DEST), or a native Vulkan game's
+        // shared depth image (COMMON)
+        D3D12_RESOURCE_STATES depthState = D3D12_RESOURCE_STATE_COPY_DEST;
         const auto run = [&](ID3D12Resource* tex, const DlssNr::OpticalMotion::DepthRect& rect)
         {
             changeInput = [&](native::FrameInput& in)
@@ -886,7 +889,7 @@ int main(int argc, char** argv)
                 in.depthWidth = rect.allocationWidth;
                 in.depthHeight = rect.allocationHeight;
                 in.depthReversed = true;
-                in.depthState = D3D12_RESOURCE_STATE_COPY_DEST;
+                in.depthState = depthState;
             };
             extra.gameDepth = true;
             DlssNr::OpticalMotion::DepthTransformForRect(rect, kWidth, kHeight, extra.depthTransform);
@@ -924,11 +927,30 @@ int main(int argc, char** argv)
                     r.flowValid && r.nativeRan && differs < 0.015 && !outside);
         ok &= Check("... and does not distrust the whole picture", r.distrustedShare < 0.5f);
 
+        // Native Vulkan (native/NativeDriverVk.cpp): the game's depth is a shared R32_FLOAT image at the game's
+        // allocation, resting in COMMON, placed by the call's depth base and render size
+        const auto vulkanRect = DlssNr::OpticalMotion::DepthRectForGameCall(1100, 700, 40, 24, 853, 480);
+        auto tex3 = gameDepth(vulkanRect);
+        Change(gpu, tex3.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        gpu.Submit();
+        depthState = D3D12_RESOURCE_STATE_COMMON;
+        r = run(tex3.Get(), vulkanRect);
+        depthState = D3D12_RESOURCE_STATE_COPY_DEST;
+        compare(differs, outside);
+        printf("  native Vulkan, depth in COMMON: %.4f differs\n", differs);
+        ok &= Check("the Vulkan game's depth in COMMON lines up as the D3D12 copy does",
+                    r.submitted && differs < 0.01 && !outside);
+
+        // ... and is left in COMMON (the debug layer checks the barrier from it)
+        Change(gpu, tex3.Get(), D3D12_RESOURCE_STATE_COMMON, kRead);
+        gpu.Submit();
+
         extra.gameDepth = false;
         extra.depthTransform[0] = extra.depthTransform[1] = 1.0f;
         extra.depthTransform[2] = extra.depthTransform[3] = 0.0f;
         keep.push_back(tex);
         keep.push_back(tex2);
+        keep.push_back(tex3);
         readGuideDepth = false;
     }
 
