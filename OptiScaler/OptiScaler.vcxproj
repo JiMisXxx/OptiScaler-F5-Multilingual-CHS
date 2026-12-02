@@ -537,6 +537,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_ExposureScanRecord.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureScanSource.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureScanCore.h" />
+    <ClInclude Include="dlssnr\DlssNr_ExposureScanGate.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureScanShape.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureAuto.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureAutoScan.h" />

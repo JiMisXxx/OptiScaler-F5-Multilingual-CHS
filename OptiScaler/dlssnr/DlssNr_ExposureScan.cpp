@@ -3,6 +3,7 @@
 #include "DlssNr_ExposureScan.h"
 #include "DlssNr_ExposureAutoScan.h"
 #include "DlssNr_ExposureScanCore.h"
+#include "DlssNr_ExposureScanGate.h"
 #include "DlssNr_ExposureScanRecord.h"
 #include "DlssNr_ExposureScanShape.h"
 #include "DlssNr_ExposureScanSource.h"
@@ -14,6 +15,7 @@
 #include <Util.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -230,7 +232,17 @@ bool AskedFor()
            Config::Instance()->DlssNrRecordExposureScan.value_or_default();
 }
 
-bool Wanted() { return AskedFor() || AutoScan::On(); }
+// Whether NR's frames are finished pictures (NoteFinishedPicture, DlssNr_ExposureScanGate.h). Read by the resource
+// hooks on the game's threads, so atomic.
+std::atomic<int> g_finishedPicture { DlssNrExposureScanGate::kNoFrameYet };
+
+bool FinishedPictureNow()
+{
+    return DlssNrExposureScanGate::FinishedPictureNow(g_finishedPicture.load(std::memory_order_relaxed),
+                                                      Config::Instance()->DlssNrFinishedPicture.value_or_default());
+}
+
+bool Wanted() { return DlssNrExposureScanGate::Wanted(AskedFor(), AutoScan::On(), FinishedPictureNow()); }
 
 // Releases the D3D12 references whose last copy has retired (all of them when `all`: at feature teardown and shutdown,
 // where the GPU is done with them)
@@ -1448,7 +1460,25 @@ const char* Status()
 
 // The asked-for modes (the manual anchors, ScanExposure, RecordExposureScan): their menu and the game's exposure read
 // beside the meter for the recording. Auto scans too (AutoStatus), but shows only its own line.
-bool Scanning() { return AskedFor(); }
+bool Scanning() { return AskedFor() && !FinishedPictureNow(); }
+
+void NoteFinishedPicture(bool finishedPicture)
+{
+    const int was = g_finishedPicture.exchange(finishedPicture ? 1 : 0, std::memory_order_relaxed);
+
+    // Said when it changes, and only where the scan would otherwise run (the asked-for modes have no menu line). A few
+    // times per session: frames that alternate between the two would otherwise fill the log.
+    static std::atomic<int> said { 0 };
+    if (was != (finishedPicture ? 1 : 0) && (AskedFor() || AutoScan::On()) && said.fetch_add(1) < 8)
+        LOG_INFO("DLSS-NR exposure scan: {}",
+                 finishedPicture ? "off while NR runs on the finished picture (it keeps its own white point)"
+                                 : "runs (NR at the upscaler)");
+}
+
+bool PausedForFinishedPicture()
+{
+    return DlssNrExposureScanGate::Paused(AskedFor(), AutoScan::On(), FinishedPictureNow());
+}
 
 bool Holding()
 {
