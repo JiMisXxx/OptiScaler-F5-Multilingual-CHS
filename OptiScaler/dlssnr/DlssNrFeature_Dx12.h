@@ -183,10 +183,21 @@ bool ApplyVirtualUpscalerInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandL
 // its own upscaler (`depth` may be null; both rest in COMMON, at the game's allocation, and are left in it) and what
 // its call said about the frame (`game`). The picture is in `pictureState` on entry and is left in it. `epoch` is the
 // Vulkan present count.
+// `flow` ([DlssNr] MotionSource=optical on a native Vulkan game, dlssnr/DlssNr_OpticalMotion.h): Optical F5Low's
+// guides measured on this very picture in a list sent before this one on `queue`; NR takes `motion` (RGBA16F at the
+// picture's size, .xy in pixels, current to previous, resting in NON_PIXEL_SHADER_RESOURCE) and `mask` (the trust mask)
+// in place of the game's motion, the depth stays the game's. `reset`: the flow does not continue the last frame's.
+// Null: the game's motion.
+struct FinishedGameFlow
+{
+    ID3D12Resource* motion = nullptr;
+    ID3D12Resource* mask = nullptr;
+    bool reset = false;
+};
 bool ApplyFinishedGameGuides(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd, ID3D12Resource* color,
                              ID3D12Resource* depth, ID3D12Resource* motion, const FinishedGameFrame& game,
                              DXGI_COLOR_SPACE_TYPE colorSpace, D3D12_RESOURCE_STATES pictureState,
-                             unsigned long long epoch);
+                             unsigned long long epoch, const FinishedGameFlow* flow = nullptr);
 // Finished Picture on a Direct3D 11 game that calls its own upscaler (dlssnr/DlssNr_FinishedDx11Rules.h,
 // shaders/dlssnr/DlssNr_FinishedDx11.inl). At the game's D3D11 upscaler call: copies its depth (may be null) and
 // motion, D3D12 resources shared from D3D11 and resting in COMMON, into a ring slot on `queue` (the paired D3D12

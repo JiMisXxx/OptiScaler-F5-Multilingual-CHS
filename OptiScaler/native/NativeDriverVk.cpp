@@ -13,6 +13,7 @@
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <dlssnr/DlssNr_FinishedVk.h>
 #include <dlssnr/DlssNr_FinishedVkRules.h>
+#include <dlssnr/DlssNr_OpticalMotion.h>
 #include <framegen/IFGFeature.h>
 #include <misc/IdentifyGpu.h>
 #include <resource_tracking/GenericDepth_Vk.h>
@@ -79,6 +80,23 @@ std::atomic<bool> g_fpRan { false };
 // milliseconds)
 double g_fpActiveMs = 0.0;
 constexpr double kFpIdleMs = 10000.0; // as the other NR paths: ten seconds off, and the pass goes
+
+// [DlssNr] MotionSource=optical (dlssnr/DlssNr_OpticalMotion.h): the present the flow was last measured for (0: none),
+// and the guides handed to the Finished Picture list, held kFlowHeld presents: past the guide runner's ring
+// (GuideRunner::kRing), which has waited for the list that read them by then. The producer makes its guides again at a
+// size change while that list may still run.
+uint64_t g_flowPresent = 0;
+constexpr uint32_t kFlowHeld = 4;
+Microsoft::WRL::ComPtr<ID3D12Resource> g_flowHeld[kFlowHeld][2];
+uint32_t g_flowNext = 0;
+
+void ReleaseFlowHeld()
+{
+    for (auto& held : g_flowHeld)
+        held[0].Reset(), held[1].Reset();
+
+    g_flowPresent = 0;
+}
 
 // Frame generation on this swapchain: OptiScaler's own (FSR FG, DLSS-G output, ...) or the game's DLSS-G. Finished
 // Picture takes its pictures from the game's present, which these replace or follow with frames of their own: a later
@@ -196,11 +214,35 @@ bool RunGameGuides(const DlssNr::FinishedVk::Guides& taken, uint64_t presentCoun
         }
     }
 
+    // MotionSource=optical: the flow measured on this picture with the game's depth, in a list on the same queue just
+    // before the guide runner's, which then takes it in place of the game's motion. Without guides this present (the
+    // first frame after a reset has no previous picture yet) the game's motion for this one; the flow's history goes
+    // on from every present the producer took, and starts over after one it did not.
+    DlssNr::FinishedGameFlow gameFlow;
+    bool flowRan = false;
+
+    if (native::NativeDriver::OpticalForNrWanted())
+    {
+        native::NativeDriver::GameGuideFlow flow;
+        flowRan = g_driver.RunFlowOnGameGuides(g_source, input,
+                                               DlssNr::OpticalMotion::FlowContinues(g_flowPresent, presentCount), flow);
+
+        g_flowPresent = flow.submitted ? presentCount : 0;
+
+        if (flowRan)
+        {
+            g_flowHeld[g_flowNext][0] = flow.motion;
+            g_flowHeld[g_flowNext][1] = flow.mask;
+            g_flowNext = (g_flowNext + 1) % kFlowHeld;
+            gameFlow = { flow.motion, flow.mask, flow.reset };
+        }
+    }
+
     const auto apply = [&](ID3D12GraphicsCommandList* cmd, const native::FrameInput& in)
     {
-        return DlssNr::ApplyFinishedGameGuides(g_source.Queue(), cmd, in.picture, in.game.depth, in.game.motion,
-                                               in.game.frame, ToDxgiSpace(in.colorSpace), in.pictureState,
-                                               native::PresentEpoch(native::Api::Vulkan, 0, presentCount));
+        return DlssNr::ApplyFinishedGameGuides(
+            g_source.Queue(), cmd, in.picture, in.game.depth, in.game.motion, in.game.frame, ToDxgiSpace(in.colorSpace),
+            in.pictureState, native::PresentEpoch(native::Api::Vulkan, 0, presentCount), flowRan ? &gameFlow : nullptr);
     };
 
     native::FrameOutput output;
@@ -482,6 +524,8 @@ void OnDeviceDestroyed(VkDevice device)
         g_guideRunner.reset();
     }
 
+    // Its lists are done (waited for above): the flow it read can go
+    ReleaseFlowHeld();
     g_source.OnDeviceDestroyed(device);
     DlssNr::FinishedVk::OnDeviceDestroyed(device);
 
@@ -515,6 +559,10 @@ void DrawStatus()
         // Finished Picture from the game's own guides: what NR says about the picture is the status
         const std::string status = DlssNr::FinishedPictureStatus();
         ImGui::TextDisabled("%s", status.empty() ? "Waiting for a finished picture." : status.c_str());
+
+        // MotionSource=optical, and the flow could not start: NR keeps the game's motion, the line says why
+        if (native::NativeDriver::OpticalForNrWanted() && g_driver.Failed())
+            g_driver.DrawStatus();
     }
     else if (g_frameGenerationMode)
     {

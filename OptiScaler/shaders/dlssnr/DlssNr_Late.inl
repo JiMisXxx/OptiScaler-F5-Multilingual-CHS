@@ -60,6 +60,9 @@ struct OpticalOffer
 };
 OpticalOffer optical;
 bool lastMotionWanted = false;
+// The same for the game's guides on a native Vulkan game (ApplyFinishedGameGuides with a flow): the setting the last
+// picture there was made under, so a switch starts NR's history over
+bool lastGuidesMotionWanted = false;
 
 // Native input's HDR10 scratch pair (no slot to keep it in): NR's linear scRGB picture and the PQ result in the picture's
 // own format. Recreated when the picture's size or format changes. A replaced buffer is kept until the frame number has
@@ -1159,7 +1162,8 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
                                       ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* historyDistrust,
                                       bool depthReversed, bool reset, DXGI_COLOR_SPACE_TYPE colorSpace,
                                       D3D12_RESOURCE_STATES pictureState, unsigned long long epoch,
-                                      bool fromVirtualUpscaler, const FinishedGameFrame* game = nullptr)
+                                      bool fromVirtualUpscaler, const FinishedGameFrame* game = nullptr,
+                                      const FinishedGameFlow* flow = nullptr)
 {
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
     if ((!fromVirtualUpscaler && !Config::Instance()->DlssNrFinishedPicture.value_or_default()) ||
@@ -1170,7 +1174,7 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
         return false;
     }
     // Depth is optional: NR runs without it.
-    if (!queue || !cmd || !color || !motion)
+    if (!queue || !cmd || !color || !motion || (flow && (!flow->motion || !flow->mask)))
         return false;
     if (StreamlinePicture::NativeFgRunning())
     {
@@ -1285,6 +1289,30 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
         frame.HistoryDistrust = nullptr;
         frame.Reset = game->reset || Late::nativeReset || FinishedHistoryGap(Late::gameGuidesApplied, game->captureEpoch, 1);
     }
+    // MotionSource=optical on a native Vulkan game (DlssNr_OpticalMotion.h): Optical F5Low's flow, measured on this very
+    // picture, in place of the game's motion; the depth, its subrect and the render size stay the game's. A switch of
+    // the setting starts NR over; a present without a flow takes the game's motion and keeps the history.
+    bool optical = false;
+    if (game)
+    {
+        const bool opticalWanted = OpticalMotion::Wanted(
+            { Config::Instance()->DlssNrMotionSourceOptical.value_or_default(), true, true,
+              Config::Instance()->DlssNrRunBeforeSr.value_or_default() ||
+                  Config::Instance()->DlssNrDeferredDlss.value_or_default() });
+        const auto source = OpticalMotion::Choose(opticalWanted, flow != nullptr, Late::lastGuidesMotionWanted);
+        optical = source.optical;
+        if (optical)
+        {
+            motion = flow->motion;
+            frame.MvScaleX = frame.MvScaleY = 1.0f;
+            frame.MotionVectorsLowResolution = false;
+            frame.MotionSubrectBaseX = frame.MotionSubrectBaseY = 0;
+            frame.MotionMatchesPicture = true;
+            frame.HistoryDistrust = flow->mask;
+            frame.Reset |= flow->reset;
+        }
+        frame.Reset |= source.reset;
+    }
     frame.IndependentCommands = true;
     frame.OutputArrivalState = pictureState;
     // The first evaluate waits for the epoch to move past the frame the model was made on, and detail reuse numbers
@@ -1318,7 +1346,9 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
     {
         if (depth)
             Barrier(cmd, depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Barrier(cmd, motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        // The flow already rests in NON_PIXEL_SHADER_RESOURCE (the producer's guide)
+        if (!optical)
+            Barrier(cmd, motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     g_compose->Dispatch(cmd, nrColor, depth, motion, nrColor, frame, queue);
     const bool ran = g_nr.successfulDispatches > before;
@@ -1330,14 +1360,17 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
     {
         if (depth)
             Barrier(cmd, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        Barrier(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (!optical)
+            Barrier(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         if (ran)
             Late::gameGuidesApplied = game->captureEpoch;
     }
 
     Late::nativeReset = !ran;
     Late::Say(!Config::Instance()->DlssNrApplyModel.value_or_default() ? "NR changes are hidden." :
-        game ? (ran ? "Applying NR to the finished picture." : "Preparing NR for the finished picture.") :
+        game ? (ran ? (optical ? "Applying NR to the finished picture (Optical F5Low motion)."
+                               : "Applying NR to the finished picture.")
+                    : "Preparing NR for the finished picture.") :
         ran ? "Applying NR to the finished picture (native input)." : "Preparing NR for the finished picture (native input).");
     if (ran && (++Late::successes == 1 || Late::successes % 300 == 0))
         LOG_INFO("DLSS-NR {}: {} frames, {}x{}", fromVirtualUpscaler ? "on the virtual upscaler's picture" : "native input",
@@ -1461,10 +1494,10 @@ void NativeInputSkipped()
 bool ApplyFinishedGameGuides(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd, ID3D12Resource* color,
                              ID3D12Resource* depth, ID3D12Resource* motion, const FinishedGameFrame& game,
                              DXGI_COLOR_SPACE_TYPE colorSpace, D3D12_RESOURCE_STATES pictureState,
-                             unsigned long long epoch)
+                             unsigned long long epoch, const FinishedGameFlow* flow)
 {
     const bool ran = ApplyFinishedPictureInput(queue, cmd, color, depth, motion, nullptr, game.depthInverted, game.reset,
-                                               colorSpace, pictureState, epoch, false, &game);
+                                               colorSpace, pictureState, epoch, false, &game, flow);
     if (!ran)
         NativeInputSkipped();
     // Only ever our own lists (the producer, the guide runner), reset before they record again

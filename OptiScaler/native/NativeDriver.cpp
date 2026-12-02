@@ -224,34 +224,10 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
             PauseVirtualUpscaler();
     }
 
-    ID3D12Device* device = source.Device();
-
-    if (_producer == nullptr || _producer->Device() != device)
+    if (!EnsureProducer(source.Device()))
     {
-        auto fresh = std::make_unique<NativeProducer>();
-
-        const double initStart = Util::MillisecondsNow();
-
-        if (!fresh->Init(device))
-        {
-            _failure = fresh->Error();
-            _status = Status::Failed;
-            LOG_ERROR("{}: {}", _tag, _failure);
-            source.Return(input, FrameOutput {});
-            return out;
-        }
-
-        // The upscaler backend belongs to the old device too.
-        if (_virtualUpscaler != nullptr)
-        {
-            delete _virtualUpscaler;
-            _virtualUpscaler = nullptr;
-        }
-
-        _producer = std::move(fresh);
-        ApplyMotionProfile();
-        LOG_INFO("{}: optical flow and trust mask ready{} (in {:.1f} ms, on the present thread)", _tag, _readyNote,
-                 Util::MillisecondsNow() - initStart);
+        source.Return(input, FrameOutput {});
+        return out;
     }
 
     // Presents the picture to an upscaler backend as a synthetic call instead of running DLSS-NR on it. Takes priority
@@ -325,10 +301,7 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
         _opticalDepth = input.depthCount > 0;
     }
 
-    auto& look = _producer->Flow()->DebugTuning();
-    look.depthLinearize = config->DlssNrNativeDepthLinearize.value_or_default();
-    look.depthMultiplier = config->DlssNrNativeDepthMultiplier.value_or_default();
-    look.depthFarPlane = config->DlssNrNativeDepthFarPlane.value_or_default();
+    ApplyDepthLook();
 
     const auto apply = [this, &source, useVirtualUpscaler](ID3D12GraphicsCommandList* cmd, const NativeFrame& frame)
     {
@@ -444,6 +417,134 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     out.ran = true;
     out.submitted = result.submitted;
     return out;
+}
+
+bool NativeDriver::EnsureProducer(ID3D12Device* device)
+{
+    if (_producer != nullptr && _producer->Device() == device)
+        return true;
+
+    auto fresh = std::make_unique<NativeProducer>();
+
+    const double initStart = Util::MillisecondsNow();
+
+    if (!fresh->Init(device))
+    {
+        _failure = fresh->Error();
+        _status = Status::Failed;
+        LOG_ERROR("{}: {}", _tag, _failure);
+        return false;
+    }
+
+    // The upscaler backend belongs to the old device too.
+    if (_virtualUpscaler != nullptr)
+    {
+        delete _virtualUpscaler;
+        _virtualUpscaler = nullptr;
+    }
+
+    _producer = std::move(fresh);
+    ApplyMotionProfile();
+    LOG_INFO("{}: optical flow and trust mask ready{} (in {:.1f} ms, on the present thread)", _tag, _readyNote,
+             Util::MillisecondsNow() - initStart);
+    return true;
+}
+
+void NativeDriver::ApplyDepthLook()
+{
+    auto* config = Config::Instance();
+    auto& look = _producer->Flow()->DebugTuning();
+    look.depthLinearize = config->DlssNrNativeDepthLinearize.value_or_default();
+    look.depthMultiplier = config->DlssNrNativeDepthMultiplier.value_or_default();
+    look.depthFarPlane = config->DlssNrNativeDepthFarPlane.value_or_default();
+}
+
+bool NativeDriver::RunFlowOnGameGuides(IFrameSource& source, const FrameInput& input, bool continues,
+                                       GameGuideFlow& flow)
+{
+    flow = GameGuideFlow {};
+
+    if (Failed() || !input.hasGameGuides || input.picture == nullptr || input.width == 0 || input.height == 0 ||
+        !EnsureProducer(source.Device()))
+        return false;
+
+    // The producer's previous picture is not the present right before (the first flow, a present without one, the
+    // flow ran for Optical F5Low's own modes in between): its histories start over, and so does NR's
+    if (!continues)
+        _producer->Reset();
+
+    NativeProducer::Options options;
+    options.guidesOnly = true;
+    options.gameDepth = true;
+
+    // The game's depth from the same call as the guides NR takes, placed by its subrect (dynamic resolution is the same
+    // scene: no reset). The frame source's input is the guide runner's too, so the producer gets a copy with it.
+    FrameInput flowInput = input;
+    const auto& game = input.game.frame;
+    DlssNr::OpticalMotion::DepthRect rect;
+
+    if (input.game.depth != nullptr)
+    {
+        const auto desc = input.game.depth->GetDesc();
+        rect = DlssNr::OpticalMotion::DepthRectForGameCall((uint32_t) desc.Width, desc.Height, game.depthBaseX,
+                                                           game.depthBaseY, game.renderWidth, game.renderHeight);
+        flowInput.depth[0] = input.game.depth;
+        flowInput.depthCount = 1;
+        flowInput.depthView = DXGI_FORMAT_R32_FLOAT;
+        flowInput.depthWidth = rect.allocationWidth;
+        flowInput.depthHeight = rect.allocationHeight;
+        flowInput.depthReversed = game.depthInverted;
+        flowInput.depthState = D3D12_RESOURCE_STATE_COMMON;
+        DlssNr::OpticalMotion::DepthTransformForRect(rect, input.width, input.height, options.depthTransform);
+    }
+
+    const bool withDepth = flowInput.depthCount > 0;
+
+    if (!_opticalRan || withDepth != _opticalDepth)
+        LOG_INFO("{}: the flow for Neural Rendering runs beside the game's DLSS, {}", _tag,
+                 withDepth ? std::format("with the game's depth ({}x{}, subrect {}x{} at {},{})", rect.allocationWidth,
+                                         rect.allocationHeight, rect.width, rect.height, rect.x, rect.y)
+                           : std::string("without depth (the game's call gave none)"));
+
+    ApplyDepthLook();
+
+    // Guides only: the consumer is the caller's Finished Picture list
+    const auto noConsumer = [](ID3D12GraphicsCommandList*, const NativeFrame&) { return false; };
+    FrameOutput output;
+    const auto result = _producer->Run(source.Queue(), flowInput, options, noConsumer, output);
+
+    _opticalRan = true;
+    _opticalDepth = withDepth;
+    ++_diagPresents;
+    ++_diagReady;
+    _diagFlowValid += result.flowValid ? 1 : 0;
+    _diagDepth += result.flowValid && _producer->Flow() != nullptr && _producer->Flow()->UsedDepth() ? 1 : 0;
+    _diagTrust += result.trustRan ? 1 : 0;
+    _diagSubmitted += result.submitted ? 1 : 0;
+
+    if (result.stoppedAt != nullptr && (++_stopped == 1 || _stopped == 100 || _stopped % 1000 == 0))
+        LOG_WARN("{}: the producer stopped at \"{}\" (HRESULT 0x{:X}, device removed reason 0x{:X}), {} frames so far",
+                 _tag, result.stoppedAt, (unsigned) result.stoppedHr, (unsigned) result.deviceRemoved, _stopped);
+
+    if (result.sceneCut)
+    {
+        ++_cuts;
+        LOG_INFO("{}: scene cut seen ({:.0f}% of the picture distrusted), histories reset", _tag,
+                 result.distrustedShare * 100.0f);
+    }
+
+    LogDiagnostics();
+    flow.submitted = result.submitted;
+
+    if (!result.submitted || !result.guidesBuilt)
+        return false;
+
+    ++_frame;
+    _status = Status::OpticalForGame;
+    flow.motion = _producer->Trust()->GuideMotion();
+    flow.mask = _producer->Trust()->Mask();
+    flow.reset = result.guidesReset || !continues;
+    return flow.motion != nullptr && flow.mask != nullptr;
 }
 
 bool NativeDriver::NrOnlyRunning() const

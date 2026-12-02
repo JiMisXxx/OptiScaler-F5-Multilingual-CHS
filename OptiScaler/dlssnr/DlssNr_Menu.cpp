@@ -4,6 +4,7 @@
 #include "DlssNr.h"
 #include "DlssNr_ExposureScan.h"
 #include "DlssNr_FinishedDx11Rules.h"
+#include "DlssNr_FinishedVk.h"
 #include "DlssNr_LookPresets.h"
 #include "DlssNr_NativeBlend.h"
 #include "DlssNr_Profiles.h"
@@ -1959,8 +1960,11 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
     const bool nrOptical = config->DlssNrMotionSourceOptical.value_or_default();
     const bool fgOptical = config->FGMotionSourceOptical.value_or_default();
     const bool dx12 = IsNativeDx12Game() && State::Instance().swapchainApi == API::DX12;
+    // Neural Rendering's choice also on a native Vulkan game (its Finished Picture from the game's DLSS guides,
+    // native/NativeDriverVk.cpp); frame generation's is D3D12 only
+    const bool nativeVulkan = State::Instance().swapchainApi == API::Vulkan && !VkPresentBridge::DxvkGame();
 
-    if (!dx12 && !nrOptical && !fgOptical)
+    if (!dx12 && !nativeVulkan && !nrOptical && !fgOptical)
         return;
 
     auto card = ScopedCollapsingHeader("Motion for the game's upscaler", ImGuiTreeNodeFlags_DefaultOpen);
@@ -1974,7 +1978,10 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
     const char* const notNative = "Optical F5Low motion needs a native DirectX 12 game.";
     const char* const noUpscaler = "Optical F5Low motion here is for a game that runs its own upscaler (DLSS, FSR or "
                                    "XeSS on in the game). Without one, use the Mode card above.";
-    const bool gameUpscaler = GenericDepthDx12::GameCallsUpscaler();
+    // On Vulkan, Finished Picture takes the guides of the game's DLSS calls only (DlssNr_FinishedVk.h)
+    const bool gameUpscaler =
+        nativeVulkan ? DlssNr::FinishedVk::Recent(State::Instance().vulkanPresentCount.load(std::memory_order_relaxed))
+                     : GenericDepthDx12::GameCallsUpscaler();
 
     // One combo: greyed with the reason while off and refused (`blocks`), the reason below it while on
     const auto combo =
@@ -1996,15 +2003,19 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
     {
         const bool beforeSr =
             config->DlssNrRunBeforeSr.value_or_default() || config->DlssNrDeferredDlss.value_or_default();
-        const char* refusal = !dx12 ? notNative
-                              : !nr.enabled || !nr.finishedPicture
-                                  ? "Optical F5Low motion for Neural Rendering needs Neural Rendering on at the "
-                                    "Finished Picture (NR Options)."
-                              : beforeSr ? "Optical F5Low motion for Neural Rendering does not work with \"Run the "
-                                           "model before Super Resolution\": the motion is measured on the finished "
-                                           "picture."
-                              : !gameUpscaler ? noUpscaler
-                                              : nullptr;
+        const char* refusal =
+            !dx12 && !nativeVulkan
+                ? "Optical F5Low motion for Neural Rendering needs a native DirectX 12 or Vulkan game."
+            : !nr.enabled || !nr.finishedPicture
+                ? "Optical F5Low motion for Neural Rendering needs Neural Rendering on at the "
+                  "Finished Picture (NR Options)."
+            : beforeSr      ? "Optical F5Low motion for Neural Rendering does not work with \"Run the "
+                              "model before Super Resolution\": the motion is measured on the finished "
+                              "picture."
+            : !gameUpscaler ? (nativeVulkan ? "Optical F5Low motion here is for a Vulkan game that runs its own "
+                                              "DLSS (on in the game). Without it, use the Mode card above."
+                                            : noUpscaler)
+                            : nullptr;
         combo("Motion for Neural Rendering##nrmotionsource", config->DlssNrMotionSourceOptical, refusal,
               refusal != nullptr,
               "The motion Neural Rendering follows from frame to frame.\n"
