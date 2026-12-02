@@ -1904,7 +1904,9 @@ static void RenderSceneCutToggle(Config* config)
 {
     if (DlssNr::IsRunningVk())
     {
-        ImGui::TextDisabled("Scene cuts the game does not flag: D3D12 games only");
+        // NR at the game's DLSS call on Vulkan has no detector yet; with Finished Picture a Vulkan game's NR runs on
+        // the D3D12 pass, which has it (this page then shows the checkbox)
+        ImGui::TextDisabled("Scene cuts the game does not flag: on Vulkan with Finished Picture only");
         return;
     }
 
@@ -1917,7 +1919,8 @@ static void RenderSceneCutToggle(Config* config)
     ImGui::EndDisabled();
 
     HelpMarker("Restarts NR on camera cuts the game doesn't report, so the old scene doesn't fade through. Off: cuts "
-               "are only counted below, to show whether this game needs it. D3D12 only.");
+               "are only counted below, to show whether this game needs it. D3D12 and D3D11 games, and Vulkan games "
+               "with Finished Picture.");
 
     const DlssNr::SceneCutInfo status = DlssNr::SceneCutStatus();
 
