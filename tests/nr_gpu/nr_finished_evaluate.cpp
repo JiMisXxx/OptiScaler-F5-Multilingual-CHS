@@ -62,7 +62,7 @@ int main() try
     Expect(privateDlss == 2, "Registered/FG-off deferred after seam stopped running");
     // A D3D11 game's w/Dx12 bridge (a timing queue, D3D11 API): nothing at this seam and no refusal, with and without
     // OptiScaler's frame generation (Dx11wDx12SC): its guides are taken at the D3D11 upscaler entry and NR runs at the
-    // present (DLSS on 12 is on parity with native D3D12). Another bridge (VkwDx12) is still refused.
+    // present (DLSS on 12 is on parity with native D3D12). A D3D11 game under the Vulkan bridge's value is still refused.
     timingQueue = reinterpret_cast<ID3D12CommandQueue*>(uintptr_t(3));
     State::Instance().api = API::DX11;
     for (unsigned mode : {1u, 2u})
@@ -82,8 +82,20 @@ int main() try
     }
     State::Instance().swapchainInteropApi = SwapchainInteropApi::VkwDx12;
     { const auto s = Late::says; Evaluate(); Expect(Late::says == s + 1, "D3D11 under another bridge not refused"); }
-    State::Instance().swapchainInteropApi = SwapchainInteropApi::None;
+    // A Vulkan game on the frame generation bridge: its guides are kept before this call and NR runs at the present,
+    // so nothing at this seam and no refusal, before and after SR
     State::Instance().api = API::Vulkan;
+    for (bool before : {true, false})
+    {
+        finishedMode = 1; beforeUpscale = before;
+        const auto c = captures, m = preSrModels, p = privateDlss, s = Late::says, x = cancels;
+        Evaluate();
+        Expect(captures == c && preSrModels == m && privateDlss == p && Late::says == s && cancels == x + 2,
+               "Vulkan game on the frame generation bridge ran NR at the seam or refused Finished Picture");
+    }
+    beforeUpscale = true;
+    // A Vulkan game's *_12 upscaler without the bridge: still refused (the feature may be on another D3D12 device)
+    State::Instance().swapchainInteropApi = SwapchainInteropApi::None;
     { const auto s = Late::says; Evaluate(); Expect(Late::says == s + 1, "Vulkan w/Dx12 bridge not refused"); }
     timingQueue = nullptr;
     std::cout << "PASS: production evaluate and capture gate; unregistered FG has zero NR/private-DLSS/copy calls\n";

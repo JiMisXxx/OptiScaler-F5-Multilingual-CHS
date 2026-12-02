@@ -108,9 +108,16 @@ int main()
         in.finishedPicture = false;
         CHECK(NrRunsOn(in) == RunsOn::D3D12F5Low);
         in.finishedPicture = true;
-        in.routeOn = true; // the route turns Finished Picture off: the route's line stays
+        // Finished Picture on the bridge route: its line once it ran, the bridge's before (waiting, or NR at the
+        // game's upscaler call)
+        in.routeOn = true;
         in.bridgeUp = true;
+        CHECK(NrRunsOn(in) == RunsOn::D3D12FinishedPicture);
+        in.finishedPictureRan = false;
         CHECK(NrRunsOn(in) == RunsOn::D3D12Bridge);
+        in.finishedPictureRan = true;
+        in.bridgeUp = false;
+        CHECK(NrRunsOn(in) == RunsOn::D3D12GameCopy); // the bridge is not up yet
     }
 
     CHECK(RunsOnText(RunsOn::Vulkan) == "Vulkan (native swapchain)");

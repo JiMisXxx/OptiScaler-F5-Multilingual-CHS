@@ -223,6 +223,9 @@ bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoc
 // Util::MillisecondsNow() when NR last ran at the game's upscaler call (before or after SR), 0 never. That pass is the
 // one ReleaseFinishedIdle releases: the present-side Finished Picture passes keep it while this is recent.
 double UpscalerSeamUsedMs();
+// The Vulkan frame generation bridge: Finished Picture ran NR at the present (Util::MillisecondsNow()), so NR at the
+// game's upscaler call waits until that pass has settled (DlssNr_FinishedVkRules.h, OtherPlacementSettling).
+void NoteFinishedPresentRan();
 // For a list of our own that NR may have recorded on and that is always reset before it records again (the Finished
 // Picture lists, Optical F5Low's producer): its recording ends at the GPU fence of its next submit, not at the next
 // reset. Call any time after NR recorded on it and before that submit. Contract: such a list is submitted exactly

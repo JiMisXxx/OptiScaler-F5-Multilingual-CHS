@@ -80,6 +80,8 @@ std::unique_ptr<native::GuideRunner> g_guideRunner;
 std::atomic<bool> g_fpWanted { false };
 // NR ran on the last present from the game's guides
 std::atomic<bool> g_fpRan { false };
+// The last present went to the Vulkan frame generation bridge's D3D12 swapchain
+bool g_bridgedPresent = false;
 
 // When the last present that ran NR from the game's guides was, or Finished Picture last wanted one (steady
 // milliseconds)
@@ -226,7 +228,9 @@ bool RunGameGuides(const DlssNr::FinishedVk::Guides& taken, uint64_t presentCoun
     DlssNr::FinishedGameFlow gameFlow;
     bool flowRan = false;
 
-    if (native::NativeDriver::OpticalForNrWanted())
+    // Not yet on the Vulkan frame generation bridge: the game's motion there (Optical F5Low's on the bridge needs a
+    // game run first; the menu says so)
+    if (native::NativeDriver::OpticalForNrWanted() && !g_bridgedPresent)
     {
         native::NativeDriver::GameGuideFlow flow;
         flowRan = g_driver.RunFlowOnGameGuides(g_source, input,
@@ -314,9 +318,12 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
     // to the D3D12 swapchain: every present is handled, producer or not.
     const bool bridged = VkPresentBridge::Active(present->pSwapchains[0]);
     g_source.SetBridged(bridged);
+    g_bridgedPresent = bridged;
 
-    // Finished Picture, while the game calls its own DLSS: its guides, not Optical F5Low's motion. Not with frame
-    // generation or the bridge (said in the status line), and no present is touched until a capture is ready.
+    // Finished Picture, while the game calls its own DLSS: its guides, not Optical F5Low's motion. Not with FSR FG or
+    // DLSS-G output on the Vulkan swapchain (said in the status line), and no present is touched until a capture is
+    // ready. On the frame generation bridge every output takes NR's picture: the bridge copies it to frame
+    // generation's swapchain after NR wrote it.
     const uint64_t presentCount = State::Instance().vulkanPresentCount.load(std::memory_order_relaxed);
     g_source.TrimGuides(presentCount);
     const auto& cfg = *Config::Instance();
@@ -327,7 +334,8 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
 
     LetGoWhenIdle(presentCount);
 
-    // Whether this present can take a capture at all: not under the bridge or frame generation, and only a picture NR
+    // Whether this present can take a capture at all: not with FSR FG or DLSS-G on the Vulkan swapchain, not the moment
+    // NR at the game's upscaler call on the bridge stopped (its list may still run), and only a picture NR
     // can read (the shared formats, and the colour spaces VkFrameSource maps: sRGB, HDR10 and scRGB; HLG, Display P3
     // and the rest would be decoded as SDR). Said in the status line, and the capture records nothing meanwhile.
     std::string blocked;
@@ -339,12 +347,11 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
         VkFormat sharedFormat = VK_FORMAT_UNDEFINED;
         DXGI_FORMAT dxgiFormat = DXGI_FORMAT_UNKNOWN;
 
-        if (bridged)
-            blocked =
-                "Finished Picture does not run on the Vulkan frame generation bridge yet. Turn the bridge route off, "
-                "or pick After Super Resolution.";
-        else if (const auto fgBlock = DlssNr::FinishedVkRules::BlockedByFrameGeneration(
-                     OptiFrameGenerationOn(), State::Instance().activeFgOutput == FGOutput::F5Low,
+        if (bridged &&
+            DlssNr::FinishedVkRules::OtherPlacementSettling(Util::MillisecondsNow(), DlssNr::UpscalerSeamUsedMs()))
+            blocked = "Switching NR Pass at: Finished Picture starts in a moment.";
+        else if (const auto fgBlock = DlssNr::FinishedVkRules::BlockedOnPresent(
+                     bridged, OptiFrameGenerationOn(), State::Instance().activeFgOutput == FGOutput::F5Low,
                      GameDlssgGenerates(presentCount));
                  fgBlock != DlssNr::FinishedVkRules::FgBlock::None)
             blocked = DlssNr::FinishedVkRules::FgBlockText(fgBlock);
@@ -423,7 +430,11 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
 
     if (guides)
     {
-        g_fpRan.store(RunGameGuides(taken, presentCount), std::memory_order_relaxed);
+        const bool ran = RunGameGuides(taken, presentCount);
+        g_fpRan.store(ran, std::memory_order_relaxed);
+
+        if (ran && bridged)
+            DlssNr::NoteFinishedPresentRan();
     }
     else if (producing)
     {

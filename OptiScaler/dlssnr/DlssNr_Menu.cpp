@@ -2013,9 +2013,12 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
             : !nr.enabled || !nr.finishedPicture
                 ? "Optical F5Low motion for Neural Rendering needs Neural Rendering on at the "
                   "Finished Picture (NR Options)."
-            : beforeSr      ? "Optical F5Low motion for Neural Rendering does not work with \"Run the "
-                              "model before Super Resolution\": the motion is measured on the finished "
-                              "picture."
+            : beforeSr ? "Optical F5Low motion for Neural Rendering does not work with \"Run the "
+                         "model before Super Resolution\": the motion is measured on the finished "
+                         "picture."
+            : nativeVulkan && VkPresentBridge::IsUp()
+                ? "Optical F5Low motion for Neural Rendering does not run through the Vulkan frame generation "
+                  "bridge yet: Neural Rendering follows the game's motion there."
             : !gameUpscaler ? (nativeVulkan ? "Optical F5Low motion here is for a Vulkan game that runs its own "
                                               "DLSS (on in the game). Without it, use the Mode card above."
                                             : noUpscaler)
@@ -5696,20 +5699,14 @@ static void UseBridgeRoute(Config* config)
 {
     DropVulkanRouteCache();
 
-    // Frame generation reads the game's upscaler call: the motion modes stand down, and NR, if on, runs on that call's
-    // output (after SR), not on the finished picture.
+    // Frame generation reads the game's upscaler call: the motion modes stand down. NR keeps its placement: on that
+    // call's output (after SR), or on the finished picture before the bridge hands it to frame generation.
     const DlssNrNativeMode::Keys keys = DlssNrNativeMode::KeysForRouteOn();
     config->DlssNrNativeDepthFinder = keys.depthFinder;
     config->DlssNrNativeMotion = keys.motion;
     config->DlssNrNativeInput = keys.input;
     config->DlssNrNativeUpscaler = keys.upscaler;
     config->DlssNrNativeFrameGenerationOnly = true;
-
-    if (config->DlssNrFinishedPicture.value_or_default())
-    {
-        config->DlssNrFinishedPicture = false;
-        RetryNr();
-    }
 
     EnterGameUpscalerRoute(config);
 }
