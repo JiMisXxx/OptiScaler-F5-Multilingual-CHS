@@ -570,6 +570,13 @@ void DrawStatus()
                             "nothing changes, switch the game's window mode or resolution once. OptiFG (Upscaler) and "
                             "an output must be set when the game starts.");
     }
+    else if (g_driver.GetStatus() == native::NativeDriver::Status::OpticalForGame)
+    {
+        // The flow ran beside the game's DLSS (MotionSource=optical), and Finished Picture takes no capture now:
+        // nothing runs until the game's DLSS calls come back
+        ImGui::TextDisabled("Optical F5Low motion for Neural Rendering waits for the game's DLSS (with Finished "
+                            "Picture on).");
+    }
     else
     {
         g_driver.DrawStatus();
