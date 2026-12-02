@@ -1902,14 +1902,9 @@ static bool RenderDetailReuseToggle(Config* config)
 // SceneCut=1, where it only counts; the checkbox is 2, where it also acts. 0 (nothing runs) is set in the ini.
 static void RenderSceneCutToggle(Config* config)
 {
-    if (DlssNr::IsRunningVk())
-    {
-        // NR at the game's DLSS call on Vulkan has no detector yet; with Finished Picture a Vulkan game's NR runs on
-        // the D3D12 pass, which has it (this page then shows the checkbox)
-        ImGui::TextDisabled("Scene cuts the game does not flag: on Vulkan with Finished Picture only");
-        return;
-    }
-
+    // NR at a Vulkan game's own DLSS call has its own detector (dlssnr/DlssNr_SceneCut_Vk.inl), which runs only with
+    // the checkbox on; everywhere else the D3D12 pass's does, counting from SceneCut=1
+    const bool vulkanSeam = DlssNr::IsRunningVk();
     const uint32_t setting = config->DlssNrSceneCut.value_or_default();
     bool act = setting >= 2;
 
@@ -1918,14 +1913,20 @@ static void RenderSceneCutToggle(Config* config)
         config->DlssNrSceneCut = act ? 2u : 1u;
     ImGui::EndDisabled();
 
-    HelpMarker("Restarts NR on camera cuts the game doesn't report, so the old scene doesn't fade through. Off: cuts "
-               "are only counted below, to show whether this game needs it. D3D12 and D3D11 games, and Vulkan games "
-               "with Finished Picture.");
+    HelpMarker(vulkanSeam
+                   ? "Restarts NR on camera cuts the game doesn't report, so the old scene doesn't fade through. On a "
+                     "Vulkan game with NR at its DLSS call the detector runs only while this is on (not checked in a "
+                     "game yet)."
+                   : "Restarts NR on camera cuts the game doesn't report, so the old scene doesn't fade through. Off: "
+                     "cuts are only counted below, to show whether this game needs it. D3D12 and D3D11 games, and "
+                     "Vulkan games with Finished Picture.");
 
-    const DlssNr::SceneCutInfo status = DlssNr::SceneCutStatus();
+    const DlssNr::SceneCutInfo status = vulkanSeam ? DlssNr::SceneCutStatusVk() : DlssNr::SceneCutStatus();
 
     if (setting == 0)
         ImGui::TextDisabled("Scene cuts: off (SceneCut=0)");
+    else if (vulkanSeam && !act)
+        ImGui::TextDisabled("Scene cuts: not looked for on Vulkan until the box is ticked");
     else if (status.failed)
         ImGui::TextDisabled("Scene cuts: the detector could not start (see the log)");
     else if (status.found == 0)
