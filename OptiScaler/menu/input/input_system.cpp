@@ -40,7 +40,6 @@ GetClipCursor_t o_GetClipCursor = ::GetClipCursor;
 SetWindowsHookExA_t o_SetWindowsHookExA = ::SetWindowsHookExA;
 SetWindowsHookExW_t o_SetWindowsHookExW = ::SetWindowsHookExW;
 UnhookWindowsHookEx_t o_UnhookWindowsHookEx = ::UnhookWindowsHookEx;
-GameInputCreate_t o_GameInputCreate = nullptr;
 DirectInput8Create_t o_DirectInput8Create = nullptr;
 DirectInputCreateA_t o_DirectInputCreateA = nullptr;
 DirectInputCreateW_t o_DirectInputCreateW = nullptr;

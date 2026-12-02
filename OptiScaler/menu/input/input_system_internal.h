@@ -417,7 +417,6 @@ using GetClipCursor_t = BOOL(WINAPI*)(LPRECT);
 using SetWindowsHookExA_t = HHOOK(WINAPI*)(int, HOOKPROC, HINSTANCE, DWORD);
 using SetWindowsHookExW_t = HHOOK(WINAPI*)(int, HOOKPROC, HINSTANCE, DWORD);
 using UnhookWindowsHookEx_t = BOOL(WINAPI*)(HHOOK);
-using GameInputCreate_t = HRESULT(WINAPI*)(void**);
 using XInputGetState_t = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 using XInputGetKeystroke_t = DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE);
 using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
@@ -464,7 +463,6 @@ extern GetClipCursor_t o_GetClipCursor;
 extern SetWindowsHookExA_t o_SetWindowsHookExA;
 extern SetWindowsHookExW_t o_SetWindowsHookExW;
 extern UnhookWindowsHookEx_t o_UnhookWindowsHookEx;
-extern GameInputCreate_t o_GameInputCreate;
 extern DirectInput8Create_t o_DirectInput8Create;
 extern DirectInputCreateA_t o_DirectInputCreateA;
 extern DirectInputCreateW_t o_DirectInputCreateW;
@@ -500,7 +498,6 @@ bool ReleaseTrackedWindowsHooksLocked();
 // GameInput / Windows.Gaming.Input
 void UpdateGameInputIntegration();
 bool RemoveGameInputHooksLocked();
-HRESULT WINAPI hkGameInputCreate(void** gameInput);
 
 // XInput
 void UpdateXInputIntegration();
