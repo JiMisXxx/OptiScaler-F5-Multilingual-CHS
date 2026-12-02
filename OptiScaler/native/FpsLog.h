@@ -3,8 +3,9 @@
 // The frame rate after each change of a setting that moves it, for the log: the game's own frames a second and the
 // frames frame generation sends to be shown, measured once the change has settled, with the settings it was measured
 // under. Pure, so a host test can run it (tests/f5low_fps_log_smoke.cpp). The caller reads the clock, the config and
-// XeFG's shown-frame totals (State::xefgShown, framegen/xefg/XeFG_ShownRate.h) and logs the line. D3D12 games only: it
-// is fed once per game present from NativeMotionDx12's present step (native/NativeDriverDx12.cpp).
+// XeFG's shown-frame totals (State::xefgShown, framegen/xefg/XeFG_ShownRate.h) and logs the line
+// (native::LogFpsAfterChange, native/NativeDriver.cpp). D3D12 and native Vulkan games: it is fed once per game present
+// from their present steps (native/NativeDriverDx12.cpp, NativeDriverVk.cpp).
 //
 // What is compared is what the player set (Settings), never what runs at the moment (Live): frame generation's own
 // pauses, toggles and Dynamic MFG's count, or Auto model resolution's ratio, would otherwise restart the measurement

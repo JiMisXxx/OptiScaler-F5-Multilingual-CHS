@@ -4,6 +4,7 @@
 
 #include <native/DebugPreviewVk.h>
 #include <native/FlowDiagnosticUi.h>
+#include <native/FpsLog.h>
 #include <native/GuideRunner.h>
 #include <native/NativeDriver.h>
 #include <native/VkFrameSource.h>
@@ -41,6 +42,10 @@ native::VkFrameSource g_source;
 std::mutex g_runMutex;
 native::FlowDiagnosticUi g_ui;
 native::DebugPreviewVk g_preview;
+// The frame rate after a settings change (native/FpsLog.h), under g_runMutex: fed once per game present (F5Low's
+// generated frames go through its driver entry, not this hook). No XeFG shown-frame total on Vulkan: the shown rate
+// says "?" while frame generation runs.
+native::fpslog::Tracker g_fps;
 
 bool VulkanMenu()
 {
@@ -294,6 +299,9 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
 
     if (!lock.owns_lock())
         return;
+
+    // NR on the D3D12 pass (Finished Picture, Optical F5Low's NR) is what CurrentModelResolutionPercent reports
+    native::LogFpsAfterChange(g_fps, false, NativeMotionVk::NrOnlyRunning());
 
     // The depth finder closes the frame first (whether or not the producer runs, as on D3D12), so the frame source
     // hands over this frame's copy.

@@ -7,10 +7,14 @@
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <dlssnr/DlssNr_NativeMode.h>
 #include <dlssnr/DlssNr_OpticalMotion.h>
+#include <framegen/FGOutput.h>
 #include <framegen/OpticalMotionFg_Dx12.h>
+#include <framegen/xefg/XeFG_ShownRate.h>
+#include <native/FpsLog.h>
 
 #include <imgui/imgui.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace native
@@ -545,6 +549,81 @@ bool NativeDriver::RunFlowOnGameGuides(IFrameSource& source, const FrameInput& i
     flow.mask = _producer->Trust()->Mask();
     flow.reset = result.guidesReset || !continues;
     return flow.motion != nullptr && flow.mask != nullptr;
+}
+
+namespace
+{
+const char* ModeName(DlssNrNativeMode::Shown shown)
+{
+    switch (shown)
+    {
+    case DlssNrNativeMode::Shown::NrOnly:
+        return "NR only";
+    case DlssNrNativeMode::Shown::NrAndFrameGeneration:
+        return "NR + frame generation";
+    case DlssNrNativeMode::Shown::MotionOnly:
+        return "motion only";
+    default:
+        return "Off";
+    }
+}
+
+const char* OutputName(FGOutput output)
+{
+    switch (output)
+    {
+    case FGOutput::FSRFG:
+        return "FSR FG";
+    case FGOutput::DLSSG:
+        return "DLSS-G";
+    case FGOutput::XeFG:
+        return "XeFG";
+    case FGOutput::F5Low:
+        return "F5Low";
+    case FGOutput::FlipMeter:
+        return "Flip Meter";
+    default:
+        return "none";
+    }
+}
+} // namespace
+
+void LogFpsAfterChange(fpslog::Tracker& tracker, bool xefgShownCounted, bool modelPercentKnown)
+{
+    auto* config = Config::Instance();
+    auto& state = State::Instance();
+    const bool xefgApi = UsesXeFGApi(state.activeFgOutput);
+
+    fpslog::Settings settings;
+    settings.nr = config->DlssNrEnabled.value_or_default();
+    settings.modelScale = config->DlssNrWorkingScale.value_or_default();
+    settings.modelAuto = config->DlssNrModelResolutionAuto.value_or_default();
+    settings.upscalerPass = config->DlssNrNativeUpscalerPass.value_or_default();
+    settings.mode = ModeName(DlssNrNativeMode::FromKeys(
+        { config->DlssNrNativeDepthFinder.value_or_default(), config->DlssNrNativeMotion.value_or_default(),
+          config->DlssNrNativeInput.value_or_default(), config->DlssNrNativeUpscaler.value_or_default() }));
+    settings.fgOutput = OutputName(state.activeFgOutput);
+    settings.fgEnabled = state.activeFgOutput != FGOutput::NoFG && config->IsFGEnabled();
+    // XeFG's API (XeFG, F5Low) takes the count asked for; FSR FG makes one frame; DLSS-G's count is its own
+    settings.fgCount = xefgApi ? (uint32_t) (std::max) (config->FGXeFGInterpolationCount.value_or_default(), 1) + 1 : 2;
+    settings.dynamicMfg = xefgApi && config->FGXeFGDynamicMFG.value_or_default();
+    settings.capFps = config->FramerateLimit.value_or_default();
+
+    // Read as the present hooks around it read it (wrapped_swapchain.cpp, FG_Hooks.cpp; the Vulkan FG output on a
+    // Vulkan game)
+    fpslog::Live live;
+    auto* fg = state.CurrentFG();
+    live.fgRunning = fg != nullptr && fg->IsActive() && !fg->IsPaused();
+    live.fgMultiplier = live.fgRunning ? fg->GetInterpolatedFrameCount() + 1 : 1;
+
+    if (xefgShownCounted && xefgApi && fg != nullptr)
+        live.shownTotal = state.xefgShown.load(std::memory_order_relaxed) >> xefg::kShownPresentBits;
+
+    live.shownMask = xefg::kShownFrameMask;
+    live.modelPercent = settings.nr && modelPercentKnown ? DlssNr::CurrentModelResolutionPercent() : 0;
+
+    if (auto line = tracker.OnPresent(Util::MillisecondsNow(), settings, live))
+        LOG_INFO("{}", *line);
 }
 
 bool NativeDriver::NrOnlyRunning() const

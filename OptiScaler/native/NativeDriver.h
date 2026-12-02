@@ -23,6 +23,18 @@
 namespace native
 {
 
+namespace fpslog
+{
+class Tracker;
+}
+
+// The frame rate after each change of a setting that moves it, for the log (native/FpsLog.h): one game present of a
+// D3D12 or native Vulkan game (never a generated frame), under the caller's run mutex. Compared: what the player set;
+// in the line: what runs now. `xefgShownCounted`: State::xefgShown counts this API's shown frames (D3D12's frame
+// generation present hook); otherwise the shown rate is "?" while frame generation runs. `modelPercentKnown`: NR ran
+// on the D3D12 pass, whose applied model resolution CurrentModelResolutionPercent gives.
+void LogFpsAfterChange(fpslog::Tracker& tracker, bool xefgShownCounted, bool modelPercentKnown);
+
 class VirtualUpscalerDriver;
 
 class NativeDriver
