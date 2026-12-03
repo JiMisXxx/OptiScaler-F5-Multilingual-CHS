@@ -319,6 +319,16 @@ int main()
               "Apply goes forwards from the game's state, Undo backwards back to it");
     }
 
+    // The GPU part checks barriers with the debug layer; a machine without it (no Graphics Tools) skips that part
+    {
+        ComPtr<ID3D12Debug> probe;
+        if (FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&probe))))
+        {
+            printf("SKIP GPU part: no D3D12 debug layer on this machine (bookkeeping checks above ran)\n");
+            return g_fails == 0 ? 0 : 1;
+        }
+    }
+
     Gpu gpu;
     if (!gpu.Init())
     {

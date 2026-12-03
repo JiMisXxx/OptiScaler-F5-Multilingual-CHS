@@ -630,8 +630,10 @@ bool VirtualUpscalerDriver::Run(ID3D12GraphicsCommandList* cmd, const NativeFram
         try
         {
             GpuMarkers::Mark(cmd, L"VU: backend evaluate");
-            // With [Sharpness] AfterNeuralRendering the sharpening waits for NR's pass below
-            PostNrSharpen::Scope sharpenAfterNr(true);
+            // With [Sharpness] AfterNeuralRendering the sharpening waits for NR's pass below. Not when the backend
+            // ignores the barrier settings (DLSS) but OutputResourceBarrier is set: NR then hands the output back in
+            // that state, not in inOutput, and the deferred pass would start from the wrong one
+            PostNrSharpen::Scope sharpenAfterNr(usesSettings || !cfg.OutputResourceBarrier.has_value());
             evaluated = _feature->Evaluate(cmd, _params);
         }
         catch (...)
