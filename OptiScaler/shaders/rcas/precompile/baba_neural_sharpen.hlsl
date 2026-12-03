@@ -2,15 +2,17 @@
 //
 // The network and its weights are Barbatos Bachiko's "Barbatos Neural Sharpening" 2.1 (12-Channel Neural Network 2.8),
 // BaBa_Sharpen_Neural.fx + Includes/Sharpen_Neural/ModelAB_weights.fxh from BarbatosAWLS/Reshade-Shaders, MIT
-// licence (see CREDITS). Weights copied verbatim from ModelAB_weights.fxh (commit 8ad93fee). OptiScaler port idea:
-// kedaitinh12 (optiscaler/OptiScaler PR #1316).
+// licence (see CREDITS). Weights copied verbatim from ModelAB_weights.fxh (commit 8ad93fee). Brought to OptiScaler by
+// kedaitinh12 (optiscaler/OptiScaler PR #1316); later upstream work by cdozdil (flat patch subtraction, motion
+// vectors per axis, the piecewise linear flat patch) and LorenzoKy (groupshared tile, alpha, motion checked on both
+// axes). Our own addition: the tap limit below.
 //
 // The network's answer for a flat patch is subtracted (see the residual below), alpha is carried through.
 //
 // One compute pass instead of ReShade's two: each 16x16 group loads the luma of its 18x18 neighbourhood once into
 // group shared memory, every thread runs the network on its 3x3.
 //
-// What the network sees (the maths follows upstream OptiScaler's merged version of this shader):
+// What the network sees (the maths follows upstream OptiScaler's merged version of this shader, plus the tap limit):
 //  - The network and the aliasing and firefly limits are made for a display picture with luma in 0..1. The luma is
 //    BT.601 of the colour as it is. A neighbourhood brighter than 1 is divided by its brightest tap (localScale, a
 //    neighbourhood of 1 or less is not scaled), so the network always sees 0..1; nothing is compressed.
