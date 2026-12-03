@@ -10,6 +10,7 @@ analytically, not sampled), so the result matches the network for any mean, floa
   python tools/gen_baba_flat.py --check      compare the block in the shader with a fresh one (exit 1 on a miss)
   python tools/gen_baba_flat.py --write      replace the block in the shader
 """
+import math
 import re
 import sys
 from fractions import Fraction
@@ -38,10 +39,6 @@ def flat_net(w, p):
     # layer 2 output channel g*4 + comp: sum_i,k L1[i*4+k] * mw[(g*12 + i*4 + comp)*4 + k]
     mix = [[mw[((c // 4) * 12 + (j // 4) * 4 + c % 4) * 4 + j % 4] for j in range(12)] for c in range(12)]
 
-    def pieces(bp1):
-        """Evaluate the exact line of every layer-2 pre-activation inside one layer-1 piece (slope, intercept)."""
-        return None
-
     def net(m):
         z = [lb[c] + m * sw[c] for c in range(12)]
         a1 = [max(0.0, v) + min(0.0, v) * la[c] for c, v in enumerate(z)]
@@ -54,8 +51,11 @@ def flat_net(w, p):
     edges = [b1[0] - 1.0] + b1 + [b1[-1] + 1.0]
     bps = list(b1)
 
-    for lo, hi in zip(edges[:-1], edges[1:]):
+    for k, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
         mid = 0.5 * (lo + hi)
+        # the two outer intervals are open ended: a root far outside the first and last layer 1 breakpoint counts too
+        lo_b = -math.inf if k == 0 else lo
+        hi_b = math.inf if k == len(edges) - 2 else hi
         # inside the interval every layer 1 unit is a line: slope s1, value v1(m) = v1(mid) + s1 (m - mid)
         s1, v1 = [], []
         for c in range(12):
@@ -67,7 +67,7 @@ def flat_net(w, p):
             val = mb[c] + sum(mix[c][j] * v1[j] for j in range(12))
             if slope != 0.0:
                 root = mid - val / slope
-                if lo < root < hi:
+                if lo_b < root < hi_b:
                     bps.append(root)
 
     bps = sorted(set(bps))
@@ -87,7 +87,8 @@ def block(w):
     lines = [BEGIN,
              "// Network answer for a flat patch (all 9 taps = mean). With one input and PReLU activations it is piecewise",
              "// linear in mean: a base line plus a hinge at every breakpoint, the same function as RunNetA/B on a flat patch",
-             "// (float32 differs ~1e-6). Exact for any mean. Regenerate with tools/gen_baba_flat.py if the weights change."]
+             "// (float32 differs ~1e-6). Exact for any mean: the outer intervals are open ended.",
+             "// Regenerate with tools/gen_baba_flat.py if the weights change."]
     for p, name in (("A_", "A"), ("B_", "B")):
         x0, f0, s0, ch, _ = flat_net(w, p)
         lines.append("float RunNetFlat%s(float mean)" % name)
@@ -110,11 +111,11 @@ def main():
     for p in ("A_", "B_"):
         x0, f0, s0, ch, net = flat_net(w, p)
         worst = 0.0
-        for i in range(-400, 4001):
+        for i in range(-4000, 8001):
             m = i / 400.0
             f = f0 + s0 * (m - x0) + sum(d * max(m - t, 0.0) for t, d in ch)
             worst = max(worst, abs(f - net(m)))
-        print("%s: %d breakpoints, max error %.2e over -1..10" % (p, len(ch), worst), file=sys.stderr)
+        print("%s: %d breakpoints, max error %.2e over -10..20" % (p, len(ch), worst), file=sys.stderr)
         assert worst < 1e-5
 
     if "--write" in sys.argv or "--check" in sys.argv:

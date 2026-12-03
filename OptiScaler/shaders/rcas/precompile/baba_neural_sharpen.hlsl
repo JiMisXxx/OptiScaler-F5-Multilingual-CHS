@@ -366,7 +366,8 @@ float RunNetB(float taps[9]) { BABA_LAYER1(B_) BABA_TAIL(B_) }
 // BEGIN GENERATED FLAT PATCH (tools/gen_baba_flat.py)
 // Network answer for a flat patch (all 9 taps = mean). With one input and PReLU activations it is piecewise
 // linear in mean: a base line plus a hinge at every breakpoint, the same function as RunNetA/B on a flat patch
-// (float32 differs ~1e-6). Exact for any mean. Regenerate with tools/gen_baba_flat.py if the weights change.
+// (float32 differs ~1e-6). Exact for any mean: the outer intervals are open ended.
+// Regenerate with tools/gen_baba_flat.py if the weights change.
 float RunNetFlatA(float mean)
 {
     float r = -3.9019019 + 0.546646152 * (mean - -7.13224087);
@@ -396,6 +397,7 @@ float RunNetFlatA(float mean)
     r += 0.0379811556 * max(mean - 0.614819645, 0.0);
     r += 0.312393273 * max(mean - 0.87862861, 0.0);
     r += -0.325835521 * max(mean - 0.879908311, 0.0);
+    r += -0.000897968797 * max(mean - 11.827825, 0.0);
     return r;
 }
 
@@ -425,6 +427,7 @@ float RunNetFlatB(float mean)
     r += -0.189051204 * max(mean - 1.0197797, 0.0);
     r += -0.0227799605 * max(mean - 1.32739829, 0.0);
     r += 0.0473390024 * max(mean - 1.772652, 0.0);
+    r += -0.0386795977 * max(mean - 11.4904407, 0.0);
     return r;
 }
 // END GENERATED FLAT PATCH
