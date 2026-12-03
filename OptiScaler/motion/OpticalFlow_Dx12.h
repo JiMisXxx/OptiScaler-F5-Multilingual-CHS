@@ -221,19 +221,20 @@ class OpticalFlowDx12
         float lookRange = 0.06f;   // 0.04 is best on edges (0.759 vs 0.746) but costs dark HDR grain past its gate
         float lookDistance = 8.0f; // 8 keeps the grain tally nearly whole (4: -0.02), 2 costs 0.06
 
-        // The validity check and fill. The check is a second match, from the previous frame into this one, seeded with
-        // the flow turned round (and the zero and whole-picture candidates); a vector whose forward-backward round trip
-        // does not come back to the pixel (error over validityTolerance full-resolution pixels, plus validitySlope of
-        // its own length) is not trusted (the standard forward-backward consistency check). The backward match runs on
-        // pyramid level validityLevel (0 the finest, half resolution; 1 a quarter, about half the cost of level 0)
-        // and searches validityRadius pixels of that level round its best seed. A distrusted vector is then replaced by
-        // the vector of the best trusted texel found by jump flooding over half-resolution texels, with jumps from
-        // fillReach down to 1. A candidate's cost is its distance plus fillLuma (per lookRange of brightness
-        // difference) plus fillDepth (per 10% of depth difference, with depth), all in half-resolution texels, so the
-        // fill does not cross an edge to reach a texel that looks or lies elsewhere. A filled vector votes in the
-        // smoothing at fillWeight of its source's.
-        // Measured on real game frames without depth: generated-frame edges +0.1..+0.3 dB at normal base frame rates,
-        // no clip worse; about 0.2 ms at 2560x1440 with offscreenModel (2026-12-03).
+        // The validity check and fill, on frames matched without depth only (see Dispatch). The check is a second
+        // match, from the previous frame into this one, seeded with the flow turned round (and the zero and
+        // whole-picture candidates); a vector whose forward-backward round trip does not come back to the pixel (error
+        // over validityTolerance full-resolution pixels, plus validitySlope of its own length) is not trusted (the
+        // standard forward-backward consistency check). The backward match runs on pyramid level validityLevel (0 the
+        // finest, half resolution; 1 a quarter, about a quarter of level 0's cost) and searches validityRadius pixels
+        // of that level round its best seed. A distrusted vector is then replaced by the vector of the best trusted
+        // texel found by jump flooding over half-resolution texels, with jumps from fillReach down to 1. A candidate's
+        // cost is its distance plus fillLuma (per lookRange of brightness difference) plus fillDepth (per 10% of depth
+        // difference, with depth), all in half-resolution texels, so the fill does not cross an edge to reach a texel
+        // that looks or lies elsewhere. A filled vector votes in the smoothing at fillWeight of its source's. Measured
+        // on real game frames without depth: generated-frame edges +0.1..+0.3 dB at normal base frame rates, no clip
+        // worse; about 0.2 ms at 2560x1440 with offscreenModel (2026-12-03). With depth it cost the flow test's fast
+        // square its edges, so it does not run there (user decision, 2026-12-03).
         bool validityFill = true;
         float validityTolerance = 1.0f;
         float validitySlope = 0.1f;

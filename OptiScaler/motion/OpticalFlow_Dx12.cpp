@@ -620,10 +620,13 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
         }
 
         // The validity check (see Settings::validityFill): the same match run the other way on one level, from the
-        // previous frame into this one, seeded with the flow just found turned round. It needs no depth: the windows
-        // are the previous frame's, which this frame's depth does not describe.
+        // previous frame into this one, seeded with the flow just found turned round. The windows are the previous
+        // frame's, which this frame's depth does not describe, so the match runs without it. It runs only on frames
+        // matched without depth: with depth the forward flow already keeps to its surface, and the coarse check
+        // distrusted good vectors on a fast thing's outline (the flow test's fast square: 99.1% within a pixel down to
+        // 92.1%). Decided per frame; its textures stay when depth comes and goes.
         const int backLevel = std::clamp(_settings.validityLevel, 0, kLevels - 1);
-        const bool validity = _settings.validityFill && EnsureValidityTextures(backLevel);
+        const bool validity = _settings.validityFill && !depthMatching && EnsureValidityTextures(backLevel);
         _validityRan = validity;
 
         if (validity)

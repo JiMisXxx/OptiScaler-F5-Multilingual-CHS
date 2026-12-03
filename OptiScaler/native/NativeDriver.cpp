@@ -772,8 +772,8 @@ void NativeDriver::DrawFlowTuning()
     }
 
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", "Replaces motion that fails a two-way check, and gives what just came into view the "
-                                "camera's motion. Cleaner edges in generated frames, about 0.2 ms.");
+        ImGui::SetTooltip("%s", "What just came into view takes the camera's motion. In games without depth, motion "
+                                "that fails a two-way check is also replaced (about 0.2 ms).");
 
     // The depth finder's size and the alignment: for a game whose depth is not found, or does not line up.
     if (ImGui::TreeNode("Depth selection and alignment##nativedepthalign"))

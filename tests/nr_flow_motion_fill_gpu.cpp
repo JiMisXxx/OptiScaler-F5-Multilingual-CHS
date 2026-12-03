@@ -3,12 +3,14 @@
 //   - a fast pan: the strip that came into the picture this frame takes the camera model's vector and is marked
 //     next-frame-only (NextFrameOnly()); nothing inside the picture is marked;
 //   - a textured disc moving over a slowly panning background, without depth: the forward-backward check distrusts
-//     vectors round the disc's outline and the fill replaces them, so the flow there is no worse than without;
+//     vectors round the disc's outline and the fill replaces them, so the flow there is no worse than without; with
+//     depth the check and fill do not run (only the off-screen part does);
 //   - "dump=<file>": the flow of every frame of every scene, with the fill off, written raw. Built against an older tree
 //     with /DFLOW_FILL_REFERENCE (the test then touches no new setting), the two files must be the same bytes: off is
 //     bit-identical to the flow before the fill existed;
 //   - "debug": the D3D12 debug layer on, the fill switched on and off, the backward match moved to another level and
-//     the size changed between frames (the textures made on first use and released on a size change); no error.
+//     the size changed between frames (the textures made on first use and released on a size change), and depth
+//     coming and going from frame to frame (the same textures throughout); no error.
 //
 //   vcvars64, then from the repo root:
 //   cl /std:c++20 /EHsc /O2 tests\nr_flow_motion_fill_gpu.cpp OptiScaler\motion\OpticalFlow_Dx12.cpp
@@ -525,7 +527,9 @@ void DiscChecks(Gpu& gpu, OpticalFlowDx12& flow, const Scene& s)
                 }
             }
 
-        if (on)
+        if (on && s.depth)
+            Check("on, with depth: the check and fill do not run", error.empty());
+        else if (on)
             Check("on: the round-trip error is there", !error.empty());
         else
             Check("off: no round-trip error", flow.ValidityError() == nullptr);
@@ -538,8 +542,11 @@ void DiscChecks(Gpu& gpu, OpticalFlowDx12& flow, const Scene& s)
     printf("  distrusted %zu texels, %zu of them within 24 px of the outline\n", distrusted, distrustedNear);
     printf("  outline band (8 px, %zu texels) mean error: off %.3f px, on %.3f px\n", bandCount, band0, band1);
     printf("  uncovered (%zu texels) mean error: off %.3f px, on %.3f px\n", revealCount, reveal0, reveal1);
-    Check("on: some vectors distrusted", distrusted > 0);
-    Check("on: most distrusted vectors lie round the outline", distrusted && distrustedNear >= 0.6 * distrusted);
+    if (!s.depth)
+    {
+        Check("on: some vectors distrusted", distrusted > 0);
+        Check("on: most distrusted vectors lie round the outline", distrusted && distrustedNear >= 0.6 * distrusted);
+    }
     Check("on: the outline band no worse than off (0.05 px allowed)", band1 <= band0 + 0.05);
     Check("on: the uncovered strip no worse than off (0.05 px allowed)", reveal1 <= reveal0 + 0.05);
 }
@@ -581,6 +588,47 @@ void LifetimeRun(Gpu& gpu, OpticalFlowDx12& flow)
     flow.Tuning().validityLevel = OpticalFlowDx12::Settings {}.validityLevel;
     gWidth = 960;
     gHeight = 540;
+
+    // Depth coming and going from frame to frame (a game whose depth drops out): the check and fill run exactly on
+    // the frames without it, the off-screen mark on every frame, and the check's textures are the same ones throughout
+    // (never freed or made again while a list may read them).
+    printf("lifetime (depth on/off/on from frame to frame)\n");
+    SetFill(flow, true);
+    flow.Reset();
+    const bool depthOn[] = { false, false, true, true, false, true, false, false, true };
+    ID3D12Resource* checkTexture = nullptr;
+    ID3D12Resource* markTexture = nullptr;
+    bool same = true, exact = true;
+    int withDepth = 0, withoutDepth = 0;
+
+    for (int frame = 0; frame < (int) std::size(depthOn); ++frame)
+    {
+        auto picture = gpu.Picture(s, frame);
+        auto depth = depthOn[frame] ? gpu.Depth(s, frame) : ComPtr<ID3D12Resource>();
+        flow.Dispatch(gpu.list.Get(), picture.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, depth.Get(),
+                      depthOn[frame] ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_UNKNOWN, true);
+        gpu.Submit();
+
+        if (frame == 0)
+            continue;
+
+        ID3D12Resource* check = flow.ValidityError();
+        ID3D12Resource* mark = flow.NextFrameOnly();
+        exact &= (check != nullptr) == !depthOn[frame] && mark != nullptr && flow.UsedDepth() == depthOn[frame];
+        (depthOn[frame] ? withDepth : withoutDepth)++;
+
+        if (check != nullptr)
+        {
+            same &= checkTexture == nullptr || checkTexture == check;
+            checkTexture = check;
+        }
+        same &= markTexture == nullptr || markTexture == mark;
+        markTexture = mark;
+    }
+
+    Check("the check and fill ran exactly on the frames without depth, the mark on every frame",
+          exact && withDepth > 0 && withoutDepth > 0);
+    Check("the same check and mark textures throughout", same && checkTexture != nullptr);
 }
 #endif
 
