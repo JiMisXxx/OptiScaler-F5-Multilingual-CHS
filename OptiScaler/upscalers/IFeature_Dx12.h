@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d12.h>
 #include "IFeature.h"
+#include "ForwardedTransitions.h"
 
 #include "SysUtils.h"
 #include <Util.h>
@@ -110,6 +111,16 @@ class IFeature_Dx12 : public virtual IFeature
     std::array<std::unique_ptr<RC_Dx12>, (size_t) SubrectSlot::Count> SubrectCopy;
     std::array<ID3D12Resource*, (size_t) SubrectSlot::Count> _subrectCopied {}; // This frame's copies
 
+    // Sharpening left for after Neural Rendering (PostNrSharpen below), until RunDeferredSharpen
+    bool _sharpenDeferred = false;
+    RcasConstants _deferredRcas {};
+    ID3D12Resource* _deferredMotion = nullptr;
+    ID3D12Resource* _deferredDepth = nullptr;
+    ID3D12Resource* _deferredOutput = nullptr;
+    // The motion and depth transitions the backend forwarded (game state, forwarded state): undone when Evaluate ends,
+    // so the deferred run puts them in again around its dispatch
+    std::vector<ForwardedTransitions::Transition> _deferredTransitions;
+
     void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                          D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState) const;
 
@@ -135,6 +146,12 @@ class IFeature_Dx12 : public virtual IFeature
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
     bool Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
 
+    // Runs the sharpening the last Evaluate left for after Neural Rendering, on the output it wrote. outputState: the
+    // state the output is in at this point, when the caller knows it (else [Hotfix] OutputResourceBarrier, or unordered
+    // access)
+    void RunDeferredSharpen(ID3D12GraphicsCommandList* InCommandList,
+                            std::optional<D3D12_RESOURCE_STATES> outputState = std::nullopt);
+
     API Api() const override { return API::DX12; }
     std::optional<double> ReadUpscalerTime(void* commandQueue) override;
     void ReadDetailedGpuTimes(void* commandQueue, std::vector<DetailedGpuTime>& detailedGpuTimes) override;
@@ -143,3 +160,31 @@ class IFeature_Dx12 : public virtual IFeature
 
     ~IFeature_Dx12();
 };
+
+// Sharpening after Neural Rendering ([Sharpness] AfterNeuralRendering). A caller that runs Neural Rendering's
+// after-upscale pass right after an OptiScaler upscaler evaluate opens a Scope around the evaluate and calls Run after
+// the pass: the evaluate then leaves its sharpening (RCAS, depth aware, Neural) for Run, on the same command list.
+// Callers without a Scope (D3D11 and Vulkan through the D3D12 bridge) keep the sharpening where it always was.
+namespace PostNrSharpen
+{
+inline thread_local bool allowed = false;
+inline thread_local IFeature_Dx12* pending = nullptr;
+
+struct Scope
+{
+    explicit Scope(bool allow)
+    {
+        allowed = allow;
+        pending = nullptr;
+    }
+    ~Scope() { allowed = false; }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+};
+
+inline void Run(ID3D12GraphicsCommandList* cmd, std::optional<D3D12_RESOURCE_STATES> outputState = std::nullopt)
+{
+    if (IFeature_Dx12* feature = std::exchange(pending, nullptr))
+        feature->RunDeferredSharpen(cmd, outputState);
+}
+} // namespace PostNrSharpen

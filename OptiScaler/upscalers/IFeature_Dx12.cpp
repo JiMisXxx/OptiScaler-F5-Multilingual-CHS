@@ -10,6 +10,8 @@
 #include <resource_tracking/GenericDepth_Dx12.h>
 #include <magic_enum.hpp>
 #include <shaders/resource_copy/RC_Common.h>
+#include <hooks/D3D12_Hooks.h>
+#include <dlssnr/DlssNrFeature_Dx12.h>
 
 void IFeature_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                                     D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState) const
@@ -353,6 +355,61 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
     return result;
 }
 
+void IFeature_Dx12::RunDeferredSharpen(ID3D12GraphicsCommandList* InCommandList,
+                                       std::optional<D3D12_RESOURCE_STATES> outputState)
+{
+    if (!std::exchange(_sharpenDeferred, false) || InCommandList == nullptr || RCAS == nullptr || !RCAS->IsInit())
+        return;
+
+    // The output after the upscaler and Neural Rendering: what the caller says it is in, else OutputResourceBarrier
+    // when set, else unordered access (the rule of the upscalers and of NR's pass). Given back in that state.
+    const auto arrival =
+        outputState.value_or((D3D12_RESOURCE_STATES) Config::Instance()->OutputResourceBarrier.value_or(
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+
+    // The buffer the output is read through was made when the frame decided to defer (deferSharpen). It has one mip, so
+    // the copy takes the output's first subresource only, not the whole resource.
+    const auto copyFirstSubresource = [&](ID3D12Resource* dest, ID3D12Resource* source)
+    {
+        D3D12_TEXTURE_COPY_LOCATION to {};
+        to.pResource = dest;
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION from = to;
+        from.pResource = source;
+        InCommandList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    };
+
+    // The state envelope of the upscaler and Neural Rendering passes: the game's root signatures put back afterwards
+    D3D12Hooks::SetRootSignatureTracking(false);
+    {
+        ScopedSkipHeapCapture skip {};
+
+        RCAS->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        ResourceBarrier(InCommandList, _deferredOutput, arrival, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyFirstSubresource(RCAS->Buffer(), _deferredOutput);
+        ResourceBarrier(InCommandList, _deferredOutput, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        RCAS->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        // Motion and depth are back in the game's state (Evaluate undid the backend's forwarded barriers): put the
+        // forwarded ones in again for the dispatch
+        const auto barrier = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+        { ResourceBarrier(InCommandList, resource, before, after); };
+        ForwardedTransitions::Apply(_deferredTransitions, barrier);
+
+        if (!RCAS->Dispatch(InCommandList, RCAS->Buffer(), _deferredMotion, _deferredRcas, _deferredOutput,
+                            _deferredDepth))
+            Config::Instance()->RcasEnabled.set_volatile_value(false);
+
+        ForwardedTransitions::Undo(_deferredTransitions, barrier);
+
+        ResourceBarrier(InCommandList, _deferredOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, arrival);
+    }
+    D3D12Hooks::RestoreRoot(InCommandList);
+    D3D12Hooks::SetRootSignatureTracking(true);
+}
+
 bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters)
 {
     // The depth finder only runs while the game is not calling an upscaler.
@@ -445,6 +502,77 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     ReadSubrects(InParameters);
     const Subrect outputRect = GetSubrect(SubrectSlot::Output);
 
+    // Sharpening after Neural Rendering: left for PostNrSharpen::Run when the caller runs NR's pass next
+    // (not with padded inputs or views that start away from (0, 0): those passes crop and place, the deferred run
+    // works on the whole output)
+    bool deferSharpen = useRcas && PostNrSharpen::allowed && paramMotion != nullptr && paramOutput != nullptr &&
+                        !padded && !GetSubrect(SubrectSlot::MV).HasOffset() &&
+                        !GetSubrect(SubrectSlot::Depth).HasOffset() && !outputRect.HasOffset() &&
+                        Config::Instance()->SharpenAfterNr.value_or_default() &&
+                        DlssNr::RunsAfterUpscaleInList(upscaler == Upscaler::DLSSD);
+
+    // The deferred run must be able to go ahead: Neural Rendering's pass stands down when the game's root signatures
+    // cannot be put back, and so does this one; the buffer it reads the output through is made now (the output is read
+    // through a copy, the shaders read around each pixel). The buffer ends every use as a shader input; a new buffer
+    // starts in the state it is given, a kept one keeps the state RCAS tracked for it. A frame that cannot sharpen
+    // later sharpens in the pipeline instead.
+    if (deferSharpen)
+    {
+        auto* config = Config::Instance();
+        const bool rootsBack = !(config->RestoreComputeSignature.value_or_default() ||
+                                 config->RestoreGraphicSignature.value_or_default()) ||
+                               D3D12Hooks::CanRestoreRootSignature(InCommandList);
+
+        if (!rootsBack ||
+            !RCAS->CreateBufferResource(Device, paramOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+        {
+            static bool said = false;
+            if (!std::exchange(said, true))
+                LOG_INFO("Sharpening after Neural Rendering: this frame cannot run it later ({}); it sharpens in the "
+                         "upscaler's pass instead",
+                         rootsBack ? "the sharpening buffer could not be made"
+                                   : "the game's root signatures cannot be put back");
+            deferSharpen = false;
+        }
+    }
+
+    // The sharpening constants; puts back the sharpness the setup cleared
+    auto makeRcasConstants = [&]()
+    {
+        RcasConstants rcasConstants {};
+
+        rcasConstants.Sharpness = _actualSharpness.value_or(_sharpness);
+        rcasConstants.DepthIsLinear = DepthLinear();
+        rcasConstants.DepthIsReversed = DepthInverted();
+        rcasConstants.IsHdr = IsHdr();
+
+        // Restore value
+        _sharpness = _actualSharpness.value_or(_sharpness);
+        _actualSharpness.reset();
+
+        InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &rcasConstants.MvScaleX);
+        InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &rcasConstants.MvScaleY);
+
+        float nearPlane = 0.0f;
+        float farPlane = 0.0f;
+
+        // We need camera near and far for DLSSD
+        // We passthrough those values from the DLSSG params onto the upscaler's params
+        if (InParameters->Get("DLSSG.CameraNear", &nearPlane) == NVSDK_NGX_Result_Success &&
+            InParameters->Get("DLSSG.CameraFar", &farPlane) == NVSDK_NGX_Result_Success)
+        {
+            rcasConstants.CameraNear = nearPlane;
+            rcasConstants.CameraFar = farPlane;
+        }
+        else
+        {
+            rcasConstants.CameraNear = Config::Instance()->FsrCameraNear.value_or_default();
+            rcasConstants.CameraFar = Config::Instance()->FsrCameraFar.value_or_default();
+        }
+
+        return rcasConstants;
+    };
+
     // Order is important as that's the order of shader dispatch
     std::vector<ShaderPass> pipeline;
 
@@ -480,7 +608,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     }
 
     _actualSharpness.reset();
-    if (useRcas)
+    if (useRcas && !deferSharpen)
     {
         pipeline.push_back(
             { // Setup
@@ -510,36 +638,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
                   RCAS->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-                  RcasConstants rcasConstants {};
-
-                  rcasConstants.Sharpness = _actualSharpness.value_or(_sharpness);
-                  rcasConstants.DepthIsLinear = DepthLinear();
-                  rcasConstants.DepthIsReversed = DepthInverted();
-                  rcasConstants.IsHdr = IsHdr();
-
-                  // Restore value
-                  _sharpness = _actualSharpness.value_or(_sharpness);
-                  _actualSharpness.reset();
-
-                  InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &rcasConstants.MvScaleX);
-                  InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &rcasConstants.MvScaleY);
-
-                  float nearPlane = 0.0f;
-                  float farPlane = 0.0f;
-
-                  // We need camera near and far for DLSSD
-                  // We passthrough those values from the DLSSG params onto the upscaler's params
-                  if (InParameters->Get("DLSSG.CameraNear", &nearPlane) == NVSDK_NGX_Result_Success &&
-                      InParameters->Get("DLSSG.CameraFar", &farPlane) == NVSDK_NGX_Result_Success)
-                  {
-                      rcasConstants.CameraNear = nearPlane;
-                      rcasConstants.CameraFar = farPlane;
-                  }
-                  else
-                  {
-                      rcasConstants.CameraNear = Config::Instance()->FsrCameraNear.value_or_default();
-                      rcasConstants.CameraFar = Config::Instance()->FsrCameraFar.value_or_default();
-                  }
+                  RcasConstants rcasConstants = makeRcasConstants();
 
                   // RCAS works on the view at (0, 0), reuse the backend's copies or crop for native subrect backends
                   auto viewInput = [&](SubrectSlot slot, ID3D12Resource* resource)
@@ -558,7 +657,8 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
               } });
     }
 
-    // F5LUT: the LUT stack on the upscaler's output, after sharpening, while NR is not grading it (F5Lut_Common.h)
+    // F5LUT: the LUT stack on the upscaler's output, after sharpening (after NR's pass when the sharpening is deferred
+    // to it, see PostNrSharpen), while NR is not grading it (F5Lut_Common.h)
     if (F5Lut != nullptr && F5Lut->ShouldRun(IsHdr()))
     {
         pipeline.push_back(
@@ -713,6 +813,14 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     if (placeOutput)
         SetSubrectBase(InParameters, SubrectSlot::Output, 0, 0);
 
+    if (deferSharpen)
+    {
+        // As the RCAS setup does: the upscaler's own sharpening off, the value kept for the deferred constants
+        _actualSharpness = _sharpness;
+        InParameters->Set(NVSDK_NGX_Parameter_Sharpness, 0.0f);
+        _sharpness = 0.0f;
+    }
+
     UpscalerTime->Start(InCommandList);
 
     // Game's real output, our pass buffers track their own state
@@ -740,6 +848,21 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     {
         RestoreBarriers(InCommandList);
         return false;
+    }
+
+    if (deferSharpen && RCAS->IsInit())
+    {
+        _deferredRcas = makeRcasConstants();
+        _deferredMotion = paramMotion;
+        _deferredDepth = paramDepth;
+        _deferredOutput = paramOutput;
+
+        // The backend moved the motion and depth into its read state; RestoreBarriers at the end of Evaluate moves them
+        // back, so the deferred run needs those transitions again
+        _deferredTransitions = ForwardedTransitions::Pick(_barrierTransitions, paramMotion, paramDepth);
+
+        _sharpenDeferred = true;
+        PostNrSharpen::pending = this;
     }
 
     // Iterate FORWARDS to execute the shaders in the defined order
@@ -817,7 +940,7 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
         detailedGpuTimes.emplace_back(DetailedGpuTime { ShortName(), lastUpscalerTime.value(), true });
 
     if (lastRcasTime)
-        detailedGpuTimes.emplace_back(DetailedGpuTime { RCAS->Name(), lastRcasTime.value(), true });
+        detailedGpuTimes.emplace_back(DetailedGpuTime { RCAS->TimedShaderName(), lastRcasTime.value(), true });
 
     if (lastOutputScalingTime)
         detailedGpuTimes.emplace_back(DetailedGpuTime { OutputScaler->Name(), lastOutputScalingTime.value(), true });

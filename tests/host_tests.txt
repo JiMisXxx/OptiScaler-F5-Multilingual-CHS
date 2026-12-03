@@ -4,6 +4,7 @@
 # Tests that make a device use WARP (no GPU on the runner). Run ./tools/run_host_tests.ps1 -All to
 # see which other tests already pass and can be added.
 
+baba_sharpen_gpu
 deferred_module_scan_smoke
 di_filter_smoke
 drs_caller_rule_smoke
@@ -103,6 +104,7 @@ relative_path_rule_smoke
 retired_features_smoke
 sdr_to_hdr_plan_smoke
 sdr_to_hdr_rules_smoke
+sharpen_deferred_barriers_gpu
 status_page_rules_smoke
 swapchain_create_rule_smoke
 ue_low_latency_input_smoke

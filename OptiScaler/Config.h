@@ -1062,6 +1062,8 @@ class Config
     CustomOptional<SharpenShader> SharpnessShader { SharpenShader::RCAS };
     CustomOptional<bool> OverrideSharpness { false };
     CustomOptional<float> Sharpness { 0.4f };
+    // Sharpen Neural Rendering's result instead of the upscaler's (D3D12: OptiScaler's upscalers and Optical F5Low)
+    CustomOptional<bool> SharpenAfterNr { false };
 
     // RCAS
     CustomOptional<bool> RcasEnabled { false };
@@ -1072,6 +1074,11 @@ class Config
     CustomOptional<float, NoDefault> DADepthScale;
     CustomOptional<float, NoDefault> DADepthBias;
     CustomOptional<bool, NoDefault> DAClampOutput;
+
+    // Neural (BaBa) sharpening
+    CustomOptional<int> BabaModel { 0 };             // 0 Model A (standard), 1 Model B (edge-enhanced)
+    CustomOptional<float> BabaEdgeResponse { 0.0f }; // -1 smooths edges, +1 enhances them, 0 uniform
+    CustomOptional<int> BabaDebugView { 0 };         // 0 normal, 1 sharpening map, 2 residual map
 
     // MAS
     CustomOptional<bool> MotionSharpnessEnabled { false };

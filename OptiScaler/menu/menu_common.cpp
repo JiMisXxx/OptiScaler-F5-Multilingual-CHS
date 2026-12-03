@@ -7766,14 +7766,118 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                            "The farther away is the object, the more\n"
                            "sharpening is applied");
 
+            if (ImGui::RadioButton("Neural (BaBa)", &sharpnessShader, (int32_t) SharpenShader::BabaNeural))
+            {
+                Config::Instance()->SharpnessShader = SharpenShader::BabaNeural;
+            }
+
+            ShowHelpMarker("Sharpening by a small neural network\n"
+                           "(Barbatos Neural Sharpening)\n\n"
+                           "Sharpens brightness only, leaves colours,\n"
+                           "jagged edges and bright specks alone\n\n"
+                           "Sharpness 0.5 is the ReShade shader's default");
+
             ImGui::Spacing();
+
+            // Only means something while Neural Rendering runs after the upscaler, on D3D12
+            if (config->DlssNrEnabled.value_or_default())
+            {
+                const bool afterNrApi = State::Instance().api == API::DX12;
+
+                ImGui::BeginDisabled(!afterNrApi);
+
+                if (bool afterNr = config->SharpenAfterNr.value_or_default();
+                    ImGui::Checkbox("Sharpen after Neural Rendering", &afterNr))
+                    config->SharpenAfterNr = afterNr;
+
+                ImGui::EndDisabled();
+
+                ShowHelpMarker("On: sharpens Neural Rendering's result,\n"
+                               "after the post Neural Rendering LUT and\n"
+                               "the magnifier too\n"
+                               "Off (default): sharpens the upscaler's picture\n"
+                               "before Neural Rendering, which may soften the\n"
+                               "sharpening or make its halos stronger\n\n"
+                               "D3D12 games and Optical F5Low only; D3D11 and\n"
+                               "Vulkan games keep sharpening before it.\n"
+                               "Does nothing with Finished Picture or Deferred\n"
+                               "DLSS, where Neural Rendering does not run at\n"
+                               "the upscaler, or with Run before Super Resolution");
+
+                if (!afterNrApi)
+                    ImGui::TextDisabled("D3D12 only: this game does not run D3D12");
+            }
 
             if (bool overrideMotionSharpness = config->MotionSharpnessEnabled.value_or_default();
                 ImGui::Checkbox("Enable Motion Adaptive Sharpness", &overrideMotionSharpness))
                 config->MotionSharpnessEnabled = overrideMotionSharpness;
             ShowHelpMarker("Enables sharpness adjustments according to the motion");
 
-            if (Config::Instance()->SharpnessShader.value_or_default() != SharpenShader::RCAS)
+            const auto activeShader = Config::Instance()->SharpnessShader.value_or_default();
+
+            if (activeShader == SharpenShader::BabaNeural)
+            {
+                if (config->BabaDebugView.value_or_default() != 0)
+                    ImGui::TextColored(StatusWarn(), "Neural (BaBa) debug view is on");
+
+                if (auto ch = ScopedCollapsingHeader("Neural (BaBa) Parameters"); ch.IsHeaderOpen())
+                {
+                    ScopedIndent indent {};
+                    ImGui::Spacing();
+
+                    const char* babaModels[] = { "Model A (standard)", "Model B (edge-enhanced)" };
+                    int babaModel = std::clamp(config->BabaModel.value_or_default(), 0, 1);
+
+                    if (ImGui::Combo("Model", &babaModel, babaModels, IM_ARRAYSIZE(babaModels)))
+                        config->BabaModel = babaModel;
+
+                    ShowHelpMarker("Model A: standard sharpening\n"
+                                   "Model B: brings out edges more");
+
+                    float edgeResponse = config->BabaEdgeResponse.value_or_default();
+                    if (ImGui::SliderFloat("Edge Response", &edgeResponse, -1.0f, 1.0f, "%.2f",
+                                           ImGuiSliderFlags_AlwaysClamp))
+                        config->BabaEdgeResponse = edgeResponse;
+
+                    ShowHelpMarker("How edges are treated\n\n"
+                                   "Below 0 softens the sharpening on edges\n"
+                                   "Above 0 sharpens edges more\n"
+                                   "0 treats everything the same");
+
+                    const char* babaViews[] = { "Normal", "Sharpening map", "Network map" };
+                    int babaView = std::clamp(config->BabaDebugView.value_or_default(), 0, 2);
+
+                    if (ImGui::Combo("Debug View", &babaView, babaViews, IM_ARRAYSIZE(babaViews)))
+                        config->BabaDebugView = babaView;
+
+                    ShowHelpMarker("Normal: the sharpened picture\n"
+                                   "Sharpening map: what gets added, plain grey is no change\n"
+                                   "Network map: where the network wants to sharpen");
+
+                    // Unset shows the default (off for Neural); a value equal to it is not kept in the ini
+                    constexpr bool babaClampDefault = false;
+                    if (bool clamp = config->DAClampOutput.value_or(babaClampDefault);
+                        ImGui::Checkbox("Clamp Output", &clamp))
+                    {
+                        if (clamp == babaClampDefault)
+                            config->DAClampOutput.reset();
+                        else
+                            config->DAClampOutput = clamp;
+                    }
+
+                    ShowHelpMarker("On: clamps the final image to the [0, 1] range\n"
+                                   "Off (default when not set): games that report SDR\n"
+                                   "can still send colour above 1, which would be cut");
+
+                    if (ImGui::Button("Reset Neural Values"))
+                    {
+                        config->BabaModel.reset();
+                        config->BabaEdgeResponse.reset();
+                        config->BabaDebugView.reset();
+                    }
+                }
+            }
+            else if (activeShader != SharpenShader::RCAS)
             {
                 if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
                     ImGui::Checkbox("DA + MAS Debug", &overrideMSDebug))
@@ -7789,18 +7893,22 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ScopedIndent indent {};
                     ImGui::Spacing();
 
-                    if (bool clamp = config->DAClampOutput.value_or(false); ImGui::Checkbox("Clamp Output", &clamp))
+                    // Unset shows the default: on for an SDR picture, off for an HDR one (the upscaler's HDR flag)
+                    const bool daClampDefault = !currentFeature->IsHdr();
+                    if (bool clamp = config->DAClampOutput.value_or(daClampDefault);
+                        ImGui::Checkbox("Clamp Output", &clamp))
                     {
-                        if (clamp)
-                            config->DAClampOutput = true;
-                        else
+                        if (clamp == daClampDefault)
                             config->DAClampOutput.reset();
+                        else
+                            config->DAClampOutput = clamp;
                     }
 
-                    ShowHelpMarker("Clamps the final image to the [0, 1] range.\n\n"
+                    ShowHelpMarker("On: clamps the final image to the [0, 1] range.\n\n"
                                    "Prevents overshoot artifacts such as bright halos or negative colors.\n"
                                    "Recommended for LDR pipelines; optional for HDR depending on tone-mapping.\n\n"
-                                   "When not set OptiScaler controls it via upscalers HDR flag");
+                                   "When not set OptiScaler controls it via upscalers HDR flag\n"
+                                   "(on for SDR, off for HDR)");
 
                     if (currentFeature->DepthLinear())
                     {
@@ -7881,7 +7989,8 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
                 ImGui::BeginDisabled(!config->MotionSharpnessEnabled.value_or_default());
 
-                if (Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::RCAS)
+                if (Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::RCAS ||
+                    Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::BabaNeural)
                 {
                     if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
                         ImGui::Checkbox("MAS Debug", &overrideMSDebug))

@@ -137,6 +137,10 @@ Taking the scene depth and render resolution motion vectors from Intel's UE XeSS
 
 The Status page (System, Detected, Hooks and Init Flags: what OptiScaler found and runs, dense enough for one screenshot) is ported from [upstream OptiScaler](https://github.com/optiscaler/OptiScaler)'s Status tab (GPL-3.0), by TheRazerMD and FakeMichau, commits `d63306ea`, `434b9555`, `76511542`, `2a382e1f`, `deb645a1`, `c220ad9e`, `76028322` and `fc44c2be`. It is drawn with this fork's menu cards, its words are in a host-tested rules header, and a card for this fork's own features (Neural Rendering, Optical F5Low, F5Low frame generation, HDR output, memory protection) is added.
 
+## Neural (BaBa) sharpening
+
+The sharpening network and its trained weights (Model A and B, the residual scaling, the edge response and the aliasing and firefly limits) are Barbatos Bachiko's [Barbatos Neural Sharpening](https://github.com/BarbatosAWLS/Reshade-Shaders) 2.1, `BaBa_Sharpen_Neural.fx` and `ModelAB_weights.fxh` (MIT), weights copied verbatim at commit `8ad93fee`. Bringing it to OptiScaler's sharpening slot, with its handling of HDR input, was done by kedaitinh12 in [optiscaler/OptiScaler#1316](https://github.com/optiscaler/OptiScaler/pull/1316) (`aadd60053`). Later upstream work on the same shader is by cdozdil (the network's answer for a flat patch subtracted, `71a71830a`; motion vectors read per axis, `34c47e8f9`; the flat patch as a piecewise linear function, `a54ce46fa`) and LorenzoKy (luma read once into a groupshared tile, alpha carried through, motion checked on both axes, `988f8dab2`; the GPU time showing the shader that ran, `f4a29dfe4`). This fork's version is written from all of these, with committed blobs for D3D12, D3D11 and Vulkan, and its own addition: a neighbour may look at most 4 times as bright to the network as the pixel itself, so one highlight does not change the pixels around it. See the [licence](../Licenses/BaBaNeuralSharpen_LICENSE.txt).
+
 ## OptiScaler contributors
 
 These credits are retained from the original OptiScaler README:

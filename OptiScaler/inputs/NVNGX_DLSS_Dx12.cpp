@@ -1361,12 +1361,18 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
     if (nrUpscale)
         DlssNr::EvaluateBeforeUpscale(InCmdList, InParameters, nullptr, 0, rayReconstruction, handleId);
 
-    // OptiScaler internal handling
-    const NVSDK_NGX_Result optiResult = TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
+    // OptiScaler internal handling. With [Sharpness] AfterNeuralRendering the sharpening waits for NR's pass below.
+    NVSDK_NGX_Result optiResult;
+    {
+        PostNrSharpen::Scope sharpenAfterNr(nrUpscale);
+        optiResult = TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
+    }
 
     // Same pass, for OptiScaler's own upscalers rather than native DLSS.
     if (optiResult == NVSDK_NGX_Result_Success && nrUpscale)
         DlssNr::EvaluateAfterUpscale(InCmdList, InParameters, nullptr, rayReconstruction, 0, handleId);
+
+    PostNrSharpen::Run(InCmdList);
 
     return optiResult;
 }
