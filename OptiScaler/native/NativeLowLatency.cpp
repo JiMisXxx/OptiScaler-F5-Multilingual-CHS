@@ -465,7 +465,7 @@ void PresentFinished(Api api, IUnknown* device, PresentSource source)
     g_presentStarted = false;
 }
 
-void PresentEnd(Api api, IUnknown* device, PresentSource source, bool frameQueued)
+void PresentEnd(Api api, IUnknown* device, PresentSource source, bool movesOn)
 {
     if (device == nullptr || State::Instance().isShuttingDown || Ignored(source))
         return;
@@ -607,9 +607,9 @@ void PresentEnd(Api api, IUnknown* device, PresentSource source, bool frameQueue
         ReflexHooks::preSleep(device, false, &ignored);
     }
 
-    // Nothing was queued (a failed present, or a DO_NOT_WAIT retry of the same frame): no Sleep, and the frame keeps
-    // its ID for the retry
-    if (!frameQueued)
+    // A DO_NOT_WAIT present that did not get in (DxgiPresentMovesOn): the game presents the same frame again, so no
+    // Sleep, and the frame keeps its ID for the retry
+    if (!movesOn)
         return;
 
     // The ID SIMULATION_START gets below: XeLL sleeps for that frame instead of guessing the next one
@@ -631,9 +631,9 @@ void OnPresentBegin(IUnknown* device, PresentSource source)
 
 void OnPresentFinished(IUnknown* device, PresentSource source) { PresentFinished(Api::D3D, device, source); }
 
-void OnPresentEnd(IUnknown* device, PresentSource source, bool frameQueued)
+void OnPresentEnd(IUnknown* device, PresentSource source, bool movesOn)
 {
-    PresentEnd(Api::D3D, device, source, frameQueued);
+    PresentEnd(Api::D3D, device, source, movesOn);
 }
 
 void OnPresentBeginVulkan(VkDevice device)
@@ -646,9 +646,10 @@ void OnPresentFinishedVulkan(VkDevice device)
     PresentFinished(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
 }
 
-void OnPresentEndVulkan(VkDevice device, bool frameQueued)
+void OnPresentEndVulkan(VkDevice device)
 {
-    PresentEnd(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain, frameQueued);
+    // Vulkan has no retry of a present: every one moves on to a new frame
+    PresentEnd(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain, true);
 }
 
 namespace

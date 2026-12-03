@@ -836,7 +836,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     if (lowLatencyDevice != nullptr)
         native::lowlatency::OnPresentEnd(lowLatencyDevice, native::lowlatency::PresentSource::SwapChain,
-                                         native::lowlatency::DxgiPresentQueuedFrame(presentResult));
+                                         native::lowlatency::DxgiPresentMovesOn(presentResult));
 
     // DXGI_STATUS_OCCLUDED etc. are not errors
     if (SUCCEEDED(presentResult))

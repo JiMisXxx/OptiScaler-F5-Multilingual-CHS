@@ -114,16 +114,14 @@ int main()
         CHECK(monotonic);
     }
 
-    // A present that queued nothing gets no Sleep (TechvibeCoder07, PR #364)
+    // Only a DO_NOT_WAIT present that did not get in is retried as the same frame (TechvibeCoder07, PR #364)
     {
-        CHECK(DxgiPresentQueuedFrame(0));
-        CHECK(DxgiPresentQueuedFrame(0x087A0001L)); // DXGI_STATUS_OCCLUDED still counts as a frame
-        CHECK(!DxgiPresentQueuedFrame((long) 0x887A000AL)); // DXGI_ERROR_WAS_STILL_DRAWING: a DO_NOT_WAIT retry
-        CHECK(!DxgiPresentQueuedFrame((long) 0x887A0005L)); // DXGI_ERROR_DEVICE_REMOVED
-        CHECK(!DxgiPresentQueuedFrame((long) 0x887A0007L)); // DXGI_ERROR_DEVICE_RESET
-        CHECK(VkPresentQueuedFrame(VK_SUCCESS) && VkPresentQueuedFrame(VK_SUBOPTIMAL_KHR));
-        CHECK(!VkPresentQueuedFrame(VK_ERROR_OUT_OF_DATE_KHR) && !VkPresentQueuedFrame(VK_ERROR_DEVICE_LOST) &&
-              !VkPresentQueuedFrame(VK_ERROR_SURFACE_LOST_KHR));
+        CHECK(DxgiPresentMovesOn(0));
+        CHECK(DxgiPresentMovesOn(0x087A0001L)); // DXGI_STATUS_OCCLUDED
+        CHECK(!DxgiPresentMovesOn((long) 0x887A000AL)); // DXGI_ERROR_WAS_STILL_DRAWING: the same frame again
+        CHECK(DxgiPresentMovesOn((long) 0x887A0005L)); // DXGI_ERROR_DEVICE_REMOVED: no retry of the frame
+        CHECK(DxgiPresentMovesOn((long) 0x887A0001L)); // DXGI_ERROR_INVALID_CALL: the game renders a new frame
+        CHECK(DxgiPresentMovesOn((long) 0x80004005L)); // E_FAIL
     }
 
     Inputs in;

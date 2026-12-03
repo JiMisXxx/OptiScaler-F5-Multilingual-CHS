@@ -2156,7 +2156,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     // After frame generation's lock is released: Sleep holds this thread until the next frame should start
     if (lowLatencyDevice != nullptr)
         native::lowlatency::OnPresentEnd(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration,
-                                         native::lowlatency::DxgiPresentQueuedFrame(result));
+                                         native::lowlatency::DxgiPresentMovesOn(result));
 
     LOG_DEBUG("Present finished");
 

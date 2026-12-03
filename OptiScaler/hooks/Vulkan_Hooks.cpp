@@ -1607,16 +1607,15 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
             native::lowlatency::OnPresentFinished(
                 const_cast<IUnknown*>(static_cast<const IUnknown*>(lowLatencyTarget.device)));
     };
-    const auto lowLatencyEnd = [&](bool frameQueued)
+    const auto lowLatencyEnd = [&]
     {
         native::lowlatency::DxvkSiteLock siteLock(dxvkBridged);
 
         if (lowLatencyTarget.api == native::lowlatency::Api::Vulkan)
-            native::lowlatency::OnPresentEndVulkan(presentDevice, frameQueued);
+            native::lowlatency::OnPresentEndVulkan(presentDevice);
         else
             native::lowlatency::OnPresentEnd(
-                const_cast<IUnknown*>(static_cast<const IUnknown*>(lowLatencyTarget.device)),
-                native::lowlatency::PresentSource::SwapChain, frameQueued);
+                const_cast<IUnknown*>(static_cast<const IUnknown*>(lowLatencyTarget.device)));
     };
 
     // The sleep is inside OnPresentEnd, so the low-latency time is the three calls together (not the limiter's wait)
@@ -1652,13 +1651,11 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
 
     _presentTiming.Record(Stage::Present, Util::MillisecondsNow() - presentStartMs);
 
-    // Whether this present showed the frame, before the code below may turn the result into OUT_OF_DATE
-    const bool frameQueued = native::lowlatency::VkPresentQueuedFrame(result);
-
     // PRESENT_END now, then OptiScaler's frame limiter (not with the bridge: its D3D12 present below is paced), then
     // the Sleep and the next frame's SIMULATION_START: the limiter's wait is neither the present's nor the next frame's
     // simulation time (TechvibeCoder07, PR #364)
-    if (lowLatency)
+    // (With the bridge nothing waits between them: OnPresentEnd sends PRESENT_END itself, in one lock scope with dxvk)
+    if (lowLatency && !bridged)
     {
         const auto begin = Util::MillisecondsNow();
         lowLatencyFinished();
@@ -1674,7 +1671,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     if (lowLatency)
     {
         const auto begin = Util::MillisecondsNow();
-        lowLatencyEnd(frameQueued);
+        lowLatencyEnd();
         lowLatencyMs += Util::MillisecondsNow() - begin;
     }
 
