@@ -431,8 +431,73 @@ int main()
         CHECK(sameModelOtherOrdinary > 0);
     }
 
+    // Smooth curve and area packing (TechvibeCoder07, PR #364): off by default, and off leaves the constants as before
+    {
+        Settings classic = On();
+        const Layout l = Build(classic, 3840, 2160, 1.0f);
+        const auto c = pw::MakeShaderConstants(l.warp);
+        CHECK(l.active && l.warp.x.curveMode == 2u && !l.warp.areaPacking);
+        CHECK(c.mode == 2u && c.colorFilter == 1u && c.flags == 1u && c.reserved == 0u);
+        CHECK(Near(l.warp.x.edgeSlope[0], l.warp.x.compression[0] * l.warp.x.compression[0], 1e-6f));
+
+        Settings smooth = On();
+        smooth.smoothCurve = true;
+        CHECK(smooth != classic);
+        const Layout m = Build(smooth, 3840, 2160, 1.0f);
+        const auto cm = pw::MakeShaderConstants(m.warp);
+        CHECK(m.active && m.warp.x.curveMode == 3u && m.warp.y.curveMode == 3u && cm.mode == 3u && cm.colorFilter == 1u);
+        CHECK(RoundTrips(m.warp.x) && RoundTrips(m.warp.y));
+        CHECK(MiddleIsOneToOne(m.warp.x) && MiddleIsOneToOne(m.warp.y));
+        // Same packed size and the same middle as the classic curve: only the squeeze between them differs
+        CHECK(m.modelW == l.modelW && m.modelH == l.modelH);
+        CHECK(Near(pw::Pack(0, m.warp.x), pw::Pack(0, l.warp.x)) && Near(pw::Pack(3840, m.warp.x), pw::Pack(3840, l.warp.x)));
+
+        for (int side = 0; side != 2; ++side)
+        {
+            const pw::Axis& a = m.warp.x;
+            const float k = a.compression[side];
+            CHECK(Near(a.edgeSlope[side], k * k * k, 1e-6f));
+            // In radius units: slope 1 into the squeeze (no kink at the border of the middle) and no jump in curvature
+            // there (the classic curve has one), and the slope at the frame edge equals edgeSlope
+            const float c0 = a.center[side], w = a.work[side];
+            const auto pack = [&](float r) { return pw::PackRadius(r, c0, w, k, a.edgeSlope[side], 3u); };
+            const auto packClassic = [&](float r) { return pw::PackRadius(r, c0, w, k, k * k, 2u); };
+            const float h = 1e-3f;
+            CHECK(Near((pack(c0 + h) - pack(c0)) / h, 1.0f, 2e-3f));
+            const float curveSmooth = (pack(c0 + 2 * h) - 2 * pack(c0 + h) + pack(c0)) / (h * h);
+            const float curveClassic = (packClassic(c0 + 2 * h) - 2 * packClassic(c0 + h) + packClassic(c0)) / (h * h);
+            CHECK(std::abs(curveSmooth) < .25f * std::abs(curveClassic));
+            CHECK(Near((pack(1.0f) - pack(1.0f - h)) / h, a.edgeSlope[side], 5e-3f));
+            // Unpack is the inverse inside the squeeze too
+            for (float r = c0; r <= 1.0f; r += .05f)
+                CHECK(Near(pw::UnpackRadius(pack(r), c0, w, k, a.edgeSlope[side], 3u), r, 1e-4f));
+        }
+
+        Settings area = On();
+        area.areaPacking = true;
+        CHECK(area != classic);
+        const Layout ap = Build(area, 3840, 2160, 1.0f);
+        const auto ca = pw::MakeShaderConstants(ap.warp);
+        CHECK(ap.warp.areaPacking && ca.colorFilter == 2u && ca.mode == 2u && ca.reserved == 0u);
+
+        // Named layouts: with the smooth curve and auto-adjust the smaller middle, otherwise the classic one
+        for (int i = 0; i != 3; ++i)
+        {
+            Settings s = On();
+            s.smoothCurve = true;
+            ApplyNamedLayout(s, i, true);
+            CHECK(s.centerX == kNamedLayouts[i].smoothCenter && s.workX == kNamedLayouts[i].work);
+            CHECK(MatchedLayout(s, true) == i && MatchedLayout(s, false) == -1);
+            ApplyNamedLayout(s, i, false);
+            CHECK(s.centerX == kNamedLayouts[i].center && MatchedLayout(s, false) == i);
+            s.smoothCurve = false;
+            ApplyNamedLayout(s, i, true);
+            CHECK(s.centerX == kNamedLayouts[i].center && MatchedLayout(s, true) == i);
+        }
+    }
+
     if (fails == 0)
         std::puts("PASS: NR compress screen edges layout (16 grid, 1:1 middle, round trips, offsets, shifts, limits, "
-                  "invalid values, named layouts, constants)");
+                  "invalid values, named layouts, constants, smooth curve, area packing)");
     return fails == 0 ? 0 : 1;
 }
