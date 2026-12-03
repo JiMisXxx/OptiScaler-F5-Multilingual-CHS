@@ -28,15 +28,13 @@ FakeHdr_Vk::FakeHdr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice I
     CreateLayouts(bindings);
 
     std::vector<VkDescriptorPoolSize> poolSizes = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, _maxFramesInFlight },
-                                                    { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                                      _maxFramesInFlight },
+                                                    { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, _maxFramesInFlight },
                                                     { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, _maxFramesInFlight } };
     CreateDescriptorPool(poolSizes, _maxFramesInFlight);
     CreateDescriptorSets(_descriptorSetLayout, _descriptorPool, _descriptorSets);
 
     const std::vector<char> shaderCode =
-        _anyFormat ? std::vector<char>(fakehdr_anyformat_spv,
-                                       fakehdr_anyformat_spv + sizeof(fakehdr_anyformat_spv))
+        _anyFormat ? std::vector<char>(fakehdr_anyformat_spv, fakehdr_anyformat_spv + sizeof(fakehdr_anyformat_spv))
                    : std::vector<char>(fakehdr_spv, fakehdr_spv + sizeof(fakehdr_spv));
 
     if (!CreateComputePipeline(_device, _pipelineLayout, &_pipeline, shaderCode))
@@ -76,12 +74,12 @@ bool FakeHdr_Vk::Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResour
     VkDescriptorSet descriptorSet = _descriptorSets[_currentSetIndex];
 
     std::vector<VkWriteDescriptorSet> descriptorWrites = {
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 0, 0, 1,
-          VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufferInfo, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+          nullptr, &bufferInfo, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 1, 0, 1,
           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sourceInfo, nullptr, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 2, 0, 1,
-          VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &destInfo, nullptr, nullptr }
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+          &destInfo, nullptr, nullptr }
     };
 
     vkUpdateDescriptorSets(_device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0,

@@ -16,8 +16,7 @@ struct FakeHdrSettings
 // Hand-edited ini values and menu input both go through this, so no path can feed a bad value to the shader.
 inline FakeHdrSettings ClampFakeHdrSettings(float power, float radius1, float radius2)
 {
-    return { std::clamp(power, 0.0f, 8.0f), std::clamp(radius1, 0.0f, 8.0f),
-             std::clamp(radius2, 0.0f, 8.0f) };
+    return { std::clamp(power, 0.0f, 8.0f), std::clamp(radius1, 0.0f, 8.0f), std::clamp(radius2, 0.0f, 8.0f) };
 }
 
 struct alignas(256) FakeHdrConstants

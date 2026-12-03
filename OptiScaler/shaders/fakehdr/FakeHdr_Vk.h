@@ -17,10 +17,7 @@ class FakeHdr_Vk : public Shader_Vk
 
     // Storage writes need the game to enable shaderStorageImageWriteWithoutFormat, except for
     // 16-bit float targets, which the rgba16f variant of the shader can write.
-    bool OutputSupported(VkFormat format) const
-    {
-        return _anyFormat || format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    }
+    bool OutputSupported(VkFormat format) const { return _anyFormat || format == VK_FORMAT_R16G16B16A16_SFLOAT; }
 
     bool Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResourceInfo, const VkImageInfo& OutResourceInfo,
                   FakeHdrSettings settings);

@@ -55,9 +55,8 @@ bool FakeHdr_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource
     if (!logged)
     {
         logged = true;
-        LOG_INFO("[{0}] first dispatch: {1}x{2}, Power {3:.2f}, radii {4:.2f}/{5:.2f}", _name,
-                 constants.OutputWidth, constants.OutputHeight, constants.Power, constants.Radius1,
-                 constants.Radius2);
+        LOG_INFO("[{0}] first dispatch: {1}x{2}, Power {3:.2f}, radii {4:.2f}/{5:.2f}", _name, constants.OutputWidth,
+                 constants.OutputHeight, constants.Power, constants.Radius1, constants.Radius2);
     }
 
     if (!CreateConstantsBuffer(_device, currentHeap, constants, currentHeap.GetCbvCPU(0)))

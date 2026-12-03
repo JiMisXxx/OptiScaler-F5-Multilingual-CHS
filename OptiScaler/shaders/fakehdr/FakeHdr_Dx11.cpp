@@ -18,8 +18,8 @@ bool FakeHdr_Dx11::InitializeViews(ID3D11Texture2D* InResource, ID3D11Texture2D*
     return resultInput && resultOutput;
 }
 
-bool FakeHdr_Dx11::Dispatch(ID3D11DeviceContext* InContext, ID3D11Texture2D* InResource,
-                            ID3D11Texture2D* OutResource, FakeHdrSettings settings)
+bool FakeHdr_Dx11::Dispatch(ID3D11DeviceContext* InContext, ID3D11Texture2D* InResource, ID3D11Texture2D* OutResource,
+                            FakeHdrSettings settings)
 {
     if (!_init || InContext == nullptr || InResource == nullptr || OutResource == nullptr)
         return false;
