@@ -59,6 +59,9 @@
     <ClInclude Include="upscalers\IFeature_Dx11.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="upscalers\ForwardedTransitions.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="upscalers\IFeature_Dx12.h">
       <Filter>Header Files</Filter>
     </ClInclude>

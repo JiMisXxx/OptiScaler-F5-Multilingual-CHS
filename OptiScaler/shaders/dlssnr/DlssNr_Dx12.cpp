@@ -7908,6 +7908,17 @@ void EvaluateBeforeUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramet
     EvaluateInternal(cmdList, params, true, timingQueue, rayReconstruction, submissionEpoch, gameFeature);
 }
 
+// The same reads EvaluateInternal makes to place the pass: Finished Picture takes it to the present, Deferred DLSS
+// (not for Ray Reconstruction) runs its own, Run before SR puts it before the upscaler (not for Ray Reconstruction)
+bool RunsAfterUpscaleInList(bool rayReconstruction)
+{
+    const Config& cfg = *Config::Instance();
+
+    return cfg.DlssNrEnabled.value_or_default() && !FinishedPictureEffective() &&
+           !(cfg.DlssNrDeferredDlss.value_or_default() && !rayReconstruction) &&
+           !(cfg.DlssNrRunBeforeSr.value_or_default() && !rayReconstruction);
+}
+
 // The pass. Resources in, nothing read from anywhere the caller cannot see.
 
 void ProbeD3D11(void* d3d11Device)

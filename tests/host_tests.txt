@@ -104,6 +104,7 @@ relative_path_rule_smoke
 retired_features_smoke
 sdr_to_hdr_plan_smoke
 sdr_to_hdr_rules_smoke
+sharpen_deferred_barriers_gpu
 status_page_rules_smoke
 swapchain_create_rule_smoke
 ue_low_latency_input_smoke

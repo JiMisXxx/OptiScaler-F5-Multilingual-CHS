@@ -52,6 +52,13 @@ void EvaluateAfterUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramete
                           ID3D12CommandQueue* timingQueue = nullptr, bool rayReconstruction = false,
                           unsigned long long submissionEpoch = 0, uint32_t gameFeature = 0);
 
+// True when NR's after-upscaler pass will run in the command list an upscaler evaluate on this thread is recorded in,
+// right after it: NR is on, Finished Picture is not taking the pass to the present (it is off while a ScopedNrInList
+// lives), Deferred DLSS is not running its own pass, and the pass is not set before SR. Conservative: a frame where
+// Run before SR falls back after SR still counts as false. Used by [Sharpness] AfterNeuralRendering, which defers the
+// upscaler's sharpening to that pass and has nothing to follow otherwise.
+bool RunsAfterUpscaleInList(bool rayReconstruction);
+
 // While one of these lives on a thread, NR's evaluate calls on it ignore [DlssNr] FinishedPicture and work in the
 // command list they are given, like the ordinary after-SR placement. For the virtual upscaler's backend pass under
 // frame generation: Finished Picture would leave the work to the present, on whichever queue presents

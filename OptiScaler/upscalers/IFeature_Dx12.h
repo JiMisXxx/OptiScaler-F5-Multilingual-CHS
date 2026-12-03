@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d12.h>
 #include "IFeature.h"
+#include "ForwardedTransitions.h"
 
 #include "SysUtils.h"
 #include <Util.h>
@@ -116,6 +117,9 @@ class IFeature_Dx12 : public virtual IFeature
     ID3D12Resource* _deferredMotion = nullptr;
     ID3D12Resource* _deferredDepth = nullptr;
     ID3D12Resource* _deferredOutput = nullptr;
+    // The motion and depth transitions the backend forwarded (game state, forwarded state): undone when Evaluate ends,
+    // so the deferred run puts them in again around its dispatch
+    std::vector<ForwardedTransitions::Transition> _deferredTransitions;
 
     void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                          D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState) const;
@@ -142,8 +146,11 @@ class IFeature_Dx12 : public virtual IFeature
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
     bool Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
 
-    // Runs the sharpening the last Evaluate left for after Neural Rendering, on the output it wrote
-    void RunDeferredSharpen(ID3D12GraphicsCommandList* InCommandList);
+    // Runs the sharpening the last Evaluate left for after Neural Rendering, on the output it wrote. outputState: the
+    // state the output is in at this point, when the caller knows it (else [Hotfix] OutputResourceBarrier, or unordered
+    // access)
+    void RunDeferredSharpen(ID3D12GraphicsCommandList* InCommandList,
+                            std::optional<D3D12_RESOURCE_STATES> outputState = std::nullopt);
 
     API Api() const override { return API::DX12; }
     std::optional<double> ReadUpscalerTime(void* commandQueue) override;
@@ -175,9 +182,9 @@ struct Scope
     Scope& operator=(const Scope&) = delete;
 };
 
-inline void Run(ID3D12GraphicsCommandList* cmd)
+inline void Run(ID3D12GraphicsCommandList* cmd, std::optional<D3D12_RESOURCE_STATES> outputState = std::nullopt)
 {
     if (IFeature_Dx12* feature = std::exchange(pending, nullptr))
-        feature->RunDeferredSharpen(cmd);
+        feature->RunDeferredSharpen(cmd, outputState);
 }
 } // namespace PostNrSharpen

@@ -647,7 +647,9 @@ bool VirtualUpscalerDriver::Run(ID3D12GraphicsCommandList* cmd, const NativeFram
     if (evaluated)
         DlssNr::EvaluateAfterUpscale(cmd, _params);
     GpuMarkers::Mark(cmd, L"VU: NR after upscale done");
-    PostNrSharpen::Run(cmd);
+    // The output is in inOutput here: the DLSS backend takes it in the unordered access state whatever
+    // OutputResourceBarrier says
+    PostNrSharpen::Run(cmd, inOutput);
 
     if ((int) route != _routeLogged || _evaluations == 0)
     {
