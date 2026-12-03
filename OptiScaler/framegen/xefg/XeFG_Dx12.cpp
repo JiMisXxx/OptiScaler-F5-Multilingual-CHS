@@ -146,8 +146,19 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
             {
                 LOG_ERROR("SetLatencyReduction error: {} ({})", magic_enum::enum_name(result), (UINT) result);
 
-                // No XeFG paces with it: it must not stay the output
-                InputCommon::release_xefg_xell();
+                // No XeFG paces with it: it must not stay the output. Unless a parked context (refused before) still
+                // links it: then it goes once the last of those is destroyed (RetryParkedContexts)
+                bool parked = false;
+                {
+                    std::lock_guard<std::mutex> lock(_parkedMutex);
+                    parked = !_parkedContexts.empty();
+
+                    if (parked)
+                        _xellReleasePending = true;
+                }
+
+                if (!parked)
+                    InputCommon::release_xefg_xell();
 
                 // XeFG runs only with XeLL linked: no frame generation, say why
                 if (f5low)
@@ -340,9 +351,14 @@ bool XeFG_Dx12::DestroySwapchainContext()
     return true;
 }
 
-void XeFG_Dx12::ParkSwapchainContext(xefg_swapchain_handle_t context)
+void XeFG_Dx12::ParkSwapchainContext(xefg_swapchain_handle_t context, bool xellPending)
 {
     std::lock_guard<std::mutex> lock(_parkedMutex);
+
+    // In the same lock as the park: a RetryParkedContexts on another thread destroying it right away still sees the
+    // flag
+    if (xellPending)
+        _xellReleasePending = true;
 
     if (std::find(_parkedContexts.begin(), _parkedContexts.end(), context) == _parkedContexts.end())
         _parkedContexts.push_back(context);
@@ -2290,12 +2306,7 @@ bool XeFG_Dx12::ReleaseSwapchain(HWND hwnd)
         // destroy later instead of losing it with everything it holds. Its XeLL context then goes once the last parked
         // context is destroyed (RetryParkedContexts), as when a refused context is parked while a new one is made
         if (_swapChainContext != nullptr)
-        {
-            ParkSwapchainContext(_swapChainContext);
-
-            std::lock_guard<std::mutex> lock(_parkedMutex);
-            _xellReleasePending = true;
-        }
+            ParkSwapchainContext(_swapChainContext, true);
 
         _swapChainContext = nullptr;
 
