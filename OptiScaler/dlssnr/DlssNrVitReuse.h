@@ -9,31 +9,34 @@
 // out on some frames leaves the previous frame's result in its output buffer, which the next kernel reads (on the plain
 // set: in its 1-D result, see below).
 //
-// Why dropping the run is safe (checked on a real capture, fp8 kernels): the run's sync counters are referenced by no kernel outside
-// it, so nothing that is kept can wait on something that was dropped; and its output buffer is written only by its last kernel.
-// Anything that does not look like that turns the feature off for the session instead of guessing.
-// The caller records a UAV barrier where a skipped run ends (before its kept last kernel on the plain set, see below), so the kernels
-// on either side of the gap cannot overlap on the GPU.
+// Why dropping the run is safe (checked on a real capture, fp8 kernels): the run's sync counters are referenced by no
+// kernel outside it, so nothing that is kept can wait on something that was dropped; and its output buffer is written
+// only by its last kernel. Anything that does not look like that turns the feature off for the session instead of
+// guessing. The caller records a UAV barrier where a skipped run ends (before its kept last kernel on the plain set,
+// see below), so the kernels on either side of the gap cannot overlap on the GPU.
 //
-// The plain fp16 kernels (used by some modified DLSS-NR DLLs) lay the network's memory out differently: the run's 2-D output, which the
-// decoder reads, shares memory with an early full-size activation that is rewritten every evaluation. Only the run's 1-D result, the
-// input of its last kernel (repack_1d_to_2d), keeps its own memory. So on that set a skipped run keeps its last kernel, which rebuilds
-// the 2-D output from the kept 1-D result. That kernel takes only its source, its destination and two sizes (checked on a plain
-// capture): it waits on no sync counter, so it can run without the rest of the run. The fp8 set drops it: there the 2-D output keeps its
-// own memory, and nothing says the 1-D result does.
+// The plain fp16 kernels (used by some modified DLSS-NR DLLs) lay the network's memory out differently: the run's 2-D
+// output, which the decoder reads, shares memory with an early full-size activation that is rewritten every evaluation.
+// Only the run's 1-D result, the input of its last kernel (repack_1d_to_2d), keeps its own memory. So on that set a
+// skipped run keeps its last kernel, which rebuilds the 2-D output from the kept 1-D result. That kernel takes only its
+// source, its destination and two sizes (checked on a plain capture): it waits on no sync counter, so it can run
+// without the rest of the run. The fp8 set drops it: there the 2-D output keeps its own memory, and nothing says the
+// 1-D result does.
 //
-// Whether that 1-D result keeps its memory depends on the DLL: some plain builds keep it, and in others a decoder buffer starts inside it
-// (checked on captures), so keeping the last kernel rebuilds from foreign data. Hence copy mode (Begin's `copySets`): for the kernel sets
-// named there the caller keeps its own copy of the 2-D output, so the DLL's memory layout no longer matters. D3D12 uses it for the plain
-// set; Vulkan games (natively, and through the D3D12 bridge) for both sets, since on Vulkan the kept result was overwritten between frames
-// on the fp8 set too (see DlssNrNative_Vk.cpp). A computed run asks for a
-// save right after its last kernel; a skipped run drops its last kernel too and asks for a restore where it was. Only the decoder's first
-// kernel reads the 2-D output (checked on 310.8 and 310.9 captures, both sets), so that copy is the whole state the decoder needs. A skipped
-// run also needs the run's first launch to match the computed one (`sig`, from its parameters), so a moved or resized network is computed
-// again instead of restored into the wrong place. One ViT run per evaluation: a second one in copy mode turns the feature off.
+// Whether that 1-D result keeps its memory depends on the DLL: some plain builds keep it, and in others a decoder
+// buffer starts inside it (checked on captures), so keeping the last kernel rebuilds from foreign data. Hence copy mode
+// (Begin's `copySets`): for the kernel sets named there the caller keeps its own copy of the 2-D output, so the DLL's
+// memory layout no longer matters. D3D12 uses it for the plain set (and the fp8 set when [DlssNr] VitReuseCopyFp8
+// asks); Vulkan games (natively, and through the D3D12 bridge) for both sets, since on Vulkan the kept result was
+// overwritten between frames on the fp8 set too (see DlssNrNative_Vk.cpp). A computed run asks for a save right after
+// its last kernel; a skipped run drops its last kernel too and asks for a restore where it was. Only the decoder's
+// first kernel reads the 2-D output (checked on 310.8 and 310.9 captures, both sets), so that copy is the whole state
+// the decoder needs. A skipped run also needs the run's first launch to match the computed one (`sig`, from its
+// parameters), so a moved or resized network is computed again instead of restored into the wrong place. One ViT run
+// per evaluation: a second one in copy mode turns the feature off.
 //
-// This header is only the decision: which launch of an evaluation is dropped. It knows nothing about NvAPI, so tests/nr_vit_reuse_smoke.cpp
-// exercises it on the host.
+// This header is only the decision: which launch of an evaluation is dropped. It knows nothing about NvAPI, so
+// tests/nr_vit_reuse_smoke.cpp exercises it on the host.
 
 #include <atomic>
 #include <cstddef>
@@ -90,6 +93,13 @@ constexpr unsigned kCopyPlain = 1;
 constexpr unsigned kCopyFp8 = 2;
 
 inline unsigned CopyBit(KernelSet set) { return set == KernelSet::Plain ? kCopyPlain : set == KernelSet::Fp8 ? kCopyFp8 : 0; }
+
+// The sets a frame reuses through the copy: always the plain set; the fp8 set on Vulkan, and on D3D12 only when
+// [DlssNr] VitReuseCopyFp8 asks (otherwise a skipped fp8 run keeps the DLL's own result, as before)
+inline unsigned CopySets(bool vulkan, bool copyFp8Asked)
+{
+    return kCopyPlain | (vulkan || copyFp8Asked ? kCopyFp8 : 0u);
+}
 
 inline KernelSet SetOf(const char* name)
 {

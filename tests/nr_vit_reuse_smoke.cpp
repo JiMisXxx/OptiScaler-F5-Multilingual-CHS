@@ -770,6 +770,14 @@ int main()
         CHECK(k.Find(3) == none);
     }
 
+    // Which sets copy: D3D12 keeps the fp8 set as before unless VitReuseCopyFp8 asks; Vulkan always copies both
+    {
+        CHECK(CopySets(false, false) == kCopyPlain);
+        CHECK(CopySets(false, true) == (kCopyPlain | kCopyFp8));
+        CHECK(CopySets(true, false) == (kCopyPlain | kCopyFp8));
+        CHECK(CopySets(true, true) == (kCopyPlain | kCopyFp8));
+    }
+
     printf(fails ? "nr_vit_reuse_smoke: %d FAILED\n" : "nr_vit_reuse_smoke: all passed\n", fails);
     return fails != 0;
 }

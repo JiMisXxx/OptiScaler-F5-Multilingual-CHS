@@ -50,6 +50,7 @@ inline constexpr std::string_view kKeptKeys[] = {
     // reuse
     "VitEvery",
     "VitEveryPlain",
+    "VitReuseCopyFp8",
     "DetailReuse",
     "DetailReuseSteady",
     "DetailReuseFill",
