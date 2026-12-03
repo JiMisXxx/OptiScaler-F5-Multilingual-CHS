@@ -1227,9 +1227,9 @@ void Config::ReadDlssNr()
     if (DlssNrVitEvery.value_or_default() < 1u || DlssNrVitEvery.value_or_default() > 2u)
         DlssNrVitEvery = std::clamp<uint32_t>(DlssNrVitEvery.value_or_default(), 1u, 2u);
     DlssNrVitEveryPlain.set_from_config(readUInt("DlssNr", "VitEveryPlain"));
-    DlssNrVitReuseCopyFp8.set_from_config(readBool("DlssNr", "VitReuseCopyFp8"));
     if (DlssNrVitEveryPlain.value_or_default() < 1u || DlssNrVitEveryPlain.value_or_default() > 2u)
         DlssNrVitEveryPlain = std::clamp<uint32_t>(DlssNrVitEveryPlain.value_or_default(), 1u, 2u);
+    DlssNrVitReuseCopyFp8.set_from_config(readBool("DlssNr", "VitReuseCopyFp8"));
     DlssNrDetailReuse.set_from_config(readBool("DlssNr", "DetailReuse"));
     DlssNrDetailReuseDebug.set_from_config(readBool("DlssNr", "DetailReuseDebug"));
     DlssNrDetailReuseSteady.set_from_config(readFloat("DlssNr", "DetailReuseSteady"));

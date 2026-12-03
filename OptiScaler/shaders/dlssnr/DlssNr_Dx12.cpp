@@ -6159,7 +6159,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how
         // often to compute the bottleneck, and the frame slot (successfulDispatches counts NR frames and is constant
         // across one frame's passes, so all passes compute on the same frame and all reuse on the next; see
-        // DlssNrVitReuse.h for why the passes must not be offset) While detail reuse runs, full frames are every other
+        // DlssNrVitReuse.h for why the passes must not be offset). While detail reuse runs, full frames are every other
         // frame: a ViT slot keyed to them would compute only every fourth game frame (or never, on the odd parity), so
         // the bottleneck is computed every time. The edit cache likewise: the model runs one frame in N. Copy mode
         // (DlssNrVitReuse.h): the plain set always reuses through our own copy of the ViT output. A Vulkan game
