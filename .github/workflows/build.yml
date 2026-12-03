@@ -213,58 +213,59 @@ jobs:
         gh release create nightly $zips.FullName --target $sha --prerelease --title "Nightly Builds" --notes "Nightly build, notes follow."
         if ($LASTEXITCODE -ne 0) { throw 'Could not create the nightly release' }
 
-    - name: Get Commit Messages From Last Day and Update the Release
+    - name: Write the nightly release notes
       id: commit_messages
       working-directory: ${{ github.workspace }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       shell: powershell
       run: |
-        Write-Output "Fetching commits from the last 24 hours..."
-        $builtFrom = "Built from ``${{ steps.pick_branch.outputs.branch }}`` at $(git rev-parse --short HEAD)"
+        $branch = "${{ steps.pick_branch.outputs.branch }}"
+        $builtFrom = "Built from ``$branch`` at $(git rev-parse --short HEAD)"
 
-        # Get commit messages excluding .yml file commits
         # Work reaches the release branch as merged PRs: list the branch's own first-parent commits (merges included;
-        # with --no-merges as well nothing was left) and show a PR merge as "#N <PR title> (author)".
-        $us = [string][char]0x1f
-        $rs = [string][char]0x1e
-        $raw = (git log --since="1 day ago" --first-parent --pretty=format:"%h$us%s$us%b$us%an$rs") -join "`n"
-        $commits = @()
-        foreach ($record in ($raw -split $rs)) {
-            $fields = $record.Trim() -split $us
-            if ($fields.Count -lt 4 -or -not $fields[0]) { continue }
-            $subject = $fields[1]
-            if ($subject -match '^Merge pull request #(\d+) from ([^/]+)/') {
-                $title = ($fields[2] -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-                if (-not $title) { $title = $subject }
-                $commits += "#$($Matches[1]) $($title.Trim()) ($($Matches[2]))"
+        # with --no-merges as well nothing was left) and show a PR merge as "#N <PR title> (author)". Syncs of main
+        # into the release branch are plumbing and left out.
+        function Get-ChangeLines([string[]]$range) {
+            $us = [string][char]0x1f
+            $rs = [string][char]0x1e
+            $raw = (git log @range --first-parent --pretty=format:"%h$us%s$us%b$us%an$rs") -join "`n"
+            $lines = @()
+            foreach ($record in ($raw -split $rs)) {
+                $fields = $record.Trim() -split $us
+                if ($fields.Count -lt 4 -or -not $fields[0]) { continue }
+                $subject = $fields[1]
+                if ($subject -match '^Merge pull request #(\d+) from ([^/]+)/(\S+)') {
+                    $number = $Matches[1]; $author = $Matches[2]; $head = $Matches[3]
+                    if ($head -like 'sync/*') { continue }
+                    $title = ($fields[2] -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+                    if (-not $title) { $title = $subject }
+                    $title = ($title.Trim() -replace '\s*\(draft\)$', '')
+                    $lines += "- #$number $title ($author)"
+                }
+                elseif ($subject -notmatch '^Merge ') {
+                    $lines += "- $($fields[0]) $subject ($($fields[3].Trim()))"
+                }
             }
-            elseif ($subject -notmatch '^Merge ') {
-                $commits += "$($fields[0]) $subject ($($fields[3].Trim()))"
+            return ,$lines
+        }
+
+        $lastDay = Get-ChangeLines @('--since=1 day ago', 'HEAD')
+        $lastDayText = if ($lastDay.Count -gt 0) { $lastDay -join "`n" } else { 'No changes...' }
+        $notes = "$builtFrom`n`n### Changes in the Last 24 Hours`n`n$lastDayText"
+
+        # Everything the coming release carries so far: every change since the last published release tag
+        $version = if ($branch -match '^release/(.+)$') { $Matches[1] } else { 'the next release' }
+        $lastTag = git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>$null
+        $global:LASTEXITCODE = 0
+        if ($lastTag) {
+            $all = Get-ChangeLines @("$lastTag..HEAD")
+            if ($all.Count -gt 0) {
+                $notes += "`n`n### Everything in $version So Far (since $lastTag)`n`n$($all -join "`n")"
             }
         }
-        
 
-        # If no commits are found, cancel the workflow
-        if (-not $commits) {          
-          Write-Output "No relevant commits in the last 24 hours. Cancelling workflow."
-
-          $ReleaseTag = "nightly"
-          Write-Output "Updating existing release: $ReleaseTag"
-          gh release edit $ReleaseTag --notes "$builtFrom`n`n### Changes in the Last 24 Hours`n`nNo changes..."
-        }
-        else {
-          # Join commits into a newline-separated string
-          $formattedCommits = $commits -join "`n"        
-          Write-Output "Commits: $formattedCommits`n"
-  
-          # Generate release notes
-          $releaseNotes = "$builtFrom`n`n### Changes in the Last 24 Hours`n`n$formattedCommits"
-          
-          $ReleaseTag = "nightly"
-          Write-Output "Updating existing release: $ReleaseTag"
-          gh release edit $ReleaseTag --notes "$ReleaseNotes"   
-        }
-        
-      continue-on-error: false
+        Write-Output $notes
+        gh release edit nightly --notes "$notes"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not write the nightly release notes' }
         
