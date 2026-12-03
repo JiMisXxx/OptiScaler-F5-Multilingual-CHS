@@ -88,9 +88,10 @@ void RCAS_Common::FillMotionConstants(InternalConstantsBaba& OutConstants, const
     OutConstants.Model = Config::Instance()->BabaModel.value_or_default();
     OutConstants.ViewMode = Config::Instance()->BabaDebugView.value_or_default();
 
-    // HDR input is scene-linear: the shader encodes its luma for the network and does not clip it to 0..1
+    // HDR input is scene-linear: the shader gamma encodes its luma for the network. Off unless asked for: a game that
+    // reports SDR can still send values above 1 (pre-tonemap colour), the shader scales for that
     OutConstants.HdrInput = InConstants.IsHdr ? 1 : 0;
-    OutConstants.ClampOutput = InConstants.IsHdr ? 0 : 1;
+    OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(false) ? 1 : 0;
 
     OutConstants.MvScaleX = InConstants.MvScaleX;
     OutConstants.MvScaleY = InConstants.MvScaleY;

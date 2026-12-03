@@ -7806,6 +7806,13 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 if (config->BabaDebugView.value_or_default() != 0)
                     ImGui::TextColored(StatusWarn(), "Neural (BaBa) debug view is on");
 
+                if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
+                    ImGui::Checkbox("MAS Debug", &overrideMSDebug))
+                    config->MotionSharpnessDebug = overrideMSDebug;
+
+                ShowHelpMarker("More red areas will have more sharpness applied\n"
+                               "Green areas will get reduced sharpness");
+
                 if (auto ch = ScopedCollapsingHeader("Neural (BaBa) Parameters"); ch.IsHeaderOpen())
                 {
                     ScopedIndent indent {};
@@ -7838,6 +7845,18 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ShowHelpMarker("Normal: the sharpened picture\n"
                                    "Sharpening map: what gets added, plain grey is no change\n"
                                    "Network map: where the network wants to sharpen");
+
+                    if (bool clamp = config->DAClampOutput.value_or(false); ImGui::Checkbox("Clamp Output", &clamp))
+                    {
+                        if (clamp)
+                            config->DAClampOutput = true;
+                        else
+                            config->DAClampOutput.reset();
+                    }
+
+                    ShowHelpMarker("Clamps the final image to the [0, 1] range\n\n"
+                                   "Off when not set: games that report SDR can\n"
+                                   "still send colour above 1, which would be cut");
 
                     if (ImGui::Button("Reset Neural Values"))
                     {
