@@ -178,6 +178,7 @@ inline constexpr std::string_view kKeptKeys[] = {
     "NativeDepthOffsetY",
     "NativeMotionProfile",
     "NativeMotionProfileCustom",
+    "NativeMotionFill",
     "NativeUpscalerPass",
     "NativeLowLatencyBoost",
     "NativeLowLatencyDxvkGameThread",

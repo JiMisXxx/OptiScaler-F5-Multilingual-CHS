@@ -139,6 +139,7 @@ class NativeDriver
   private:
     // Sets the producer's flow and trust settings from [DlssNr] NativeMotionProfile (and its Custom list)
     void ApplyMotionProfile();
+    void ApplyMotionFill();
     // A producer on `device` (made, or made again for another device). False when it could not start: the status is
     // Failed with the reason.
     bool EnsureProducer(ID3D12Device* device);

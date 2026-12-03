@@ -677,6 +677,16 @@ int main(int argc, char** argv)
             tuning.perceptualLuma = value != 0.0f;
         else if (key == "white")
             tuning.hdrWhiteNits = value;
+        else if (key == "fill") // [DlssNr] NativeMotionFill: the validity check and fill, and off-screen sources
+            tuning.validityFill = tuning.offscreenModel = value != 0.0f;
+        else if (key == "vfill") // the validity check and fill alone
+            tuning.validityFill = value != 0.0f;
+        else if (key == "offscreen") // off-screen sources alone
+            tuning.offscreenModel = value != 0.0f;
+        else if (key == "vlevel")
+            tuning.validityLevel = (int) value;
+        else if (key == "fillreach")
+            tuning.fillReach = (int) value;
     }
     flow.Tuning() = tuning;
 
@@ -1441,6 +1451,7 @@ int main(int argc, char** argv)
         bool wrongDepth = false;  // a depth map whose edges are not the picture's (the square 60 px off)
         bool unsmoothed = false;  // the settings as given, without the smoothing
         bool look = false;        // the square also differs from the background in brightness and contrast
+        bool noFill = false;      // without the check and fill (Settings::validityFill): matcher against matcher
     };
 
     const Variant variants[] = {
@@ -1456,7 +1467,10 @@ int main(int argc, char** argv)
         { "as set, unsmoothed", 0, true, 0.0f, 1.0f, false, true },
         { "as set, no depth, unsmoothed", 0, false, 0.0f, 1.0f, false, true },
         { "as set, no depth, brighter square", 0, false, 0.0f, 1.0f, false, false, true },
+        // run only when the settings have the fill: what bad depth is measured against, and the fill's own gain
+        { "as set, no depth, without the fill", 0, false, 0.0f, 1.0f, false, false, false, true },
     };
+    constexpr int kNoFill = 12;
     constexpr int kVariants = (int) (sizeof(variants) / sizeof(variants[0]));
 
     for (const EdgeCase& e : edgeCases)
@@ -1470,10 +1484,11 @@ int main(int argc, char** argv)
         {
             // Which runs: a big square 0..8 (7 and 8 in score mode) and the brighter square (11, reported); a small one
             // 7..10 (7 and 8 in score mode).
-            const bool wanted = run <= 6    ? !smallSquare && !score
-                                : run <= 8  ? true
-                                : run <= 10 ? smallSquare && !score
-                                            : !smallSquare;
+            const bool wanted = run <= 6     ? !smallSquare && !score
+                                : run <= 8   ? true
+                                : run <= 10  ? smallSquare && !score
+                                : run == 11  ? !smallSquare
+                                             : !smallSquare && !score && tuning.validityFill;
             if (!wanted)
                 continue;
 
@@ -1486,6 +1501,10 @@ int main(int argc, char** argv)
             // match without the brightness weights; the depth variants and the "as set" ones match as the settings do.
             if (variants[run].cells != 0 && !variants[run].matching)
                 flow.Tuning().lookWeights = false;
+            // The fixed variants compare ways of matching, so none of them runs the check and fill (with depth it does
+            // not run anyway); the off-screen part stays as set on every side. The "as set" rows keep the settings'.
+            if (variants[run].cells != 0 || variants[run].noFill)
+                flow.Tuning().validityFill = false;
             if (variants[run].unsmoothed)
                 flow.Tuning().smoothRadius = 0;
             const int frames = 3;
@@ -1567,12 +1586,29 @@ int main(int argc, char** argv)
                           share[6] >= share[1] - 0.03;
         // Misaligned or wrong depth against what the flow does with no depth at all as set (with the brightness
         // weights, which plain matching above has not): a bad depth must cost no more than ignoring it.
-        const bool badPass = share[3] >= share[8] && share[4] >= share[8] && share[6] >= share[8] - 0.03;
+        // Against the same without the fill when the settings have it, so a matcher is compared with a matcher.
+        const int plain = tuning.validityFill ? kNoFill : 8;
+        const bool badPass =
+            share[3] >= share[plain] && share[4] >= share[plain] && share[6] >= share[plain] - 0.03;
         ok = ok && pass && badPass;
         printf("  %s\n", pass ? "ok" : "FAIL");
         printf("  bad depth against no depth as set (%5.1f%%): 2 px off %+5.1f, 5 px off %+5.1f, wrong %+5.1f   %s\n",
-               100.0 * share[8], 100.0 * (share[3] - share[8]), 100.0 * (share[4] - share[8]),
-               100.0 * (share[6] - share[8]), badPass ? "ok" : "FAIL");
+               100.0 * share[plain], 100.0 * (share[3] - share[plain]), 100.0 * (share[4] - share[plain]),
+               100.0 * (share[6] - share[plain]), badPass ? "ok" : "FAIL");
+
+        // Not a gate: a wrong depth skips the fill too, so against the shipped settings without depth it can lose.
+        if (tuning.validityFill)
+            printf("  known miss: a wrong depth skips the fill (no depth as set %5.1f%%, wrong depth %5.1f%%: %+5.1f)\n",
+                   100.0 * share[8], 100.0 * share[6], 100.0 * (share[6] - share[8]));
+
+        // The fill's own gain where the background moves: the settings without depth no worse than the same without it.
+        if (tuning.validityFill && (e.backgroundDx != 0.0f || e.backgroundDy != 0.0f))
+        {
+            const bool fillPass = share[8] >= share[kNoFill];
+            ok = ok && fillPass;
+            printf("  the fill without depth against none (%5.1f%%): %+5.1f   %s\n", 100.0 * share[kNoFill],
+                   100.0 * (share[8] - share[kNoFill]), fillPass ? "ok" : "FAIL");
+        }
     }
 
     // Dark HDR pictures (scRGB, and the same light as PQ; the scene between 0.01 and 0.2 of 80 nits): the pans and the

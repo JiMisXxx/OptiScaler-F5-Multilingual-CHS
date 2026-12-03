@@ -330,6 +330,9 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
 
     FrameOutput output;
     const auto result = _producer->Run(source.Queue(), input, options, apply, output);
+
+    if (const std::string warning = _producer->Flow()->TakeWarning(); !warning.empty())
+        LOG_WARN("{}: {}", _tag, warning);
     source.Return(input, output);
 
     // The flow for this present's Finished Picture pass, which runs after this list on the same queue and takes it
@@ -713,7 +716,22 @@ void NativeDriver::ApplyMotionProfile()
     const auto profile = config->DlssNrNativeMotionProfile.value_or_default();
     const std::string custom = config->DlssNrNativeMotionProfileCustom.value_or_default();
     native::motion::ApplyProfile(profile, custom, _producer->Flow()->Tuning(), _producer->Trust()->Tuning());
-    LOG_INFO("{}: motion profile {}", _tag, native::motion::ProfileIniText(profile));
+    ApplyMotionFill();
+    LOG_INFO("{}: motion profile {}, fill {}", _tag, native::motion::ProfileIniText(profile),
+             Config::Instance()->DlssNrNativeMotionFill.value_or_default() ? "on" : "off");
+}
+
+// [DlssNr] NativeMotionFill over whatever the profile set: the validity check with its fill and the camera model's
+// vector for off-screen sources, on or off together. Not a profile knob, so it is the player's choice in every profile.
+void NativeDriver::ApplyMotionFill()
+{
+    if (!_producer)
+        return;
+
+    const bool fill = Config::Instance()->DlssNrNativeMotionFill.value_or_default();
+    auto& tune = _producer->Flow()->Tuning();
+    tune.validityFill = fill;
+    tune.offscreenModel = fill;
 }
 
 void NativeDriver::DrawFlowTuning()
@@ -747,6 +765,29 @@ void NativeDriver::DrawFlowTuning()
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", "Settings of the motion estimate for a kind of game. Default suits most games. "
                                 "Moving a control under Flow tuning saves your values as Custom, kept for this game.");
+
+    bool fill = config->DlssNrNativeMotionFill.value_or_default();
+
+    if (ImGui::Checkbox("Fill motion that cannot be matched##motionfill", &fill))
+    {
+        config->DlssNrNativeMotionFill = fill;
+        ApplyMotionFill();
+    }
+
+    if (ImGui::IsItemHovered())
+    {
+        // The off-screen part needs the camera model, which these flow settings can switch off (see
+        // OpticalFlowDx12::Settings::cameraPrior)
+        const bool noCameraModel =
+            _producer && (!_producer->Flow()->Tuning().cameraPrior || !_producer->Flow()->Tuning().globalCandidate ||
+                          _producer->Flow()->Tuning().smoothRadius <= 0);
+        ImGui::SetTooltip("%s%s",
+                          "What just came into view takes the camera's motion. In games without depth, motion "
+                          "that fails a two-way check is also replaced (about 0.2 ms).",
+                          noCameraModel ? "\nThe camera part needs the camera model, which is off with these Flow "
+                                          "tuning settings: not running now."
+                                        : "");
+    }
 
     // The depth finder's size and the alignment: for a game whose depth is not found, or does not line up.
     if (ImGui::TreeNode("Depth selection and alignment##nativedepthalign"))
@@ -912,7 +953,10 @@ void NativeDriver::DrawFlowTuning()
     ImGui::SameLine();
 
     if (ImGui::Button("Defaults##flowdefaults"))
+    {
         native::motion::ApplyProfile(Profile::Default, {}, tune, guides);
+        ApplyMotionFill();
+    }
 
     // A control moved: the values are the Custom profile now (saved with the ini), or Default again when they are its
     // values

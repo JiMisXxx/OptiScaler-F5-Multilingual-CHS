@@ -832,6 +832,13 @@ class Config
     // moves). Applied when the motion estimate starts and when the menu changes it.
     CustomOptional<native::motion::Profile> DlssNrNativeMotionProfile { native::motion::Profile::Default };
     CustomOptional<std::string> DlssNrNativeMotionProfileCustom { std::string() };
+    // NativeMotionFill: content that just came into the picture takes the camera's motion (always), and on frames
+    // without depth the motion estimate also checks each vector both ways (forward-backward consistency) and refills
+    // the ones that fail from nearby trusted ones of the same look (jump flooding) (OpticalFlowDx12::Settings::
+    // offscreenModel, validityFill). On by default (about 0.2 ms at 1440p without depth, almost nothing with depth);
+    // false turns all of it off, whatever the motion profile. Applied when the
+    // motion estimate starts and when the menu changes it.
+    CustomOptional<bool> DlssNrNativeMotionFill { true };
     // NativeMotion: estimates the optical flow of the finished picture on the GPU while the game makes no upscaler
     // call, feeding NativeInput/NativeUpscaler below (on its own it estimates but feeds nothing). Changes apply at
     // once. Set by the menu's mode selector (dlssnr/DlssNr_NativeMode.h). See native/NativeDriverDx12.h and
