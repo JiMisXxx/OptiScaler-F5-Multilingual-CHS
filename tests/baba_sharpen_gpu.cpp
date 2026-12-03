@@ -1,13 +1,18 @@
 // GPU test for the Neural (BaBa) sharpening shader (OptiScaler/shaders/rcas/precompile/baba_neural_sharpen.hlsl), no
 // game. Runs the shader on D3D11 WARP and checks:
-//   sdr     0..1 pictures (sizes that are not a multiple of the 16x16 group, so the tile borders are hit): the shader
-//           matches a CPU copy of the original ReShade maths (BaBa_Sharpen_Neural.fx: BT.601 luma, both models,
-//           edge response, both debug views) within 1e-3
-//   hue     scene-linear HDR picture up to 100: every channel of a pixel is scaled by the same amount (ratio spread
-//           below 1e-4), nothing NaN or infinite
-//   bright  a textured highlight (2..6): the encoded path still sharpens it, clearly more than the raw maths on
-//           linear values (which reads it as aliasing); dark texture (0.01..0.05): the change stays a bounded
-//           fraction of the pixel
+//   sdr        0..1 pictures (sizes that are not a multiple of the 16x16 group, so the tile borders are hit): the shader
+//              matches a CPU copy of the original ReShade maths (BaBa_Sharpen_Neural.fx: BT.601 luma, both models, edge
+//              response, both debug views) within 1e-6, which is the localScale = 1 path of the shader
+//   hue        scene-linear HDR picture up to 100 and up to 5000: every channel of a pixel is scaled by the same amount
+//              (ratio spread below 1e-4), nothing NaN or infinite
+//   highlight  nearly flat HDR highlights (Y = 1 .. 5000 with a 2 % texture): the luma stays within a few % of the input,
+//              no darkening of bright values and no blow up next to them (an encode with a ceiling gave Y = 1000 -> 90)
+//   bright     a textured highlight (2..6): still sharpened, clearly more than the raw maths on linear values (which
+//              reads it as aliasing); dark texture (0.01..0.05): the change stays a bounded fraction of the pixel
+//   nonfinite  an Inf or NaN pixel: it and the pixels whose 3x3 neighbourhood holds it pass through unchanged, the rest
+//              of the picture is still sharpened
+//   negative   scRGB pixels with a negative channel (SDR and HDR path): the negative value is kept, not floored to 0
+//   flat       flat dark patches get nothing added
 //
 //   vcvars64, then from the repo root:
 //   cl /std:c++20 /EHsc /O2 tests\baba_sharpen_gpu.cpp d3d11.lib d3dcompiler.lib
@@ -405,6 +410,11 @@ int main()
     for (auto& c : cases)
     {
         auto img = MakePicture(c.w, c.h, 0.0f, 1.0f, c.w + c.model);
+
+        // MakePicture colours the channels by up to +10 %: keep every channel in 0..1, a real 0..1 picture
+        for (size_t i = 0; i < img.size(); i++)
+            if (i % 4 != 3)
+                img[i] = Saturate(img[i]);
         auto k = Base(c.w, c.h);
         k.Model = c.model;
         k.ViewMode = c.view;
@@ -428,16 +438,20 @@ int main()
         }
         meanChange /= (float) (ref.size() * 3 / 4);
 
-        bool ok = maxDiff < 1e-3f && (c.view != 0 || meanChange > 1e-4f) && alphaDiff == 0.0f;
+        // 1e-6; the residual map is a difference of two network answers times 2.63, so the CPU and GPU rounding of the
+        // model B weights (up to 4) shows there at a few 1e-6
+        const float tolerance = c.view == 2 ? 1e-5f : 1e-6f;
+        bool ok = maxDiff < tolerance && (c.view != 0 || meanChange > 1e-4f) && alphaDiff == 0.0f;
         fails += !ok;
         printf("%s sdr %dx%d model %c view %d edge %+.1f strength %.1f: max diff %.2e, mean change %.4f\n",
                ok ? "PASS" : "FAIL", c.w, c.h, 'A' + c.model, c.view, c.edge, c.sharp, maxDiff, meanChange);
     }
 
-    // hue + finite, HDR up to 100
+    // hue + finite, HDR up to 100 and up to 5000
+    for (float peak : { 100.0f, 5000.0f })
     {
         int w = 80, h = 48;
-        auto img = MakePicture(w, h, 0.002f, 100.0f, 3);
+        auto img = MakePicture(w, h, 0.002f, peak, 3);
         auto k = Base(w, h);
         k.HdrInput = 1;
         k.Sharpness = 2.0f;
@@ -457,9 +471,51 @@ int main()
         }
         bool ok = spread < 1e-4f && nonFinite == 0 && changed > w * h / 10;
         fails += !ok;
-        printf("%s hue: ratio spread %.2e, non-finite %d, changed pixels %d/%d\n", ok ? "PASS" : "FAIL", spread,
-               nonFinite, changed, w * h);
+        printf("%s hue up to %.0f: ratio spread %.2e, non-finite %d, changed pixels %d/%d\n", ok ? "PASS" : "FAIL", peak,
+               spread, nonFinite, changed, w * h);
     }
+
+    // nearly flat highlights: the luma must stay put whatever the level (a Reinhard encode with a ceiling turned
+    // Y = 1000 into 90, and a small change next to its pole exploded: Y = 50 with +0.005 gave 90)
+    for (float level : { 1.0f, 10.0f, 50.0f, 100.0f, 1000.0f, 5000.0f })
+        for (int model = 0; model < 2; model++)
+        {
+            int w = 48, h = 48;
+            std::vector<float> img(w * h * 4);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    float* p = &img[(y * w + x) * 4];
+                    float v = level * (1.0f + 0.02f * (Hash(x, y, 21) - 0.5f));
+                    p[0] = v * 1.05f;
+                    p[1] = v;
+                    p[2] = v * 0.9f;
+                    p[3] = 1.0f;
+                }
+            auto k = Base(w, h);
+            k.HdrInput = 1;
+            k.Model = model;
+            auto out = gpu.Run(img, w, h, k);
+
+            double worst = 0, mean = 0;
+            int n = 0;
+            for (int y = 2; y < h - 2; y++)
+                for (int x = 2; x < w - 2; x++)
+                {
+                    const float* a = &img[(y * w + x) * 4];
+                    const float* o = &out[(y * w + x) * 4];
+                    double yi = a[0] * 0.299 + a[1] * 0.587 + a[2] * 0.114;
+                    double yo = o[0] * 0.299 + o[1] * 0.587 + o[2] * 0.114;
+                    worst = std::max(worst, std::abs(yo / yi - 1.0));
+                    mean += yo / yi;
+                    n++;
+                }
+            mean /= n;
+            bool ok = worst < 0.05 && std::abs(mean - 1.0) < 0.02;
+            fails += !ok;
+            printf("%s highlight Y %.0f model %c: luma ratio mean %.4f, worst deviation %.4f\n", ok ? "PASS" : "FAIL",
+                   level, 'A' + model, mean, worst);
+        }
 
     // bright highlight texture and dark texture, HDR path vs the raw maths on linear values
     {
@@ -497,6 +553,87 @@ int main()
                    ok ? "PASS" : "FAIL", pass == 0 ? "bright" : "dark", lo, hi, oursRel, oursMaxRel, rawRel);
         }
     }
+
+    // an Inf or NaN pixel: it and the 8 pixels around it (their 3x3 holds it) stay as they are, the rest is sharpened
+    for (int kind = 0; kind < 2; kind++)
+        for (int hdr = 0; hdr < 2; hdr++)
+        {
+            int w = 40, h = 40;
+            auto img = MakePicture(w, h, 0.05f, 0.95f, 31);
+            const int bx = 19, by = 21;
+            float bad = kind == 0 ? INFINITY : NAN;
+            float* bp = &img[(by * w + bx) * 4];
+            bp[0] = bp[1] = bp[2] = bad;
+            auto k = Base(w, h);
+            k.HdrInput = hdr;
+            k.Sharpness = 2.0f;
+            auto out = gpu.Run(img, w, h, k);
+
+            int movedNear = 0, sharpenedFar = 0, farTotal = 0;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    bool adjacent = std::abs(x - bx) <= 1 && std::abs(y - by) <= 1;
+                    const float* a = &img[(y * w + x) * 4];
+                    const float* o = &out[(y * w + x) * 4];
+                    bool same = true;
+                    for (int c = 0; c < 4; c++)
+                        same = same && (std::memcmp(&a[c], &o[c], 4) == 0);
+                    if (adjacent)
+                        movedNear += !same;
+                    else
+                    {
+                        farTotal++;
+                        sharpenedFar += !same;
+                    }
+                }
+            bool ok = movedNear == 0 && sharpenedFar > farTotal / 2;
+            fails += !ok;
+            printf("%s %s pixel, %s path: changed next to it %d (must be 0), sharpened elsewhere %d/%d\n",
+                   ok ? "PASS" : "FAIL", kind == 0 ? "Inf" : "NaN", hdr ? "HDR" : "SDR", movedNear, sharpenedFar,
+                   farTotal);
+        }
+
+    // scRGB: a negative channel (wide gamut) is kept, not floored to 0, on both paths and at SDR and HDR levels
+    for (int hdr = 0; hdr < 2; hdr++)
+        for (float scale : { 1.0f, 30.0f })
+        {
+            int w = 48, h = 48;
+            auto img = MakePicture(w, h, 0.3f * scale, 0.9f * scale, 41);
+            int negatives = 0;
+            for (int i = 0; i < w * h; i++)
+                if (i % 5 == 0)
+                {
+                    img[i * 4 + 0] = -(0.1f + 0.2f * Hash(i, 3, 9)) * scale; // negative red
+                    negatives++;
+                }
+            auto k = Base(w, h);
+            k.HdrInput = hdr;
+            k.Sharpness = 2.0f;
+            auto out = gpu.Run(img, w, h, k);
+
+            int floored = 0, below = 0, changed = 0, kept = 0, nonFinite = 0;
+            for (int i = 0; i < w * h; i++)
+            {
+                const float in = img[i * 4];
+                const float o = out[i * 4];
+                nonFinite += !std::isfinite(o);
+                if (in >= 0.0f)
+                    continue;
+                // The sharpening may add to the channel, but a negative result must stay negative (a 0 floor would
+                // give exactly 0) and nothing goes under the input's own value
+                floored += o == 0.0f;
+                below += o < in - 1e-6f * scale;
+                kept += o < 0.0f;
+                changed += std::abs(o - in) > 1e-6f * scale;
+            }
+            bool ok = floored == 0 && below == 0 && kept > negatives / 2 && nonFinite == 0 && changed > 0;
+            fails += !ok;
+            printf("%s negative channel, %s path, level x%.0f: %d pixels, floored to 0: %d, below the input: %d, "
+                   "still negative %d, changed %d, non-finite %d\n",
+                   ok ? "PASS" : "FAIL", hdr ? "HDR" : "SDR", scale, negatives, floored, below, kept, changed,
+                   nonFinite);
+        }
 
     // flat dark patches: nothing to sharpen, so nothing may be added (the network alone answers about +0.007 there,
     // which lifted dark linear values before its flat patch answer was subtracted)

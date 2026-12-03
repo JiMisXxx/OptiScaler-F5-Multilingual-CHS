@@ -10,13 +10,17 @@
 // One compute pass instead of ReShade's two: each 16x16 group loads the luma of its 18x18 neighbourhood once into
 // group shared memory, every thread runs the network on its 3x3.
 //
-// What the network sees:
-//  - SDR input (0..1, what the ReShade version is made for): the original maths, BT.601 luma of the colour as it is,
-//    and the result added to Y of BT.601 YCbCr like the original.
-//  - HDR input (scene-linear, above 1): the network, the aliasing and the firefly limits were made for a display
-//    picture, so it gets an encoded luma: BT.709 luma of the linear colour, Reinhard-compressed (Y / (1 + Y)) and
-//    gamma 2.2 encoded, which puts 1.0 at 0.73 and keeps highlights below 1. The sharpened encoded luma is decoded
-//    again and the colour is scaled by one scalar (new Y / old Y), so the hue stays.
+// What the network sees (the maths follows upstream OptiScaler's merged version of this shader):
+//  - The network and the aliasing and firefly limits are made for a display picture with luma in 0..1. The luma is
+//    BT.601 of the colour as it is. A neighbourhood brighter than 1 is divided by its brightest tap (localScale, a
+//    neighbourhood of 1 or less is not scaled), so the network always sees 0..1; nothing is compressed.
+//  - SDR input in 0..1 is the original ReShade maths exactly: the result is added to Y of BT.601 YCbCr. Above 1 the
+//    change is scaled by the pixel's own brightness (at most localScale), not the brightest neighbour's.
+//  - HDR input (scene-linear) is gamma 2.2 encoded after the scaling. The sharpened luma is decoded again and the
+//    colour is scaled by one factor (new Y / old Y), so the hue stays; near zero luma next to a large channel the
+//    change is added instead, blended over a short range. There is no Reinhard curve on purpose: its inverse has a
+//    pole, so a highlight would be darkened and a small change next to it would explode. Negative wide-gamut channels
+//    are kept, and a neighbourhood with an Inf or NaN is passed through as it is.
 
 #ifdef VK_MODE
 cbuffer Params : register(b0, space0)
@@ -258,12 +262,12 @@ static const float B_Out_Bias = 0.065220654;
 // Colour
 // -----------------------------------------------------------------------------
 
-// SDR: the original's BT.601 luma and YCbCr (bb_colorspace.fxh)
-float LumaSdr(float3 rgb) { return dot(rgb, float3(0.299, 0.587, 0.114)); }
+// BT.601 luma and YCbCr, the original's (bb_colorspace.fxh), for SDR and HDR alike
+float GetLuma(float3 rgb) { return dot(rgb, float3(0.299, 0.587, 0.114)); }
 
 float3 RGBToYCbCr(float3 rgb)
 {
-    float y = LumaSdr(rgb);
+    float y = GetLuma(rgb);
     return float3(y, (rgb.b - y) * 0.564 + 0.5, (rgb.r - y) * 0.713 + 0.5);
 }
 
@@ -274,25 +278,19 @@ float3 YCbCrToRGB(float3 ycbcr)
     return float3(ycbcr.x + 1.403 * cr, ycbcr.x - 0.344 * cb - 0.714 * cr, ycbcr.x + 1.770 * cb);
 }
 
-// HDR: scene-linear BT.709 luma, and its encoding (Linear -> Encoded -> Linear)
-float LumaLinear(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
-
-float EncodeLinearLuma(float y)
+// The network wants luma in 0..1: a neighbourhood brighter than 1 is scaled down by its brightest tap (a dark one
+// is not scaled up). With HdrInput the input is linear, gamma 2.2 makes it perceptual.
+float EncodeLuma(float l, float localScale)
 {
-    y = max(y, 0.0);
-    return pow(y / (1.0 + y), 1.0 / 2.2);
+    float n = l / localScale;
+    return HdrInput > 0 ? pow(max(n, 0.0), 1.0 / 2.2) : n;
 }
 
-// The inverse goes to infinity at 1, so the encoded value is held below it (0.995 = linear ~70)
-static const float kEncodedCeiling = 0.995;
+// HDR only, the SDR path adds the change directly
+float DecodeLuma(float e, float localScale) { return pow(max(e, 0.0), 2.2) * localScale; }
 
-float DecodeEncodedLuma(float e)
-{
-    float t = pow(clamp(e, 0.0, kEncodedCeiling), 2.2);
-    return t / (1.0 - t);
-}
-
-float NetworkLuma(float3 rgb) { return HdrInput > 0 ? EncodeLinearLuma(LumaLinear(rgb)) : LumaSdr(rgb); }
+// Bit test: the compiler can optimise isfinite / isnan away
+bool IsFinite(float x) { return (asuint(x) & 0x7f800000) != 0x7f800000; }
 
 // -----------------------------------------------------------------------------
 // Motion adaptive sharpness (same rule as the depth aware shaders), result in [0, 2]
@@ -450,7 +448,7 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
     for (uint i = GI; i < TILE_SIZE * TILE_SIZE; i += GROUP_SIZE * GROUP_SIZE)
     {
         int2 src = clamp(tileOrigin + int2(i % TILE_SIZE, i / TILE_SIZE), int2(0, 0), maxPixel);
-        TileLuma[i] = NetworkLuma(Source.Load(int3(src, 0)).rgb);
+        TileLuma[i] = GetLuma(Source.Load(int3(src, 0)).rgb);
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -480,6 +478,33 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
     float taps[9];
     [unroll] for (int t = 0; t < 9; t++)
         taps[t] = TileAt(local + int2(t % 3 - 1, t / 3 - 1));
+
+    // The pixel's own luma, and the scale that brings the neighbourhood to 0..1 (1 when it is already there)
+    const float lumaLinear = taps[4];
+    float localScale = 1.0;
+    bool finite = true;
+
+    [unroll] for (int f = 0; f < 9; f++)
+    {
+        localScale = max(localScale, taps[f]);
+        finite = finite && IsFinite(taps[f]);
+    }
+
+    // An Inf or NaN would set the scale of the whole neighbourhood: the pixel stays as it is. The luma of an Inf or
+    // NaN colour is not finite either, so the luma tile is enough to see it
+    if (!finite)
+    {
+        float3 passthrough = c;
+
+        if (Debug > 0 && DynamicSharpenEnabled > 0)
+            passthrough = ApplyMasDebugTint(passthrough, Sharpness, intensity);
+
+        Dest[p] = float4(ClampOutput > 0 ? saturate(passthrough) : passthrough, source.a);
+        return;
+    }
+
+    [unroll] for (int e = 0; e < 9; e++)
+        taps[e] = EncodeLuma(taps[e], localScale);
 
     // The network gives a small positive answer even on a flat patch (about +0.007 in its luma). Invisible on a
     // display picture, but it lifts dark linear values (HDR input) by a visible factor. Its answer for a flat patch
@@ -523,22 +548,35 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
     float3 outColor;
 
-    if (HdrInput > 0)
-    {
-        // One scalar on all three channels; near black (no usable ratio) add the change as grey
-        const float yIn = LumaLinear(c);
-        const float yOut = DecodeEncodedLuma(lumaC + residual * intensity);
+    // Nothing below goes under the input's own negative (wide gamut) values, or under 0 for the rest
+    const float3 floorC = min(c, 0.0);
 
-        if (yIn > 1e-6)
-            outColor = c * (yOut / yIn);
-        else
-            outColor = max(0.0, c + (yOut - max(yIn, 0.0)));
+    if (HdrInput == 0)
+    {
+        // The change follows the pixel's own brightness, not the brightest neighbour's: a pixel at 1 next to a
+        // highlight at 20 would get 20 times the change otherwise. Exactly the ReShade version while localScale is 1
+        const float delta = residual * intensity * min(localScale, max(lumaLinear, 1.0));
+
+        float3 ycbcr = RGBToYCbCr(c);
+        ycbcr.x = max(min(lumaLinear, 0.0), lumaLinear + delta);
+        outColor = max(floorC, YCbCrToRGB(ycbcr));
     }
     else
     {
-        float3 ycbcr = RGBToYCbCr(c);
-        ycbcr.x = max(0.0, ycbcr.x + residual * intensity);
-        outColor = max(0.0, YCbCrToRGB(ycbcr));
+        const float lumaOut = DecodeLuma(lumaC + residual * intensity, localScale);
+
+        // Scaling rgb by the luma ratio keeps the hue. Only when luma is about 0 next to a large channel (black, or
+        // wide gamut with negative scRGB channels) the ratio would explode: those get the luma change added instead,
+        // blended over 0.05 - 0.1 of the largest channel so there is no step. A non negative pixel has a luma of at
+        // least 0.114 times its largest channel, so they all take the ratio
+        const float3 absC = abs(c);
+        const float maxC = max(absC.r, max(absC.g, absC.b));
+        const float ratioWeight = saturate((lumaLinear - 0.05 * maxC) / max(0.05 * maxC, 1e-6));
+        const float ratio = lumaLinear > 0.05 * maxC ? lumaOut / lumaLinear : 1.0;
+
+        // DecodeLuma(lumaC) and not lumaLinear: a negative luma is encoded as 0
+        const float3 added = c + (lumaOut - DecodeLuma(lumaC, localScale));
+        outColor = max(floorC, lerp(added, c * ratio, ratioWeight));
     }
 
     if (Debug > 0 && DynamicSharpenEnabled > 0)
