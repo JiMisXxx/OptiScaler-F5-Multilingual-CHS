@@ -22,6 +22,11 @@
 //    pole, so a highlight would be darkened and a small change next to it would explode. Negative wide-gamut channels
 //    are kept, and a neighbourhood with an Inf or NaN is passed through as it is.
 
+// How much brighter than the pixel its neighbours may look to the network (see the tap limit in CSMain)
+#ifndef BABA_TAP_LIMIT
+#define BABA_TAP_LIMIT 4.0
+#endif
+
 #ifdef VK_MODE
 cbuffer Params : register(b0, space0)
 #else
@@ -484,14 +489,10 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
     // The pixel's own luma, and the scale that brings the neighbourhood to 0..1 (1 when it is already there)
     const float lumaLinear = taps[4];
-    float localScale = 1.0;
     bool finite = true;
 
     [unroll] for (int f = 0; f < 9; f++)
-    {
-        localScale = max(localScale, taps[f]);
         finite = finite && IsFinite(taps[f]);
-    }
 
     // An Inf or NaN would set the scale of the whole neighbourhood: the pixel stays as it is. The luma of an Inf or
     // NaN colour is not finite either, so the luma tile is enough to see it
@@ -504,6 +505,20 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
         Dest[p] = float4(ClampOutput > 0 ? saturate(passthrough) : passthrough, source.a);
         return;
+    }
+
+    // A neighbour may look at most BABA_TAP_LIMIT times as bright as this pixel (or as BABA_TAP_LIMIT when the pixel
+    // is below 1). Without it one highlight sets localScale for its eight neighbours, their own encoded luma is tiny
+    // and the gamma decode turns an ordinary residual into a several fold change of the pixel (flat 1 next to 1000:
+    // the diagonal neighbour went to 2.7 or 0.4). The limit only lowers taps above it; the pixel itself and any
+    // 0..1 picture (limit 4 or more) are untouched. Our own addition, not in the original.
+    const float tapCeiling = BABA_TAP_LIMIT * max(lumaLinear, 1.0);
+    float localScale = 1.0;
+
+    [unroll] for (int l = 0; l < 9; l++)
+    {
+        taps[l] = min(taps[l], tapCeiling);
+        localScale = max(localScale, taps[l]);
     }
 
     [unroll] for (int e = 0; e < 9; e++)
