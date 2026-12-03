@@ -346,6 +346,7 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
             Bias = std::make_unique<Bias_Dx12>("Bias", InDevice);
         Magnifier = std::make_unique<Magnifier_Dx12>("Magnifier", InDevice);
         F5Lut = std::make_unique<F5Lut_Dx12>("F5LUT", InDevice);
+        FakeHdr = std::make_unique<FakeHdr_Dx12>("FakeHDR", InDevice);
 
         UpscalerTime = std::make_unique<GpuTime_Dx12>(InDevice);
     }
@@ -556,6 +557,55 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
                   }
                   return true;
               } });
+    }
+
+    // Fake HDR: SDR-only look on the sharpened image, before the F5LUT grade. HDR output is left alone.
+    if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default())
+    {
+        if (IsHdr())
+        {
+            static bool loggedHdr = false;
+            if (!loggedHdr)
+            {
+                loggedHdr = true;
+                LOG_INFO("[{}] SDR-only: skipped, the game outputs HDR", FakeHdr->Name());
+            }
+        }
+        else
+        {
+            const auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
+                                                       Config::Instance()->FakeHdrRadius1.value_or_default(),
+                                                       Config::Instance()->FakeHdrRadius2.value_or_default());
+
+            pipeline.push_back(
+                { // Setup
+                  [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
+                  {
+                      if (FakeHdr->CreateBufferResource(Device, nextOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
+                          FakeHdr->CanRender())
+                      {
+                          FakeHdr->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                          return FakeHdr->Buffer();
+                      }
+                      return nullptr;
+                  },
+
+                  // Dispatch
+                  [&, settings](ID3D12Resource* input, ID3D12Resource* output) -> bool
+                  {
+                      if (!FakeHdr->CanRender())
+                          return true;
+
+                      FakeHdr->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+                      if (!FakeHdr->Dispatch(InCommandList, input, output, settings))
+                      {
+                          Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
+                          return false;
+                      }
+                      return true;
+                  } });
+        }
     }
 
     // F5LUT: the LUT stack on the upscaler's output, after sharpening, while NR is not grading it (F5Lut_Common.h)
@@ -832,6 +882,12 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
         if (auto f5LutTime = F5Lut->ReadGpuTime(commandQueue))
             detailedGpuTimes.emplace_back(DetailedGpuTime { F5Lut->Name(), f5LutTime.value(), false });
     }
+
+    if (FakeHdr != nullptr)
+    {
+        if (auto fakeHdrTime = FakeHdr->ReadGpuTime(commandQueue))
+            detailedGpuTimes.emplace_back(DetailedGpuTime { FakeHdr->Name(), fakeHdrTime.value(), false });
+    }
 }
 
 IFeature_Dx12::IFeature_Dx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters) { ++LiveFeatures; }
@@ -871,6 +927,7 @@ IFeature_Dx12::~IFeature_Dx12()
         Bias.release();
         Magnifier.release();
         F5Lut.release();
+        FakeHdr.release();
         for (auto& copy : SubrectCopy)
             copy.release();
         UpscalerTime.release();
@@ -890,6 +947,8 @@ IFeature_Dx12::~IFeature_Dx12()
     Bias.reset();
     // Its lattice and buffer may still be read by lists on the GPU
     Util::DelayedDestroy(std::move(F5Lut));
+    // Its buffer may still be read by command lists in flight
+    Util::DelayedDestroy(std::move(FakeHdr));
 
     // The last copy lists may still read them
     for (auto& copy : SubrectCopy)

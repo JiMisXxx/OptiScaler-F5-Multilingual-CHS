@@ -7925,6 +7925,42 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
             ImGui::EndDisabled();
         }
 
+        // FAKE HDR ─────────────────
+        ImGui::SeparatorText("Fake HDR");
+
+        if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Fake HDR", &fakeHdr))
+            config->FakeHdrEnabled = fakeHdr;
+
+        ShowHelpMarker("An SDR-only look: a soft contrast curve plus a small local bloom,\n"
+                       "from the classic FakeHDR ReShade shader.\n\n"
+                       "Runs before the F5LUT grade, after sharpening.\n"
+                       "Ignored when the game outputs HDR.\n\n"
+                       "On Vulkan, skipped when the output needs a storage-write feature\n"
+                       "the game did not enable.");
+
+        ImGui::BeginDisabled(!config->FakeHdrEnabled.value_or_default());
+
+        float fakeHdrPower = config->FakeHdrPower.value_or_default();
+        if (ImGui::SliderFloat("Power", &fakeHdrPower, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrPower = std::clamp(fakeHdrPower, 0.0f, 8.0f);
+
+        ShowHelpMarker("Strength of the contrast curve. 1.3 is the shader's default;\n"
+                       "higher values make the look much more obvious.");
+
+        float fakeHdrRadius1 = config->FakeHdrRadius1.value_or_default();
+        if (ImGui::SliderFloat("Radius 1", &fakeHdrRadius1, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrRadius1 = std::clamp(fakeHdrRadius1, 0.0f, 8.0f);
+
+        float fakeHdrRadius2 = config->FakeHdrRadius2.value_or_default();
+        if (ImGui::SliderFloat("Radius 2", &fakeHdrRadius2, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrRadius2 = std::clamp(fakeHdrRadius2, 0.0f, 8.0f);
+
+        ShowHelpMarker("Radii of the two bloom rings, in pixels. Defaults are 0.79 and 0.87.\n"
+                       "The look uses the difference between the rings, so separate them\n"
+                       "to make the bloom more visible.");
+
+        ImGui::EndDisabled();
+
         // UPSCALE RATIO OVERRIDE -----------------
 
         auto minSliderLimit = config->ExtendedLimits.value_or_default() ? 0.1f : 1.0f;

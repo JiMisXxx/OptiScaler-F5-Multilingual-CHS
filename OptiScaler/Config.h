@@ -1057,6 +1057,12 @@ class Config
     CustomOptional<bool> ContrastEnabled { false };
     CustomOptional<float> Contrast { 0.0f };
 
+    // Fake HDR (SDR look pass)
+    CustomOptional<bool> FakeHdrEnabled { false };
+    CustomOptional<float> FakeHdrPower { 1.3f };
+    CustomOptional<float> FakeHdrRadius1 { 0.79f };
+    CustomOptional<float> FakeHdrRadius2 { 0.87f };
+
     // DA Sharpening
     CustomOptional<float, NoDefault> DADepthScale;
     CustomOptional<float, NoDefault> DADepthBias;

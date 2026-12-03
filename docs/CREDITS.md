@@ -121,6 +121,10 @@ that PR and keeps its own, still-symmetric bound for a different reason.
 
 Several ideas in the optical flow and in Detail Reuse come from reading [AeonSR](https://github.com/BarbatosAWLS/AeonSR) (MIT, Barbatos AWLS, commit `85a26f8`): a brightness-proof matching cost, matching only within a pixel's own surface, a whole-picture motion candidate in the flow, rejecting moved detail where the motion at its source disagrees, and rounding away sub-step differences when steadying reused frames. They are implemented from the ideas in this fork's own code; no AeonSR code was copied.
 
+## Fake HDR (SDR look pass)
+
+The Fake HDR compute pass (`OptiScaler/shaders/fakehdr/`) is reimplemented from [MagpieExtras' FakeHDR.hlsl](https://github.com/Blinue/MagpieExtras/blob/main/FakeHDR.hlsl) (GPL-3.0), itself a port of FakeHDR.fx by CeeJay.dk (ReShade Shaders). The tap pattern, the bloom mix and the contrast curve are the shader's; the manual bilinear sampling, the compute pass and its integration into OptiScaler's output chain are this fork's own.
+
 ## Edit cache (experimental, set in the ini only)
 
 The edit cache (`EditCache` in the ini: the model one frame in N, its change to the picture carried along the game's motion in between, checked against a fingerprint of the frame and its surroundings, dropped pixels filled from their own surface, and a crossfade when the model runs again) follows the design notes of [Skynizz's optiscaler-dlss5](https://github.com/Skynizz/optiscaler-dlss5) (GPL-3.0), edit-cache.md. It is written here from those notes, and none of its code is used. The vector chain read once from the model's frame, the crossfade that follows the interval and the check of the crossfade against the picture are this fork's own, measured offline.

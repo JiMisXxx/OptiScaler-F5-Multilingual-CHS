@@ -85,6 +85,7 @@ bool IFeature_Vk::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice In
         RCAS = std::make_unique<RCAS_Vk>("RCAS", InDevice, InPD);
         Magnifier = std::make_unique<Magnifier_Vk>("Magnifier", InDevice, InPD);
         F5Lut = std::make_unique<F5Lut_Vk>("F5LUT", InDevice, InPD);
+        FakeHdr = std::make_unique<FakeHdr_Vk>("FakeHDR", InDevice, InPD);
 
         // UpscalerTime = std::make_unique<GpuTime_Vk>(InDevice);
     }
@@ -306,6 +307,73 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
                   }
                   return true;
               } });
+    }
+
+    // Fake HDR: SDR-only look on the sharpened image, before the F5LUT grade. HDR output is left alone.
+    if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default())
+    {
+        if (IsHdr())
+        {
+            static bool loggedHdr = false;
+            if (!loggedHdr)
+            {
+                loggedHdr = true;
+                LOG_INFO("[{}] SDR-only: skipped, the game outputs HDR", "FakeHDR");
+            }
+        }
+        else
+        {
+            const auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
+                                                       Config::Instance()->FakeHdrRadius1.value_or_default(),
+                                                       Config::Instance()->FakeHdrRadius2.value_or_default());
+
+            pipeline.push_back(
+                { // Setup
+                  [&](const VkImageInfo& nextOutput) -> VkImageInfo
+                  {
+                      if (FakeHdr->CanRender() && !FakeHdr->OutputSupported(nextOutput.Format))
+                      {
+                          static bool loggedFormat = false;
+                          if (!loggedFormat)
+                          {
+                              loggedFormat = true;
+                              LOG_ERROR("[{}] skipped: the output format needs shaderStorageImageWriteWithoutFormat",
+                                        "FakeHDR");
+                          }
+                      }
+
+                      if (FakeHdr->CanRender() && FakeHdr->OutputSupported(nextOutput.Format) &&
+                          FakeHdr->CreateImageResource(Device, PhysicalDevice, nextOutput.Width, nextOutput.Height,
+                                                       nextOutput.Format, intermediateUsage))
+                      {
+                          FakeHdr->SetImageLayout(InCmdBuffer, FakeHdr->GetImage(), VK_IMAGE_LAYOUT_UNDEFINED,
+                                                  VK_IMAGE_LAYOUT_GENERAL, nextOutput.SubresourceRange);
+
+                          VkImageInfo info = nextOutput;
+                          info.Image = FakeHdr->GetImage();
+                          info.ImageView = FakeHdr->GetImageView();
+                          return info;
+                      }
+                      return VkImageInfo {};
+                  },
+
+                  // Dispatch
+                  [&, settings](const VkImageInfo& input, const VkImageInfo& output) -> bool
+                  {
+                      if (!FakeHdr->CanRender())
+                          return true;
+
+                      FakeHdr->SetImageLayout(InCmdBuffer, input.Image, VK_IMAGE_LAYOUT_GENERAL,
+                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, input.SubresourceRange);
+
+                      if (!FakeHdr->Dispatch(InCmdBuffer, input, output, settings))
+                      {
+                          Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
+                          return false;
+                      }
+                      return true;
+                  } });
+        }
     }
 
     // F5LUT: the LUT stack on the upscaler's output, after sharpening, while NR is not grading it (F5Lut_Common.h)
