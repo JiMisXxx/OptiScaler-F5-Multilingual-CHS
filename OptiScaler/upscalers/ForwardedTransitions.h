@@ -10,8 +10,8 @@
 // The resource transitions an upscaler backend forwarded for its inputs (the game's state to the backend's read state,
 // IFeature_Dx12::ForwardBarrier). Evaluate undoes them when it ends. Sharpening that is deferred to after Neural
 // Rendering ([Sharpness] AfterNeuralRendering) reads the motion and depth then, so it puts the ones for those two
-// resources in again around its dispatch (Apply) and takes them out after it (Undo): the game's resources are back in the
-// state it gave them when the deferred run ends.
+// resources in again around its dispatch (Apply) and takes them out after it (Undo): the game's resources are back in
+// the state it gave them when the deferred run ends.
 namespace ForwardedTransitions
 {
 // resource, the game's state, the state it was forwarded to
