@@ -7945,6 +7945,10 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
         if (ImGui::SliderFloat("Power", &fakeHdrPower, 0.0f, 8.0f, "%.2f"))
             config->FakeHdrPower = std::clamp(fakeHdrPower, 0.0f, 8.0f);
 
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrpower"))
+            config->FakeHdrPower.reset();
+
         ShowHelpMarker("Strength of the contrast curve. 1.3 is the shader's default;\n"
                        "higher values make the look much more obvious.");
 
@@ -7952,9 +7956,17 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
         if (ImGui::SliderFloat("Radius 1", &fakeHdrRadius1, 0.0f, 8.0f, "%.2f"))
             config->FakeHdrRadius1 = std::clamp(fakeHdrRadius1, 0.0f, 8.0f);
 
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrradius1"))
+            config->FakeHdrRadius1.reset();
+
         float fakeHdrRadius2 = config->FakeHdrRadius2.value_or_default();
         if (ImGui::SliderFloat("Radius 2", &fakeHdrRadius2, 0.0f, 8.0f, "%.2f"))
             config->FakeHdrRadius2 = std::clamp(fakeHdrRadius2, 0.0f, 8.0f);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrradius2"))
+            config->FakeHdrRadius2.reset();
 
         ShowHelpMarker("Radii of the two bloom rings, in pixels. Defaults are 0.79 and 0.87.\n"
                        "The look uses the difference between the rings, so separate them\n"
