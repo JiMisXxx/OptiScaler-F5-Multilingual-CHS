@@ -559,53 +559,42 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
               } });
     }
 
-    // Fake HDR: SDR-only look on the sharpened image, before the F5LUT grade. HDR output is left alone.
+    // Fake HDR: look on the sharpened image, before the F5LUT grade. Works with SDR and linear HDR input.
     if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default())
     {
-        if (IsHdr())
-        {
-            static bool loggedHdr = false;
-            if (!loggedHdr)
-            {
-                loggedHdr = true;
-                LOG_INFO("[{}] SDR-only: skipped, the game outputs HDR", FakeHdr->Name());
-            }
-        }
-        else
-        {
-            const auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
-                                                       Config::Instance()->FakeHdrRadius1.value_or_default(),
-                                                       Config::Instance()->FakeHdrRadius2.value_or_default());
+        auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
+                                             Config::Instance()->FakeHdrRadius1.value_or_default(),
+                                             Config::Instance()->FakeHdrRadius2.value_or_default());
+        settings.LinearInput = IsHdr();
 
-            pipeline.push_back(
-                { // Setup
-                  [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
+        pipeline.push_back(
+            { // Setup
+              [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
+              {
+                  if (FakeHdr->CreateBufferResource(Device, nextOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
+                      FakeHdr->CanRender())
                   {
-                      if (FakeHdr->CreateBufferResource(Device, nextOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
-                          FakeHdr->CanRender())
-                      {
-                          FakeHdr->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                          return FakeHdr->Buffer();
-                      }
-                      return nullptr;
-                  },
+                      FakeHdr->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                      return FakeHdr->Buffer();
+                  }
+                  return nullptr;
+              },
 
-                  // Dispatch
-                  [&, settings](ID3D12Resource* input, ID3D12Resource* output) -> bool
-                  {
-                      if (!FakeHdr->CanRender())
-                          return true;
-
-                      FakeHdr->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-                      if (!FakeHdr->Dispatch(InCommandList, input, output, settings))
-                      {
-                          Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
-                          return false;
-                      }
+              // Dispatch
+              [&, settings](ID3D12Resource* input, ID3D12Resource* output) -> bool
+              {
+                  if (!FakeHdr->CanRender())
                       return true;
-                  } });
-        }
+
+                  FakeHdr->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+                  if (!FakeHdr->Dispatch(InCommandList, input, output, settings))
+                  {
+                      Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
+                      return false;
+                  }
+                  return true;
+              } });
     }
 
     // F5LUT: the LUT stack on the upscaler's output, after sharpening, while NR is not grading it (F5Lut_Common.h)

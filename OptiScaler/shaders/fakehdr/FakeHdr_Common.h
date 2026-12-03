@@ -10,6 +10,7 @@ struct FakeHdrSettings
     float Power = 1.3f;
     float Radius1 = 0.79f;
     float Radius2 = 0.87f;
+    bool LinearInput = false; // the game renders in linear HDR even when the display is SDR
 };
 
 // Hand-edited ini values and menu input both go through this, so no path can feed a bad value to the shader.
@@ -26,7 +27,7 @@ struct alignas(256) FakeHdrConstants
     float Power = 1.3f;
     float Radius1 = 0.79f;
     float Radius2 = 0.87f;
+    uint32_t LinearInput = 0;
     float _pad0 = 0.0f;
     float _pad1 = 0.0f;
-    float _pad2 = 0.0f;
 };

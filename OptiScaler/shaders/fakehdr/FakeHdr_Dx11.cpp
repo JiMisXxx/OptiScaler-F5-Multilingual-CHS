@@ -39,6 +39,7 @@ bool FakeHdr_Dx11::Dispatch(ID3D11DeviceContext* InContext, ID3D11Texture2D* InR
     constants.Power = settings.Power;
     constants.Radius1 = settings.Radius1;
     constants.Radius2 = settings.Radius2;
+    constants.LinearInput = settings.LinearInput ? 1u : 0u;
 
     D3D11_MAPPED_SUBRESOURCE mappedResource {};
     auto hr = InContext->Map(_constantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);

@@ -49,6 +49,7 @@ bool FakeHdr_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource
     constants.Power = settings.Power;
     constants.Radius1 = settings.Radius1;
     constants.Radius2 = settings.Radius2;
+    constants.LinearInput = settings.LinearInput ? 1u : 0u;
 
     static bool logged = false;
     if (!logged)

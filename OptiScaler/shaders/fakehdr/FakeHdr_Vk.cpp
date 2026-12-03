@@ -65,6 +65,7 @@ bool FakeHdr_Vk::Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResour
     constants.Power = settings.Power;
     constants.Radius1 = settings.Radius1;
     constants.Radius2 = settings.Radius2;
+    constants.LinearInput = settings.LinearInput ? 1u : 0u;
 
     const auto bufferInfo = WriteConstants(&constants, sizeof(FakeHdrConstants));
 

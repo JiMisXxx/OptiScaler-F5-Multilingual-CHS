@@ -1,9 +1,11 @@
-// Fake HDR: an SDR-only look made from a soft contrast curve plus a small local bloom.
+// Fake HDR: a look made from a soft contrast curve plus a small local bloom.
 // Reimplemented from MagpieExtras' FakeHDR.hlsl, itself a port of the FakeHDR.fx ReShade
-// shader by CeeJay.dk (ReShade Shaders). The constants and the tap pattern are the shader's;
-// the sampling, the pass and the integration are this fork's own.
+// shader by CeeJay.dk (ReShade Shaders). The tap pattern, the bloom mix and the curve are
+// the shader's; the sampling, the pass and the integration are this fork's own.
 //
-// Display-referred SDR only: pow() and saturate() clip linear HDR highlights.
+// The original works on display-referred SDR values. A game can render linearly even on an
+// SDR monitor (RDR2 does), so LinearInput applies the same look in display space and returns
+// to linear, carrying highlights above 1.0 through unchanged.
 
 #ifdef VK_MODE
 cbuffer Params : register(b0, space0)
@@ -16,9 +18,9 @@ cbuffer Params : register(b0)
     float Power;
     float Radius1;
     float Radius2;
+    uint LinearInput;
     float _pad0;
     float _pad1;
-    float _pad2;
 };
 
 #ifdef VK_MODE
@@ -44,6 +46,11 @@ static const float2 kOffsets[8] = {
     float2(0.0, -2.5), float2(0.0, 2.5),   float2(-2.5, 0.0), float2(2.5, 0.0),
 };
 
+// A linear game image is brought to display space for the look and taken back afterwards.
+// Values above 1 are clipped here but restored from the original texel by CSMain.
+float3 ToLook(float3 value) { return LinearInput ? pow(saturate(value), 1.0f / 2.2f) : value; }
+float3 FromLook(float3 value) { return LinearInput ? pow(saturate(value), 2.2f) : value; }
+
 // The original uses a linear sampler. The four loads here give the same bilinear result and
 // keep the pass free of sampler state in every backend.
 float3 SampleBilinear(float2 position, int2 maxCoord)
@@ -60,7 +67,7 @@ float3 SampleBilinear(float2 position, int2 maxCoord)
 
     float3 top = lerp(Source.Load(int3(c00, 0)).rgb, Source.Load(int3(c10, 0)).rgb, f.x);
     float3 bottom = lerp(Source.Load(int3(c01, 0)).rgb, Source.Load(int3(c11, 0)).rgb, f.x);
-    return lerp(top, bottom, f.y);
+    return ToLook(lerp(top, bottom, f.y));
 }
 
 [numthreads(16, 16, 1)]
@@ -73,7 +80,8 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float2 center = float2(id.xy) + 0.5f;
 
     float4 src = Source.Load(int3(int2(id.xy), 0));
-    float3 color = src.rgb;
+    float3 color = ToLook(src.rgb);
+    float3 highlights = LinearInput ? max(src.rgb - 1.0f, 0.0f) : 0.0f;
 
     float3 bloom1 = 0.0f;
     float3 bloom2 = 0.0f;
@@ -90,5 +98,5 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float3 hdr = (color + (bloom2 - bloom1)) * (Radius2 - Radius1);
     float3 result = saturate(pow(abs(color + hdr), abs(Power)) + hdr);
 
-    Dest[id.xy] = float4(result, src.a);
+    Dest[id.xy] = float4(FromLook(result) + highlights, src.a);
 }

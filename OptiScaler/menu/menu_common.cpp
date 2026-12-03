@@ -7931,10 +7931,11 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
         if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Fake HDR", &fakeHdr))
             config->FakeHdrEnabled = fakeHdr;
 
-        ShowHelpMarker("An SDR-only look: a soft contrast curve plus a small local bloom,\n"
+        ShowHelpMarker("A look for SDR screens: a soft contrast curve plus a small local bloom,\n"
                        "from the classic FakeHDR ReShade shader.\n\n"
                        "Runs before the F5LUT grade, after sharpening.\n"
-                       "Ignored when the game outputs HDR.\n\n"
+                       "Also works when the game renders in linear HDR: the look is applied\n"
+                       "in display space and highlights above white are preserved.\n\n"
                        "On Vulkan, skipped when the output needs a storage-write feature\n"
                        "the game did not enable.");
 
