@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <optional>
 
 using namespace DlssNr::Spatial;
 
@@ -56,6 +57,24 @@ static bool MiddleIsOneToOne(const pw::Axis& axis)
             return false;
     return true;
 }
+
+
+// A config shaped like Config's CustomOptional fields: unset = auto, set = written in the ini
+template <class T> struct FakeOption
+{
+    T defaultValue {};
+    std::optional<T> set;
+    bool has_value() const { return set.has_value(); }
+    T value_or_default() const { return set.value_or(defaultValue); }
+};
+struct FakeConfig
+{
+    FakeOption<bool> DlssNrSpatialCompression { true }, DlssNrSpatialSmoothCurve { false },
+        DlssNrSpatialAutoAdjustCenter { true }, DlssNrSpatialAreaPacking { false };
+    FakeOption<float> DlssNrSpatialCenterX { 80 }, DlssNrSpatialCenterY { 80 }, DlssNrSpatialWorkX { 90 },
+        DlssNrSpatialWorkY { 90 }, DlssNrSpatialOffsetX { 0 }, DlssNrSpatialOffsetY { 0 }, DlssNrSpatialShiftX { 0 },
+        DlssNrSpatialShiftY { 0 };
+};
 
 static Settings On()
 {
@@ -480,6 +499,20 @@ int main()
         const auto ca = pw::MakeShaderConstants(ap.warp);
         CHECK(ap.warp.areaPacking && ca.colorFilter == 2u && ca.mode == 2u && ca.reserved == 0u);
 
+        // An ini with the smooth curve and the middle left at auto: the runtime uses the smaller middle the menu shows
+        {
+            FakeConfig cfg;
+            CHECK(ReadSettings(cfg).centerX == 80 && ReadSettings(cfg).centerY == 80); // classic curve: as before
+            cfg.DlssNrSpatialSmoothCurve.set = true;
+            const Settings s = ReadSettings(cfg);
+            CHECK(s.centerX == kNamedLayouts[kDefaultLayout].smoothCenter && s.centerY == s.centerX);
+            CHECK(MatchedLayout(s, true) == kDefaultLayout);
+            cfg.DlssNrSpatialAutoAdjustCenter.set = false;
+            CHECK(ReadSettings(cfg).centerX == 80);
+            cfg.DlssNrSpatialAutoAdjustCenter.set.reset();
+            cfg.DlssNrSpatialCenterX.set = 72.0f; // a middle set by hand stays as set
+            CHECK(ReadSettings(cfg).centerX == 72 && ReadSettings(cfg).centerY == kNamedLayouts[kDefaultLayout].smoothCenter);
+        }
         // Named layouts: with the smooth curve and auto-adjust the smaller middle, otherwise the classic one
         for (int i = 0; i != 3; ++i)
         {

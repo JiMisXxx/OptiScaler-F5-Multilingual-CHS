@@ -97,12 +97,10 @@ float4 SamplePackedColour(float2 nativePixel, float2 workPixel)
     if (all(span <= 1.02))
         return gSource0.SampleLevel(gLinearClamp, nativeUv, 0);
 
-    // Axis-independent adaptive bilinear box/area integration:
-    // - 2x1 on 1D-compressed edges (zero cross-axis blur, fewer taps than 5-tap quincunx)
-    // - 2x2 in reduced-scale center (4 taps vs 5, exact area energy conservation)
-    // - up to 4x4 on heavily compressed reduced-scale edges/corners (eliminates aliasing & luminance patches)
-    int nx = clamp(int(ceil(span.x * 0.5)), 1, 4);
-    int ny = clamp(int(ceil(span.y * 0.5)), 1, 4);
+    // Per axis one bilinear tap for each native pixel the span covers (at most 1 px apart, so the taps add up to a box
+    // and skip no texel), up to 4 per axis: 2 taps on an edge squeezed to half, 1 in a middle at 100%
+    int nx = clamp(int(ceil(span.x)), 1, 4);
+    int ny = clamp(int(ceil(span.y)), 1, 4);
     float2 invNative = 1.0 / gNativeWorkSize.xy;
     float2 lo = min(p0, p1);
     float2 hi = max(p0, p1);

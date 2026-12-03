@@ -71,22 +71,6 @@ struct Settings {
     bool operator!=(const Settings& o) const { return !(*this == o); }
 };
 
-template<class ConfigLike> Settings ReadSettings(const ConfigLike& cfg) {
-    Settings s;
-    s.enabled = cfg.DlssNrSpatialCompression.value_or_default();
-    s.smoothCurve = cfg.DlssNrSpatialSmoothCurve.value_or_default();
-    s.areaPacking = cfg.DlssNrSpatialAreaPacking.value_or_default();
-    s.centerX = cfg.DlssNrSpatialCenterX.value_or_default();
-    s.centerY = cfg.DlssNrSpatialCenterY.value_or_default();
-    s.workX = cfg.DlssNrSpatialWorkX.value_or_default();
-    s.workY = cfg.DlssNrSpatialWorkY.value_or_default();
-    s.offsetX = cfg.DlssNrSpatialOffsetX.value_or_default();
-    s.offsetY = cfg.DlssNrSpatialOffsetY.value_or_default();
-    s.shiftX = cfg.DlssNrSpatialShiftX.value_or_default();
-    s.shiftY = cfg.DlssNrSpatialShiftY.value_or_default();
-    return s;
-}
-
 // The named layouts the menu offers (centre / working size, both axes, no offset, no shift).
 // Each layout has a classic center (used when smooth curve is off) and a smooth center (used when
 // smooth curve is on and auto-adjust is enabled). The work percentage is the same in both modes.
@@ -99,6 +83,27 @@ inline constexpr NamedLayout kNamedLayouts[3] = { { "Light", 85.0f, 95.0f, 65.0f
                                                   { "Balanced", 80.0f, 90.0f, 50.0f },
                                                   { "Strong", 70.0f, 80.0f, 40.0f } };
 inline constexpr int kDefaultLayout = 1;
+
+template<class ConfigLike> Settings ReadSettings(const ConfigLike& cfg) {
+    Settings s;
+    s.enabled = cfg.DlssNrSpatialCompression.value_or_default();
+    s.smoothCurve = cfg.DlssNrSpatialSmoothCurve.value_or_default();
+    s.areaPacking = cfg.DlssNrSpatialAreaPacking.value_or_default();
+    // With the smooth curve and auto-adjust, a middle left at auto is the default layout's smaller one (as picking that
+    // layout in the menu gives); a middle set by hand stays as set
+    const bool smallerMiddle = s.smoothCurve && cfg.DlssNrSpatialAutoAdjustCenter.value_or_default();
+    const float autoCenter =
+        smallerMiddle ? kNamedLayouts[kDefaultLayout].smoothCenter : kNamedLayouts[kDefaultLayout].center;
+    s.centerX = cfg.DlssNrSpatialCenterX.has_value() ? cfg.DlssNrSpatialCenterX.value_or_default() : autoCenter;
+    s.centerY = cfg.DlssNrSpatialCenterY.has_value() ? cfg.DlssNrSpatialCenterY.value_or_default() : autoCenter;
+    s.workX = cfg.DlssNrSpatialWorkX.value_or_default();
+    s.workY = cfg.DlssNrSpatialWorkY.value_or_default();
+    s.offsetX = cfg.DlssNrSpatialOffsetX.value_or_default();
+    s.offsetY = cfg.DlssNrSpatialOffsetY.value_or_default();
+    s.shiftX = cfg.DlssNrSpatialShiftX.value_or_default();
+    s.shiftY = cfg.DlssNrSpatialShiftY.value_or_default();
+    return s;
+}
 
 // Which named layout these settings match for the active mode. Returns -1 for custom.
 inline int MatchedLayout(const Settings& s, bool autoAdjustCenter = true)
@@ -383,7 +388,11 @@ class Tracker
 
         frame.active = frame.status == Status::Active;
         const uint32_t w = frame.active ? next.modelW : 0, h = frame.active ? next.modelH : 0;
-        frame.changed = frame.status != loggedStatus_ || w != loggedW_ || h != loggedH_;
+        // A changed curve or filter is said too: the size stays the same
+        const bool curveOrFilter = settings.smoothCurve != loggedSmooth_ || settings.areaPacking != loggedArea_;
+        frame.changed = frame.status != loggedStatus_ || w != loggedW_ || h != loggedH_ || curveOrFilter;
+        loggedSmooth_ = settings.smoothCurve;
+        loggedArea_ = settings.areaPacking;
         loggedStatus_ = frame.status;
         loggedW_ = w;
         loggedH_ = h;
@@ -404,6 +413,7 @@ class Tracker
     bool valid_ = false;
     Status loggedStatus_ = Status::Off;
     uint32_t loggedW_ = 0, loggedH_ = 0;
+    bool loggedSmooth_ = false, loggedArea_ = false;
 };
 
 struct alignas(16) Constants {
