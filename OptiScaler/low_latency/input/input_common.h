@@ -82,9 +82,12 @@ class InputCommon
     // The present each input last reported the game's own frame generation on (async markers), 0 = never
     inline static std::atomic_uint64_t present_count = 0;
     inline static std::array<std::atomic_uint64_t, static_cast<size_t>(LowLatencyInput::_)> last_fg_present {};
-    // OptiScaler's XeFG's present queue for its out of band markers (referenced), and the game frame id of the batch
-    // it last marked
-    inline static std::atomic<ID3D12CommandQueue*> xefg_present_queue = nullptr;
+    // OptiScaler's XeFG's present queue for its out of band markers (referenced, only under xefg_present_queue_mutex:
+    // a marker call holds its own reference while it uses it), and the game frame id of the batch it last marked
+    inline static std::mutex xefg_present_queue_mutex {};
+    inline static ID3D12CommandQueue* xefg_present_queue = nullptr;
+    // Stores a reference to it while XeFG has its XeLL context (input_common.cpp)
+    static void set_xefg_present_queue(ID3D12CommandQueue* queue);
     inline static std::atomic_uint64_t xefg_frame_id = 0;
     // The present any XeFG (also one OptiScaler doesn't own, DLSS Enabler's behind the game's DLSS-G) last sent its
     // XeLL markers on, 0 = never
@@ -234,6 +237,10 @@ class InputCommon
     // band present markers with the frame id of the batch XeFG marked, as DLSSG sends them; AntiLag 2 takes the frame
     // type from them
     static void fg_output_present(ID3D12CommandQueue* presentQueue, bool presented);
+
+    // XeFG's present queue as soon as its swapchain is made, so the first frame's out of band markers are not dropped
+    // before its first present reports the queue (TechvibeCoder07, PR #364). Nothing while XeFG has no XeLL context.
+    static void seed_xefg_present_queue(ID3D12CommandQueue* queue);
 
     // XeFG's own XeLL markers (from the XeLL hook): 80860000 and 80860001 around the interpolation work it submits in
     // its proxy swapchain's Present, with the game's last present start frame id. DLSSG's out of band render submit

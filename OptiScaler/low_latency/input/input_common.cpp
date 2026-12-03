@@ -1262,6 +1262,32 @@ void reset_xefg_batches()
 }
 } // namespace
 
+// Keeps a reference to XeFG's present queue for the out of band markers. Only while XeFG has its XeLL context, checked
+// under the queue's mutex: release_xefg_xell lets go of the context first and clears the queue last, under the same
+// mutex, so a queue stored here is always released again.
+void InputCommon::set_xefg_present_queue(ID3D12CommandQueue* queue)
+{
+    ID3D12CommandQueue* old = nullptr;
+    {
+        std::scoped_lock lock(xefg_present_queue_mutex);
+
+        if (xefg_xell.load() == nullptr || xefg_present_queue == queue)
+            return;
+
+        queue->AddRef();
+        old = std::exchange(xefg_present_queue, queue);
+    }
+
+    if (old != nullptr)
+        old->Release();
+}
+
+void InputCommon::seed_xefg_present_queue(ID3D12CommandQueue* queue)
+{
+    if (queue != nullptr)
+        set_xefg_present_queue(queue);
+}
+
 // As DLSSG on its present thread: out of band present markers around each of XeFG's presents, with the game's frame id
 // of the batch XeFG marked (xefg_marker). They also give AntiLag 2 the frame type; FSR-FG tells AntiLag 2 itself.
 void InputCommon::fg_output_present(ID3D12CommandQueue* presentQueue, bool presented)
@@ -1275,13 +1301,7 @@ void InputCommon::fg_output_present(ID3D12CommandQueue* presentQueue, bool prese
     if (presentQueue == nullptr || own == nullptr || tech == nullptr || tech == own)
         return;
 
-    if (xefg_present_queue.load() != presentQueue)
-    {
-        presentQueue->AddRef();
-
-        if (auto old = xefg_present_queue.exchange(presentQueue))
-            old->Release();
-    }
+    set_xefg_present_queue(presentQueue);
 
     uint64_t frame_id = 0;
     std::optional<bool> interpolated;
@@ -1392,11 +1412,24 @@ void InputCommon::xefg_marker(void* xellContext, uint32_t frame_id, uint32_t mar
         xefg_batches.push_back({ frame_id, fg->GetInterpolatedFrameCount() + 1 });
     }
 
-    // Known after XeFG's first present
-    auto queue = xefg_present_queue.load();
+    // Known from XeFG's swapchain creation or its first present. Our own reference while the marker uses it: the queue
+    // can be swapped or released (fg_output_present, release_xefg_xell) meanwhile
+    ID3D12CommandQueue* queue = nullptr;
+    {
+        std::scoped_lock lock(xefg_present_queue_mutex);
+        queue = xefg_present_queue;
 
-    if (auto tech = currently_active_tech.load(); tech != nullptr && queue != nullptr)
+        if (queue != nullptr)
+            queue->AddRef();
+    }
+
+    if (queue == nullptr)
+        return;
+
+    if (auto tech = currently_active_tech.load(); tech != nullptr)
         tech->set_async_marker(queue, { frame_id, type });
+
+    queue->Release();
 }
 
 // After the game's present: XeFG's own count for the batch it marked during it. The multiplier can be off, for a
@@ -1833,7 +1866,13 @@ void InputCommon::release_xefg_xell()
     antilag2_failed = false;
     reflex_failed = false;
 
-    if (auto queue = xefg_present_queue.exchange(nullptr))
+    ID3D12CommandQueue* queue = nullptr;
+    {
+        std::scoped_lock queueLock(xefg_present_queue_mutex);
+        queue = std::exchange(xefg_present_queue, nullptr);
+    }
+
+    if (queue != nullptr)
         queue->Release();
 }
 
