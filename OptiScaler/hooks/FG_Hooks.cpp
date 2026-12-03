@@ -2057,6 +2057,11 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     else
         result = o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, pPresentParameters);
 
+    // PRESENT_END right after the present: OptiScaler's frame limiter waits below, before the Sleep and the next
+    // frame's SIMULATION_START in OnPresentEnd, so its wait is neither the present's time nor the next frame's
+    if (lowLatencyDevice != nullptr)
+        native::lowlatency::OnPresentFinished(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration);
+
     if (xefgContext != nullptr && XeFGProxy::GetLastPresentStatus() != nullptr)
     {
         xefg_swapchain_present_status_t status {};
@@ -2150,7 +2155,8 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
 
     // After frame generation's lock is released: Sleep holds this thread until the next frame should start
     if (lowLatencyDevice != nullptr)
-        native::lowlatency::OnPresentEnd(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration);
+        native::lowlatency::OnPresentEnd(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration,
+                                         native::lowlatency::DxgiPresentQueuedFrame(result));
 
     LOG_DEBUG("Present finished");
 

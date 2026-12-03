@@ -3,6 +3,7 @@
 // cl /std:c++20 /EHsc /W4 /Iexternal\vulkan\include tests/nr_native_low_latency_smoke.cpp
 #include "../OptiScaler/native/XefgReflexRule.h"
 #include "../OptiScaler/native/NativeLowLatencyRule.h"
+#include "../OptiScaler/misc/FrameLimitClock.h"
 #include "../OptiScaler/native/NativeLowLatencyVkSync.h"
 #include "../OptiScaler/framegen/xefg/XeFGFrameId.h"
 
@@ -90,6 +91,41 @@ template <class SiteFn, class FailFn> SeqResult RunSeq(int frames, int lag, Site
 
 int main()
 {
+    // The frame limiter's clock: performance counter ticks to nanoseconds without overflow (TechvibeCoder07, PR #364)
+    {
+        using FrameLimitClock::TicksToNs;
+        CHECK(TicksToNs(0, 10'000'000) == 0 && TicksToNs(123, 0) == 0);
+        CHECK(TicksToNs(10'000'000, 10'000'000) == 1'000'000'000ull);       // one second at 10 MHz
+        CHECK(TicksToNs(1, 10'000'000) == 100);                              // one tick = 100 ns
+        CHECK(TicksToNs(3'000'000'000ull, 3'000'000'000ull) == 1'000'000'000ull); // one second at 3 GHz
+        // A year of uptime: ticks * 1e9 alone would have overflowed long before
+        const uint64_t year = 365ull * 24 * 3600;
+        CHECK(TicksToNs(year * 10'000'000, 10'000'000) == year * 1'000'000'000ull);
+        CHECK(TicksToNs(year * 3'000'000'000ull + 1, 3'000'000'000ull) == year * 1'000'000'000ull);
+        // Monotonic across a second boundary
+        uint64_t previous = 0;
+        bool monotonic = true;
+        for (uint64_t t = 3 * 10'000'000ull - 50; t < 3 * 10'000'000ull + 50; ++t)
+        {
+            const uint64_t ns = TicksToNs(t, 10'000'000);
+            monotonic = monotonic && ns > previous;
+            previous = ns;
+        }
+        CHECK(monotonic);
+    }
+
+    // A present that queued nothing gets no Sleep (TechvibeCoder07, PR #364)
+    {
+        CHECK(DxgiPresentQueuedFrame(0));
+        CHECK(DxgiPresentQueuedFrame(0x087A0001L)); // DXGI_STATUS_OCCLUDED still counts as a frame
+        CHECK(!DxgiPresentQueuedFrame((long) 0x887A000AL)); // DXGI_ERROR_WAS_STILL_DRAWING: a DO_NOT_WAIT retry
+        CHECK(!DxgiPresentQueuedFrame((long) 0x887A0005L)); // DXGI_ERROR_DEVICE_REMOVED
+        CHECK(!DxgiPresentQueuedFrame((long) 0x887A0007L)); // DXGI_ERROR_DEVICE_RESET
+        CHECK(VkPresentQueuedFrame(VK_SUCCESS) && VkPresentQueuedFrame(VK_SUBOPTIMAL_KHR));
+        CHECK(!VkPresentQueuedFrame(VK_ERROR_OUT_OF_DATE_KHR) && !VkPresentQueuedFrame(VK_ERROR_DEVICE_LOST) &&
+              !VkPresentQueuedFrame(VK_ERROR_SURFACE_LOST_KHR));
+    }
+
     Inputs in;
     in.f5lowRunning = true;
 

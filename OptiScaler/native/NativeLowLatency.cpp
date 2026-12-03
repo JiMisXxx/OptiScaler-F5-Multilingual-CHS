@@ -452,7 +452,20 @@ void PresentBegin(Api api, IUnknown* device, PresentSource source)
     g_presentStarted = true;
 }
 
-void PresentEnd(Api api, IUnknown* device, PresentSource source)
+// Right after the real present: PRESENT_END, before OptiScaler's frame limiter waits (PresentEnd sends it otherwise)
+void PresentFinished(Api api, IUnknown* device, PresentSource source)
+{
+    if (device == nullptr || State::Instance().isShuttingDown || Ignored(source) || !g_presentStarted ||
+        ReflexHooks::gameCalledReflex())
+    {
+        return;
+    }
+
+    Marker(api, device, PRESENT_END);
+    g_presentStarted = false;
+}
+
+void PresentEnd(Api api, IUnknown* device, PresentSource source, bool frameQueued)
 {
     if (device == nullptr || State::Instance().isShuttingDown || Ignored(source))
         return;
@@ -594,7 +607,13 @@ void PresentEnd(Api api, IUnknown* device, PresentSource source)
         ReflexHooks::preSleep(device, false, &ignored);
     }
 
-    InputCommon::sleep(OwnContext(api), device);
+    // Nothing was queued (a failed present, or a DO_NOT_WAIT retry of the same frame): no Sleep, and the frame keeps
+    // its ID for the retry
+    if (!frameQueued)
+        return;
+
+    // The ID SIMULATION_START gets below: XeLL sleeps for that frame instead of guessing the next one
+    InputCommon::sleep(OwnContext(api), device, static_cast<uint32_t>(g_frameId + 1));
 
     // XeFG takes this ID for the frame it tags next (FrameIdForFrameGeneration)
     ++g_frameId;
@@ -610,9 +629,11 @@ void OnPresentBegin(IUnknown* device, PresentSource source)
     PresentBegin(Api::D3D, device, source);
 }
 
-void OnPresentEnd(IUnknown* device, PresentSource source)
+void OnPresentFinished(IUnknown* device, PresentSource source) { PresentFinished(Api::D3D, device, source); }
+
+void OnPresentEnd(IUnknown* device, PresentSource source, bool frameQueued)
 {
-    PresentEnd(Api::D3D, device, source);
+    PresentEnd(Api::D3D, device, source, frameQueued);
 }
 
 void OnPresentBeginVulkan(VkDevice device)
@@ -620,9 +641,14 @@ void OnPresentBeginVulkan(VkDevice device)
     PresentBegin(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
 }
 
-void OnPresentEndVulkan(VkDevice device)
+void OnPresentFinishedVulkan(VkDevice device)
 {
-    PresentEnd(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
+    PresentFinished(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
+}
+
+void OnPresentEndVulkan(VkDevice device, bool frameQueued)
+{
+    PresentEnd(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain, frameQueued);
 }
 
 namespace
@@ -814,7 +840,7 @@ void OnDxvkGamePresentEnd(const DxvkGameScope& scope, HRESULT presentResult)
 
         if (scope.device == devices.device12 || scope.device == devices.vk)
         {
-            PresentEnd(scope.api, scope.device, PresentSource::SwapChain);
+            PresentEnd(scope.api, scope.device, PresentSource::SwapChain, true);
         }
         else
         {

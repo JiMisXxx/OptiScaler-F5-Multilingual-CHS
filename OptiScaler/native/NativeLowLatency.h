@@ -24,11 +24,14 @@
 
 namespace native::lowlatency
 {
-// The game's Present: before the real Present (RENDERSUBMIT_END, PRESENT_START) and after it returns (PRESENT_END,
-// Sleep, SIMULATION_START). `device` is the game's D3D12 or D3D11 device. SwapChain calls are ignored while
-// FrameGeneration calls come in.
+// The game's Present: before the real Present (RENDERSUBMIT_END, PRESENT_START), right after it returns (PRESENT_END)
+// and after OptiScaler's frame limiter waited (Sleep, SIMULATION_START), so the limiter's wait is neither the present's
+// nor the next frame's simulation time. OnPresentEnd sends a PRESENT_END still owed, so a site without a limiter calls
+// it alone. `frameQueued` false (the present failed or was a DO_NOT_WAIT retry): no Sleep and the same frame ID next
+// time. `device` is the game's D3D12 or D3D11 device. SwapChain calls are ignored while FrameGeneration calls come in.
 void OnPresentBegin(IUnknown* device, PresentSource source = PresentSource::SwapChain);
-void OnPresentEnd(IUnknown* device, PresentSource source = PresentSource::SwapChain);
+void OnPresentFinished(IUnknown* device, PresentSource source = PresentSource::SwapChain);
+void OnPresentEnd(IUnknown* device, PresentSource source = PresentSource::SwapChain, bool frameQueued = true);
 
 // Same pairing, for a native Vulkan game (native/NativeDriverVk.cpp, around the game's own vkQueuePresentKHR). There is
 // no earlier queue-submit hook on this path either, so OnPresentBeginVulkan's own fallback (as OnPresentBegin's) sends
@@ -38,7 +41,8 @@ void OnPresentEnd(IUnknown* device, PresentSource source = PresentSource::SwapCh
 // is paced on the bridge's private D3D12 device through OnPresentBegin/OnPresentEnd instead (hooks/Vulkan_Hooks.cpp,
 // NativeLowLatencyRule.h PresentTarget), so XeFG's XeLL routing applies; each call carries its own API.
 void OnPresentBeginVulkan(VkDevice device);
-void OnPresentEndVulkan(VkDevice device);
+void OnPresentFinishedVulkan(VkDevice device);
+void OnPresentEndVulkan(VkDevice device, bool frameQueued = true);
 
 // A D3D11 game on dxvk with the Vulkan present bridge presents twice a frame: the game's D3D11 Present on its own thread,
 // and dxvk's vkQueuePresentKHR on dxvk's. Each side notes its thread (cheap, a relaxed exchange; nothing is logged per

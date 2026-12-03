@@ -626,6 +626,16 @@ auto BeginGameSiteFrame(TakeLock&& takeLock, ReadId&& readId, Push&& push, Begin
     return seq;
 }
 
+// Whether a present queued the frame, so that the Sleep and the next frame's SIMULATION_START follow it. DXGI: every
+// success or status code (DXGI_STATUS_OCCLUDED included); a failure (DXGI_ERROR_WAS_STILL_DRAWING on a DO_NOT_WAIT
+// retry, device removed or reset) queued nothing, and the frame keeps its ID for the retry. Vulkan: VK_SUCCESS and
+// VK_SUBOPTIMAL_KHR (the image was presented); anything else presented nothing. (TechvibeCoder07, PR #364)
+inline bool DxgiPresentQueuedFrame(long hr) { return hr >= 0; }
+inline bool VkPresentQueuedFrame(int result)
+{
+    return result == 0 /* VK_SUCCESS */ || result == 1000001003 /* VK_SUBOPTIMAL_KHR */;
+}
+
 // The game's Present began the pair and its device is gone before the End (dxvk remade its swapchain inside the Present and
 // the bridge let go of the device): no call can go to the device, but the pair's state must not be left half way (PRESENT_END
 // owed, this frame's submit markers marked sent) and the frame ID moves on as the End would have moved it, or the next frame
