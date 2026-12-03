@@ -7928,7 +7928,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
         // FAKE HDR ─────────────────
         ImGui::SeparatorText("Fake HDR");
 
-        if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Fake HDR", &fakeHdr))
+        if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Enabled", &fakeHdr))
             config->FakeHdrEnabled = fakeHdr;
 
         ShowHelpMarker("A look for SDR screens: a soft contrast curve plus a small local bloom,\n"
