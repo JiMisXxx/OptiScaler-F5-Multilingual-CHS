@@ -4450,9 +4450,10 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
         matched = Sp::MatchedLayout(settings, autoAdjust);
     }
 
-    HelpMarker("The squeeze starts gently at the border of the sharp middle, so there is no visible box or step in fog, "
-               "haze or smooth skies. It squeezes the outer edges harder, so the layouts use a smaller sharp middle "
-               "with it (Balanced: 50 instead of 80).");
+    HelpMarker(
+        "The squeeze starts gently at the border of the sharp middle, so there is no visible box or step in fog, "
+        "haze or smooth skies. It squeezes the outer edges harder, so the layouts use a smaller sharp middle "
+        "with it (Balanced: 50 instead of 80).");
 
     if (settings.smoothCurve)
     {
@@ -4471,8 +4472,9 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
             matched = Sp::MatchedLayout(settings, autoAdjustValue);
         }
 
-        HelpMarker("On: picking a layout uses its smaller sharp middle for the smooth curve. Off: the layouts keep their "
-                   "usual middle.");
+        HelpMarker(
+            "On: picking a layout uses its smaller sharp middle for the smooth curve. Off: the layouts keep their "
+            "usual middle.");
     }
 
     bool areaPacking = settings.areaPacking;

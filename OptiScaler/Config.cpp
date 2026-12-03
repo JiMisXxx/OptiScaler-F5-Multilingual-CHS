@@ -1680,12 +1680,10 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     }
     out.SetValue("DlssNr", "SpatialCompression",
                  GetBoolValue(c.DlssNrSpatialCompression.value_for_config()).c_str());
-    out.SetValue("DlssNr", "SpatialSmoothCurve",
-                 GetBoolValue(c.DlssNrSpatialSmoothCurve.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialSmoothCurve", GetBoolValue(c.DlssNrSpatialSmoothCurve.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialAutoAdjustCenter",
                  GetBoolValue(c.DlssNrSpatialAutoAdjustCenter.value_for_config()).c_str());
-    out.SetValue("DlssNr", "SpatialAreaPacking",
-                 GetBoolValue(c.DlssNrSpatialAreaPacking.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialAreaPacking", GetBoolValue(c.DlssNrSpatialAreaPacking.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialCenterX", GetFloatValue(c.DlssNrSpatialCenterX.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialCenterY", GetFloatValue(c.DlssNrSpatialCenterY.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialWorkX", GetFloatValue(c.DlssNrSpatialWorkX.value_for_config()).c_str());
