@@ -72,7 +72,8 @@ void RCAS_Common::FillMotionConstants(InternalConstantsDA& OutConstants, const R
     OutConstants.DepthLinearC = InConstants.CameraFar - InConstants.CameraNear;
 
     OutConstants.DepthTextureScale = (float) OutConstants.DepthWidth / (float) OutConstants.OutputWidth;
-    OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(InConstants.IsHdr) ? 0 : 1;
+    // true clamps to 0..1; unset: an SDR picture is clamped, an HDR one is not
+    OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(!InConstants.IsHdr) ? 1 : 0;
 
     OutConstants.DisplaySizeMV =
         (OutConstants.MotionWidth == OutConstants.OutputWidth && OutConstants.MotionHeight == OutConstants.OutputHeight)
@@ -84,7 +85,7 @@ void RCAS_Common::FillMotionConstants(InternalConstantsBaba& OutConstants, const
 {
     // Like the depth aware shaders: 0.5 is the ReShade shader's Intensity 1.0, 1.0 its maximum 2.0
     OutConstants.Sharpness = InConstants.Sharpness * 2.0f;
-    OutConstants.EdgeResponse = Config::Instance()->BabaEdgeResponse.value_or_default();
+    OutConstants.EdgeResponse = std::clamp(Config::Instance()->BabaEdgeResponse.value_or_default(), -1.0f, 1.0f);
     OutConstants.Model = Config::Instance()->BabaModel.value_or_default();
     OutConstants.ViewMode = Config::Instance()->BabaDebugView.value_or_default();
 

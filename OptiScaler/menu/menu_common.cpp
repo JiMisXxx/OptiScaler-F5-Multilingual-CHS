@@ -7779,19 +7779,33 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
             ImGui::Spacing();
 
-            // Only means something while Neural Rendering runs after the upscaler
+            // Only means something while Neural Rendering runs after the upscaler, on D3D12
             if (config->DlssNrEnabled.value_or_default())
             {
+                const bool afterNrApi = State::Instance().api == API::DX12;
+
+                ImGui::BeginDisabled(!afterNrApi);
+
                 if (bool afterNr = config->SharpenAfterNr.value_or_default();
                     ImGui::Checkbox("Sharpen after Neural Rendering", &afterNr))
                     config->SharpenAfterNr = afterNr;
 
-                ShowHelpMarker("On: sharpens Neural Rendering's result\n"
+                ImGui::EndDisabled();
+
+                ShowHelpMarker("On: sharpens Neural Rendering's result,\n"
+                               "after the post Neural Rendering LUT and\n"
+                               "the magnifier too\n"
                                "Off (default): sharpens the upscaler's picture\n"
                                "before Neural Rendering, which may soften the\n"
                                "sharpening or make its halos stronger\n\n"
-                               "D3D12 games and Optical F5Low; D3D11 and\n"
-                               "Vulkan games keep sharpening before it");
+                               "D3D12 games and Optical F5Low only; D3D11 and\n"
+                               "Vulkan games keep sharpening before it.\n"
+                               "Does nothing with Finished Picture or Deferred\n"
+                               "DLSS, where Neural Rendering does not run at\n"
+                               "the upscaler, or with Run before Super Resolution");
+
+                if (!afterNrApi)
+                    ImGui::TextDisabled("D3D12 only: this game does not run D3D12");
             }
 
             if (bool overrideMotionSharpness = config->MotionSharpnessEnabled.value_or_default();
@@ -7805,13 +7819,6 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
             {
                 if (config->BabaDebugView.value_or_default() != 0)
                     ImGui::TextColored(StatusWarn(), "Neural (BaBa) debug view is on");
-
-                if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
-                    ImGui::Checkbox("MAS Debug", &overrideMSDebug))
-                    config->MotionSharpnessDebug = overrideMSDebug;
-
-                ShowHelpMarker("More red areas will have more sharpness applied\n"
-                               "Green areas will get reduced sharpness");
 
                 if (auto ch = ScopedCollapsingHeader("Neural (BaBa) Parameters"); ch.IsHeaderOpen())
                 {
@@ -7828,7 +7835,8 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                                    "Model B: brings out edges more");
 
                     float edgeResponse = config->BabaEdgeResponse.value_or_default();
-                    if (ImGui::SliderFloat("Edge Response", &edgeResponse, -1.0f, 1.0f, "%.2f"))
+                    if (ImGui::SliderFloat("Edge Response", &edgeResponse, -1.0f, 1.0f, "%.2f",
+                                           ImGuiSliderFlags_AlwaysClamp))
                         config->BabaEdgeResponse = edgeResponse;
 
                     ShowHelpMarker("How edges are treated\n\n"
@@ -7846,17 +7854,20 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                                    "Sharpening map: what gets added, plain grey is no change\n"
                                    "Network map: where the network wants to sharpen");
 
-                    if (bool clamp = config->DAClampOutput.value_or(false); ImGui::Checkbox("Clamp Output", &clamp))
+                    // Unset shows the default (off for Neural); a value equal to it is not kept in the ini
+                    constexpr bool babaClampDefault = false;
+                    if (bool clamp = config->DAClampOutput.value_or(babaClampDefault);
+                        ImGui::Checkbox("Clamp Output", &clamp))
                     {
-                        if (clamp)
-                            config->DAClampOutput = true;
-                        else
+                        if (clamp == babaClampDefault)
                             config->DAClampOutput.reset();
+                        else
+                            config->DAClampOutput = clamp;
                     }
 
-                    ShowHelpMarker("Clamps the final image to the [0, 1] range\n\n"
-                                   "Off when not set: games that report SDR can\n"
-                                   "still send colour above 1, which would be cut");
+                    ShowHelpMarker("On: clamps the final image to the [0, 1] range\n"
+                                   "Off (default when not set): games that report SDR\n"
+                                   "can still send colour above 1, which would be cut");
 
                     if (ImGui::Button("Reset Neural Values"))
                     {
@@ -7882,18 +7893,22 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ScopedIndent indent {};
                     ImGui::Spacing();
 
-                    if (bool clamp = config->DAClampOutput.value_or(false); ImGui::Checkbox("Clamp Output", &clamp))
+                    // Unset shows the default: on for an SDR picture, off for an HDR one (the upscaler's HDR flag)
+                    const bool daClampDefault = !currentFeature->IsHdr();
+                    if (bool clamp = config->DAClampOutput.value_or(daClampDefault);
+                        ImGui::Checkbox("Clamp Output", &clamp))
                     {
-                        if (clamp)
-                            config->DAClampOutput = true;
-                        else
+                        if (clamp == daClampDefault)
                             config->DAClampOutput.reset();
+                        else
+                            config->DAClampOutput = clamp;
                     }
 
-                    ShowHelpMarker("Clamps the final image to the [0, 1] range.\n\n"
+                    ShowHelpMarker("On: clamps the final image to the [0, 1] range.\n\n"
                                    "Prevents overshoot artifacts such as bright halos or negative colors.\n"
                                    "Recommended for LDR pipelines; optional for HDR depending on tone-mapping.\n\n"
-                                   "When not set OptiScaler controls it via upscalers HDR flag");
+                                   "When not set OptiScaler controls it via upscalers HDR flag\n"
+                                   "(on for SDR, off for HDR)");
 
                     if (currentFeature->DepthLinear())
                     {
