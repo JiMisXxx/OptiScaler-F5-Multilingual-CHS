@@ -1415,6 +1415,7 @@ void Config::ReadDlssNr()
     DlssNrNativeMotionProfile.set_from_config(
         readString("DlssNr", "NativeMotionProfile", true).transform(native::motion::ProfileFromIniText));
     DlssNrNativeMotionProfileCustom.set_from_config(readString("DlssNr", "NativeMotionProfileCustom"));
+    DlssNrNativeMotionFill.set_from_config(readBool("DlssNr", "NativeMotionFill"));
     DlssNrNativeMotion.set_from_config(readBool("DlssNr", "NativeMotion"));
     DlssNrNativeInput.set_from_config(readBool("DlssNr", "NativeInput"));
     DlssNrNativeUpscaler.set_from_config(readBool("DlssNr", "NativeUpscaler"));
@@ -1724,6 +1725,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
                  native::motion::ProfileIniText(c.DlssNrNativeMotionProfile.value_or_default()));
     out.SetValue("DlssNr", "NativeMotionProfileCustom",
                  c.DlssNrNativeMotionProfileCustom.value_for_config_or("").c_str());
+    out.SetValue("DlssNr", "NativeMotionFill", GetBoolValue(c.DlssNrNativeMotionFill.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeMotion", GetBoolValue(c.DlssNrNativeMotion.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeInput", GetBoolValue(c.DlssNrNativeInput.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeUpscaler",
@@ -2194,6 +2196,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("NativeDepthOffsetY", DlssNrNativeDepthOffsetY),
         NR_PROFILE_FIELD("NativeMotionProfile", DlssNrNativeMotionProfile),
         NR_PROFILE_FIELD("NativeMotionProfileCustom", DlssNrNativeMotionProfileCustom),
+        NR_PROFILE_FIELD("NativeMotionFill", DlssNrNativeMotionFill),
         NR_PROFILE_FIELD("NativeUpscalerPass", DlssNrNativeUpscalerPass),
         NR_PROFILE_FIELD("NativeLowLatencyBoost", DlssNrNativeLowLatencyBoost),
         NR_PROFILE_FIELD("NativeLowLatencyDxvkGameThread", DlssNrNativeLowLatencyDxvkGameThread),

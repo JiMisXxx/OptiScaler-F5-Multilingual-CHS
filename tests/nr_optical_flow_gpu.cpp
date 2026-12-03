@@ -677,6 +677,16 @@ int main(int argc, char** argv)
             tuning.perceptualLuma = value != 0.0f;
         else if (key == "white")
             tuning.hdrWhiteNits = value;
+        else if (key == "fill") // [DlssNr] NativeMotionFill: the validity check and fill, and off-screen sources
+            tuning.validityFill = tuning.offscreenModel = value != 0.0f;
+        else if (key == "vfill") // the validity check and fill alone
+            tuning.validityFill = value != 0.0f;
+        else if (key == "offscreen") // off-screen sources alone
+            tuning.offscreenModel = value != 0.0f;
+        else if (key == "vlevel")
+            tuning.validityLevel = (int) value;
+        else if (key == "fillreach")
+            tuning.fillReach = (int) value;
     }
     flow.Tuning() = tuning;
 

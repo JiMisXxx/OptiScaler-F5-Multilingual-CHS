@@ -137,6 +137,14 @@ class OpticalFlowDx12
     // motion it started from. Fitted only when the camera prior runs (see Settings::cameraPrior); otherwise it holds
     // an earlier frame's.
     ID3D12Resource* CameraModel() const { return _cameraFlow.resource; }
+    // Where the last Dispatch gave a pixel the camera model's vector because its source lay outside the last frame
+    // (Settings::offscreenModel): R8_UINT at the flow's size, 1 = take it from the next frame only (nothing in the last
+    // frame matches it), NON_PIXEL_SHADER_RESOURCE; null when the setting did not run. Nothing reads it yet: it is
+    // there for a frame generator.
+    ID3D12Resource* NextFrameOnly() const { return _nextOnlyRan ? _nextOnly.resource : nullptr; }
+    // The validity check's round-trip error of the last Dispatch's flow (R16_FLOAT at the flow's size, over 1 =
+    // distrusted, NON_PIXEL_SHADER_RESOURCE); null when the check did not run. For the tests.
+    ID3D12Resource* ValidityError() const { return _validityRan ? _fbError.resource : nullptr; }
     bool FlowValid() const { return _flowValid; }
     bool UsedDepth() const { return _usedDepth; } // the last Dispatch matched with depth
 
@@ -212,6 +220,35 @@ class OpticalFlowDx12
         bool lookWeights = true;
         float lookRange = 0.06f;   // 0.04 is best on edges (0.759 vs 0.746) but costs dark HDR grain past its gate
         float lookDistance = 8.0f; // 8 keeps the grain tally nearly whole (4: -0.02), 2 costs 0.06
+
+        // The validity check and fill. The check is a second match, from the previous frame into this one, seeded with
+        // the flow turned round (and the zero and whole-picture candidates); a vector whose forward-backward round trip
+        // does not come back to the pixel (error over validityTolerance full-resolution pixels, plus validitySlope of
+        // its own length) is not trusted (the standard forward-backward consistency check). The backward match runs on
+        // pyramid level validityLevel (0 the finest, half resolution; 1 a quarter, about half the cost of level 0)
+        // and searches validityRadius pixels of that level round its best seed. A distrusted vector is then replaced by
+        // the vector of the best trusted texel found by jump flooding over half-resolution texels, with jumps from
+        // fillReach down to 1. A candidate's cost is its distance plus fillLuma (per lookRange of brightness
+        // difference) plus fillDepth (per 10% of depth difference, with depth), all in half-resolution texels, so the
+        // fill does not cross an edge to reach a texel that looks or lies elsewhere. A filled vector votes in the
+        // smoothing at fillWeight of its source's.
+        // Measured on real game frames without depth: generated-frame edges +0.1..+0.3 dB at normal base frame rates,
+        // no clip worse; about 0.2 ms at 2560x1440 with offscreenModel (2026-12-03).
+        bool validityFill = true;
+        float validityTolerance = 1.0f;
+        float validitySlope = 0.1f;
+        int validityRadius = 1;
+        int validityLevel = 1;
+        int fillReach = 4;
+        float fillLuma = 4.0f;
+        float fillDepth = 8.0f;
+        float fillWeight = 0.5f;
+        // Off-screen sources: a pixel whose source under this frame's camera model (see cameraPrior, which must run)
+        // lies outside the last frame takes the model's vector (no match can find content that just came into the
+        // picture), and is marked in NextFrameOnly(). For these pixels only, a fit that its own gate refuses is still
+        // used when at least half of at least 8 cells agree with it. Measured on a fast camera pan at a 15 fps base:
+        // +0.69 dB on the generated frame's edges (2026-12-03).
+        bool offscreenModel = true;
     };
 
     Settings& Tuning() { return _settings; }
@@ -263,6 +300,11 @@ class OpticalFlowDx12
         float photoTolerance; // Match: see the shader's cbuffer
         float evidenceNoise;
         uint32_t padding[2];
+        uint32_t backward;                      // Match: the backward match of the validity check
+        float validityTolerance, validitySlope; // Validate
+        float fillLuma, fillDepth, fillWeight;  // FloodStep, FloodApply
+        uint32_t jumpStep, firstStep;           // FloodStep
+        uint32_t offscreenModel;                // Smooth: off-screen sources take the camera model's vector
     };
 
     bool CreateTexture(Tex& tex, uint32_t width, uint32_t height, DXGI_FORMAT format, const wchar_t* name);
@@ -271,6 +313,8 @@ class OpticalFlowDx12
     void Transition(ID3D12GraphicsCommandList* list, Tex& tex, D3D12_RESOURCE_STATES state);
     void StampBegin(ID3D12GraphicsCommandList* list);
     void StampEnd(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, const char* name = nullptr);
+    bool EnsureValidityTextures(int backLevel);
+    const char* _passName = nullptr; // names the next Pass in the timing (passes that share a pipeline)
     void Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* src0, DXGI_FORMAT format0,
               ID3D12Resource* src1, DXGI_FORMAT format1, ID3D12Resource* src2, DXGI_FORMAT format2, Tex& dst,
               DXGI_FORMAT dstFormat, const Constants& constants, ID3D12Resource* src3 = nullptr,
@@ -297,6 +341,9 @@ class OpticalFlowDx12
     ID3D12PipelineState* _visualise = nullptr;
     ID3D12PipelineState* _global = nullptr;
     ID3D12PipelineState* _cameraModel = nullptr;
+    ID3D12PipelineState* _validate = nullptr;
+    ID3D12PipelineState* _floodStep = nullptr;
+    ID3D12PipelineState* _floodApply = nullptr;
 
     // The descriptors last written in each heap slot. A slot is rewritten only when what it shows changed, and only
     // views of our own textures are kept: the game's colour and depth are written every pass (a pointer the game
@@ -320,6 +367,18 @@ class OpticalFlowDx12
     Tex _cameraFlow; // see CameraModel()
     Tex _globalFlow; // 1x1: the whole picture's motion in full-resolution pixels, z = 1 when there was enough to say
     Tex _flow;
+    // Made on the first frame the validity check runs and kept until a size change (turning it off frees nothing a
+    // list in flight may still read): the backward match at its level, the round-trip error as a share of what is
+    // allowed (R16_FLOAT, over 1 = distrusted), the two flood textures (the packed position of each texel's best
+    // trusted texel) and the filled flow. One backward texture per level used (another validityLevel makes its own, so
+    // none is freed while a list may read it).
+    Tex _flowBack[kLevels];
+    Tex _fbError;
+    Tex _seed[2];
+    Tex _flowFilled;
+    bool _validityRan = false;
+    Tex _nextOnly; // see NextFrameOnly(), made on first use and kept until a size change
+    bool _nextOnlyRan = false;
     Tex _preview;      // the debug views at the flow's size, made on first use
     Tex _depthPreview; // the depth view, at the picture's size, made on first use
     Tex* _previewShown = nullptr;

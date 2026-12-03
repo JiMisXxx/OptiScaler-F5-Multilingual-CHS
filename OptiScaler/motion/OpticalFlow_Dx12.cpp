@@ -13,14 +13,18 @@ namespace
 
 constexpr uint32_t kDescriptorsPerPass = 10; // eight SRVs and two UAVs
 // luma, the downsampling, a match per level, median, camera model, smoothing, global, visualise; and 2 to spare (the
-// scene-cut pair counted here has its own heap, in SceneCut_Dx12)
+// scene-cut pair counted here has its own heap, in SceneCut_Dx12); and the validity check's: the backward match, the
+// round-trip check, up to kMaxFloodSteps flood steps and the fill
+constexpr int kMaxFillReach = 16; // jumps of 16, 8, 4, 2, 1
+constexpr uint32_t kMaxFloodSteps = 5;
 constexpr uint32_t kPassesPerFrame =
-    1 + 2 + (OpticalFlowDx12::kLevels - 1) + OpticalFlowDx12::kLevels + 1 + 1 + 1 + 1 + 1;
+    1 + 2 + (OpticalFlowDx12::kLevels - 1) + OpticalFlowDx12::kLevels + 1 + 1 + 1 + 1 + 1 + 2 + kMaxFloodSteps + 1;
 constexpr uint32_t kFramesInFlight = 8;
 constexpr DXGI_FORMAT kLumaFormat = DXGI_FORMAT_R32_FLOAT;
 constexpr DXGI_FORMAT kFlowFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; // typed UAV stores of this are required of every device
 constexpr DXGI_FORMAT kStateFormat = DXGI_FORMAT_R32_UINT; // typed atomics on this are required of every device
 constexpr DXGI_FORMAT kAgeFormat = DXGI_FORMAT_R8_UINT;    // the still age: typed UAV stores of this are required too
+constexpr DXGI_FORMAT kFbFormat = DXGI_FORMAT_R16_FLOAT;   // the round-trip error share: typed UAV stores required too
 
 // The shaders are compiled ahead of time (motion/OpticalFlow_Hlsl.h -> native/F5LowShaderBytecode.h): a compile here
 // ran on the present thread when Optical F5Low started. `lumaMode` is LUMA_MODE's value for a Luma variant.
@@ -42,7 +46,7 @@ OpticalFlowDx12::~OpticalFlowDx12()
     ReleaseTextures();
 
     for (ID3D12PipelineState** pso : { &_luma, &_lumaSdr, &_lumaScRgb, &_lumaPq, &_down, &_match, &_median, &_smooth,
-                                       &_visualise, &_global, &_cameraModel })
+                                       &_visualise, &_global, &_cameraModel, &_validate, &_floodStep, &_floodApply })
         if (*pso != nullptr)
             (*pso)->Release();
 
@@ -130,7 +134,8 @@ bool OpticalFlowDx12::Init(ID3D12Device* device)
     for (const Entry& entry :
          { Entry { "Luma", &_luma }, Entry { "Down", &_down }, Entry { "Match", &_match }, Entry { "Median", &_median },
            Entry { "Smooth", &_smooth }, Entry { "Visualise", &_visualise }, Entry { "Global", &_global },
-           Entry { "CameraModel", &_cameraModel } })
+           Entry { "CameraModel", &_cameraModel }, Entry { "Validate", &_validate }, Entry { "FloodStep", &_floodStep },
+           Entry { "FloodApply", &_floodApply } })
     {
         // The debug views are their own source (FlowDebug_Hlsl.h), with their own constants, on the same root
         // signature.
@@ -259,6 +264,15 @@ void OpticalFlowDx12::ReleaseTextures()
     release(_globalFlow);
     release(_cameraFlow);
     release(_flow);
+    for (Tex& back : _flowBack)
+        release(back);
+    release(_fbError);
+    release(_seed[0]);
+    release(_seed[1]);
+    release(_flowFilled);
+    _validityRan = false;
+    release(_nextOnly);
+    _nextOnlyRan = false;
     release(_preview);
     release(_depthPreview);
     _previewShown = nullptr;
@@ -309,6 +323,23 @@ bool OpticalFlowDx12::EnsureSize(uint32_t width, uint32_t height)
            CreateTexture(_globalFlow, 1, 1, kFlowFormat, L"OpticalFlow_Global") &&
            CreateTexture(_cameraFlow, 4, 1, kFlowFormat, L"OpticalFlow_CameraModel") &&
            CreateTexture(_flow, (width + 1) / 2, (height + 1) / 2, kFlowFormat, L"OpticalFlow_Flow");
+}
+
+// The validity check's textures, made on the first frame it runs (nothing is spent while it is off), the backward
+// match's at the size of its pyramid level. False when one cannot be made (the check then does not run).
+bool OpticalFlowDx12::EnsureValidityTextures(int backLevel)
+{
+    const uint32_t w = _flow.width, h = _flow.height;
+    Tex& back = _flowBack[backLevel];
+
+    return (back.resource != nullptr ||
+            CreateTexture(back, _levelFlow[0][backLevel].width, _levelFlow[0][backLevel].height, kFlowFormat,
+                          L"OpticalFlow_FlowBack")) &&
+           (_fbError.resource != nullptr || CreateTexture(_fbError, w, h, kFbFormat, L"OpticalFlow_FbError")) &&
+           (_seed[0].resource != nullptr || CreateTexture(_seed[0], w, h, kStateFormat, L"OpticalFlow_Seed0")) &&
+           (_seed[1].resource != nullptr || CreateTexture(_seed[1], w, h, kStateFormat, L"OpticalFlow_Seed1")) &&
+           (_flowFilled.resource != nullptr ||
+            CreateTexture(_flowFilled, w, h, kFlowFormat, L"OpticalFlow_FlowFilled"));
 }
 
 void OpticalFlowDx12::Transition(ID3D12GraphicsCommandList* list, Tex& tex, D3D12_RESOURCE_STATES state)
@@ -410,7 +441,7 @@ void OpticalFlowDx12::Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState*
     // Anything that reads it next reads it as a texture.
     Transition(list, dst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-    StampEnd(list, pso);
+    StampEnd(list, pso, _passName);
 }
 
 // The test's timing: a timestamp before the first pass of a frame, then one after each (the barrier at the end of a
@@ -513,6 +544,7 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
     const D3D12_RESOURCE_DESC depthDesc = depthMatching ? depth->GetDesc() : D3D12_RESOURCE_DESC {};
 
     bool wroteAge = false; // the finest match wrote this frame's ages
+    Constants finest {};   // the finest level's constants, which the backward match starts from
 
     if (_havePrevious)
     {
@@ -563,6 +595,9 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
             // The finest level reads the last frame's ages and writes this frame's (no pass of its own).
             const bool keepAge = constants.stillFrames != 0;
 
+            if (level == 0)
+                finest = constants;
+
             if (keepAge)
             {
                 _passAgeIn = _age[1 - _current].resource;
@@ -584,12 +619,103 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
             }
         }
 
+        // The validity check (see Settings::validityFill): the same match run the other way on one level, from the
+        // previous frame into this one, seeded with the flow just found turned round. It needs no depth: the windows
+        // are the previous frame's, which this frame's depth does not describe.
+        const int backLevel = std::clamp(_settings.validityLevel, 0, kLevels - 1);
+        const bool validity = _settings.validityFill && EnsureValidityTextures(backLevel);
+        _validityRan = validity;
+
+        if (validity)
+        {
+            Constants back = finest;
+            back.sizeX = current[backLevel].width;
+            back.sizeY = current[backLevel].height;
+            back.scale = 1.0f / (float) (2 << backLevel);
+            back.lookWeights = backLevel == 0 ? finest.lookWeights : 0; // the brightness weights are the finest's only
+            back.backward = 1;
+            back.radius = std::clamp(_settings.validityRadius, 0, 2);
+            back.hasPrediction = 0;
+            back.hasHistory = 1; // the forward flow, in the History slot, is where the seeds come from
+            back.depthMatching = 0;
+            back.depthX = back.depthY = 1;
+            back.stillFrames = 0;
+            back.hasAge = 0;
+            back.zeroMargin = 0.0f;
+            _passName = "back_match";
+            Pass(list, _match, previous[backLevel].resource, kLumaFormat, current[backLevel].resource, kLumaFormat,
+                 nullptr, DXGI_FORMAT_UNKNOWN, _flowBack[backLevel], kFlowFormat, back, levelNow[backLevel].resource,
+                 kFlowFormat, nullptr, DXGI_FORMAT_UNKNOWN, _globalReady ? _globalFlow.resource : nullptr, kFlowFormat,
+                 _sceneCutRan ? _sceneCut.Flag() : nullptr, kStateFormat);
+            _passName = nullptr;
+        }
+
         constants = Constants {};
         constants.sizeX = _flow.width;
         constants.sizeY = _flow.height;
         constants.scale = 2.0f; // the half-resolution level's pixels to full-resolution ones
         Pass(list, _median, levelNow[0].resource, kFlowFormat, nullptr, DXGI_FORMAT_UNKNOWN, nullptr,
              DXGI_FORMAT_UNKNOWN, _flowMedian, kFlowFormat, constants);
+
+        if (validity)
+        {
+            // How far each vector's round trip is from home, as a share of what is allowed.
+            constants = Constants {};
+            constants.sizeX = _flow.width;
+            constants.sizeY = _flow.height;
+            constants.validityTolerance = (std::max) (_settings.validityTolerance, 0.05f);
+            constants.validitySlope = (std::max) (_settings.validitySlope, 0.0f);
+            constants.scale = (float) (2 << backLevel); // the backward match's pixels to full-resolution ones
+            constants.hasAge = wroteAge ? 1 : 0;
+            constants.stillFrames = (uint32_t) std::clamp(_settings.stillFrames, 0, 255);
+            _passAgeIn = wroteAge ? _age[_current].resource : nullptr;
+            _passName = "validate";
+            Pass(list, _validate, _flowMedian.resource, kFlowFormat, nullptr, DXGI_FORMAT_UNKNOWN,
+                 _flowBack[backLevel].resource, kFlowFormat, _fbError, kFbFormat, constants);
+            _passAgeIn = nullptr;
+
+            // Jump flooding: each texel keeps the best trusted texel its neighbours at the jump distance know of, the
+            // jump halving from step to step. The first step reads the trusted texels from the error itself.
+            int jump = 1;
+            while (jump * 2 <= std::clamp(_settings.fillReach, 1, kMaxFillReach))
+                jump *= 2;
+
+            int target = 0;
+            bool first = true;
+
+            for (; jump >= 1; jump /= 2, first = false, target = 1 - target)
+            {
+                constants = Constants {};
+                constants.sizeX = _flow.width;
+                constants.sizeY = _flow.height;
+                constants.depthMatching = depthMatching ? 1 : 0;
+                constants.depthX = depthMatching ? (uint32_t) depthDesc.Width : 1;
+                constants.depthY = depthMatching ? depthDesc.Height : 1;
+                constants.reversed = depthReversed ? 1 : 0;
+                constants.lookRange = (std::max) (_settings.lookRange, 1e-4f);
+                constants.fillLuma = std::clamp(_settings.fillLuma, 0.0f, 64.0f);
+                constants.fillDepth = std::clamp(_settings.fillDepth, 0.0f, 64.0f);
+                constants.jumpStep = (uint32_t) jump;
+                constants.firstStep = first ? 1 : 0;
+                _passName = "flood";
+                Pass(list, _floodStep, _fbError.resource, kFbFormat, current[0].resource, kLumaFormat,
+                     first ? nullptr : _seed[1 - target].resource, kStateFormat, _seed[target], kStateFormat, constants,
+                     nullptr, DXGI_FORMAT_UNKNOWN, depthMatching ? depth : nullptr, depthFormat, nullptr,
+                     DXGI_FORMAT_UNKNOWN, _fbError.resource, kFbFormat);
+            }
+
+            // After the loop `target` is the one not written last.
+            constants = Constants {};
+            constants.sizeX = _flow.width;
+            constants.sizeY = _flow.height;
+            constants.fillWeight = std::clamp(_settings.fillWeight, 0.0f, 1.0f);
+            _passName = "fill";
+            Pass(list, _floodApply, _flowMedian.resource, kFlowFormat, current[0].resource, kLumaFormat,
+                 _seed[1 - target].resource, kStateFormat, _flowFilled, kFlowFormat, constants, nullptr,
+                 DXGI_FORMAT_UNKNOWN, nullptr, DXGI_FORMAT_UNKNOWN, nullptr, DXGI_FORMAT_UNKNOWN, _fbError.resource,
+                 kFbFormat);
+            _passName = nullptr;
+        }
 
         // The camera model: an affine fit of this frame's median flow, which the smoothing then offers to the pixels
         // whose own match is weak (see Settings::cameraPrior).
@@ -634,11 +760,31 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
         constants.hasAge = wroteAge ? 1 : 0;
         constants.hasHistory = (history && _settings.useHistory) ? 1 : 0;
         _passAgeIn = wroteAge ? _age[_current].resource : nullptr;
-        Pass(list, _smooth, _flowMedian.resource, kFlowFormat, current[0].resource, kLumaFormat, previous[0].resource,
-             kLumaFormat, _flow, kFlowFormat, constants,
+
+        // Off-screen sources take the camera model's vector; the mark goes to its own texture through the second UAV.
+        _nextOnlyRan = _settings.offscreenModel && cameraModel &&
+                       (_nextOnly.resource != nullptr ||
+                        CreateTexture(_nextOnly, _flow.width, _flow.height, kAgeFormat, L"OpticalFlow_NextFrameOnly"));
+        constants.offscreenModel = _nextOnlyRan ? 1 : 0;
+
+        if (_nextOnlyRan)
+        {
+            _passAgeOut = _nextOnly.resource;
+            Transition(list, _nextOnly, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+
+        // With the validity check the smoothing starts from the filled flow.
+        Pass(list, _smooth, validity ? _flowFilled.resource : _flowMedian.resource, kFlowFormat, current[0].resource,
+             kLumaFormat, previous[0].resource, kLumaFormat, _flow, kFlowFormat, constants,
              (history && _settings.useHistory) ? levelBefore[0].resource : nullptr, kFlowFormat,
              depthMatching ? depth : nullptr, depthFormat, cameraModel ? _cameraFlow.resource : nullptr, kFlowFormat);
         _passAgeIn = nullptr;
+
+        if (_nextOnlyRan)
+        {
+            Transition(list, _nextOnly, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            _passAgeOut = nullptr;
+        }
 
         if (_settings.globalCandidate)
         {
@@ -682,7 +828,8 @@ bool OpticalFlowDx12::Visualise(ID3D12GraphicsCommandList* list, const PreviewIn
     if ((!_flowValid && view != 1) || _flow.resource == nullptr || list == nullptr || _visualise == nullptr)
         return false;
 
-    // The FlowDebug cbuffer (FlowDebug_Hlsl.h), passed through the flow's 32 root constants: eight rows of four.
+    // The FlowDebug cbuffer (FlowDebug_Hlsl.h), passed through the flow's root constants: eight rows of four, the rest
+    // padding.
     struct ViewConstants
     {
         uint32_t sizeX, sizeY, frameX, frameY;
@@ -693,7 +840,7 @@ bool OpticalFlowDx12::Visualise(ID3D12GraphicsCommandList* list, const PreviewIn
         uint32_t depthLinearize;
         float depthScale[2], depthOffset[2];
         float depthMultiplier, depthFarPlane;
-        uint32_t padding[6];
+        uint32_t padding[15];
     };
     static_assert(sizeof(ViewConstants) == sizeof(Constants), "the views use the flow's root constants");
 
