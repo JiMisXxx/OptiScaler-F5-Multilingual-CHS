@@ -1596,6 +1596,11 @@ int main(int argc, char** argv)
                100.0 * share[plain], 100.0 * (share[3] - share[plain]), 100.0 * (share[4] - share[plain]),
                100.0 * (share[6] - share[plain]), badPass ? "ok" : "FAIL");
 
+        // Not a gate: a wrong depth skips the fill too, so against the shipped settings without depth it can lose.
+        if (tuning.validityFill)
+            printf("  known miss: a wrong depth skips the fill (no depth as set %5.1f%%, wrong depth %5.1f%%: %+5.1f)\n",
+                   100.0 * share[8], 100.0 * share[6], 100.0 * (share[6] - share[8]));
+
         // The fill's own gain where the background moves: the settings without depth no worse than the same without it.
         if (tuning.validityFill && (e.backgroundDx != 0.0f || e.backgroundDy != 0.0f))
         {

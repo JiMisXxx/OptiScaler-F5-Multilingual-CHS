@@ -1,10 +1,12 @@
 // GPU test for the flow's motion fill (OpticalFlowDx12::Settings::validityFill and offscreenModel, [DlssNr]
 // NativeMotionFill), no game: synthetic pictures with known motion.
 //   - a fast pan: the strip that came into the picture this frame takes the camera model's vector and is marked
-//     next-frame-only (NextFrameOnly()); nothing inside the picture is marked;
+//     next-frame-only (NextFrameOnly()); nothing inside the picture is marked; a still HUD at the leading edge stays
+//     still and is not marked (its still age says it is not new content);
 //   - a textured disc moving over a slowly panning background, without depth: the forward-backward check distrusts
-//     vectors round the disc's outline and the fill replaces them, so the flow there is no worse than without; with
-//     depth the check and fill do not run (only the off-screen part does);
+//     vectors round the disc's outline and the fill replaces them; the uncovered strip gets better, the outline band
+//     may cost up to 0.05 px of mean error (it costs about 0.04); with depth the check and fill do not run (only the
+//     off-screen part does);
 //   - "dump=<file>": the flow of every frame of every scene, with the fill off, written raw. Built against an older tree
 //     with /DFLOW_FILL_REFERENCE (the test then touches no new setting), the two files must be the same bytes: off is
 //     bit-identical to the flow before the fill existed;
@@ -88,6 +90,13 @@ struct Scene
     float backX, backY;
     float discRadius = 0.0f, discX = 0.0f, discY = 0.0f;
     bool depth = false;
+    // A still HUD panel at the left edge (x < 64, y 200..328), textured in screen space, over the panning picture
+    bool hud = false;
+    int frames = kFrames; // the last pair is scored; a HUD needs the still age to count past stillFrames first
+
+    static bool InHud(float x, float y) { return x < 64.0f && y >= 200.0f && y < 328.0f; }
+    // Its inside, away from its border (where the flow blends it with the picture)
+    static bool InHudInside(float x, float y) { return x >= 4.0f && x < 60.0f && y >= 208.0f && y < 320.0f; }
 
     float DiscCentreX(int frame) const { return 0.35f * gWidth + discX * frame; }
     float DiscCentreY(int frame) const { return 0.5f * gHeight + discY * frame; }
@@ -235,9 +244,11 @@ struct Gpu
                       {
                           const float fx = x + 0.5f, fy = y + 0.5f;
                           const bool disc = s.InDisc(fx, fy, frame);
+                          const bool hud = s.hud && Scene::InHud(fx, fy);
                           for (int c = 0; c < 3; ++c)
                           {
-                              const float v = disc ? 0.15f + 0.8f * Texture(fx - s.DiscCentreX(frame) + 5000.0f,
+                              const float v = hud    ? 0.2f + 0.6f * Texture(fx, fy, c, 77)
+                                              : disc ? 0.15f + 0.8f * Texture(fx - s.DiscCentreX(frame) + 5000.0f,
                                                                             fy - s.DiscCentreY(frame) + 5000.0f, c, 300)
                                                    : Texture(fx - s.backX * frame, fy - s.backY * frame, c, 11);
                               px[c] = (uint8_t) std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f);
@@ -311,7 +322,7 @@ void SetFill(OpticalFlowDx12& flow, bool on)
 template <class Each> bool Run(Gpu& gpu, OpticalFlowDx12& flow, const Scene& s, Each&& each)
 {
     flow.Reset();
-    for (int frame = 0; frame < kFrames; ++frame)
+    for (int frame = 0; frame < s.frames; ++frame)
     {
         auto picture = gpu.Picture(s, frame);
         auto depth = s.depth ? gpu.Depth(s, frame) : ComPtr<ID3D12Resource>();
@@ -348,6 +359,9 @@ const Scene kScenes[] = {
     { "disc", 3.0f, 0.0f, 90.0f, 14.0f, 0.0f },
     { "disc_depth", 3.0f, 0.0f, 90.0f, 14.0f, 0.0f, true },
 };
+
+// The pan with a still HUD at its leading edge: the HUD stays still and is not marked (its still age says so).
+const Scene kHudPan { "pan_hud", 24.0f, 0.0f, 0.0f, 0.0f, 0.0f, false, true, 14 };
 
 int Dump(Gpu& gpu, OpticalFlowDx12& flow, const char* path)
 {
@@ -397,6 +411,9 @@ void PanChecks(Gpu& gpu, OpticalFlowDx12& flow, const Scene& s)
         return x < -margin || y < -margin || x > gWidth + margin || y > gHeight + margin;
     };
 
+    size_t hudCount[2] = {}, hudStill[2] = {}, hudMarked[2] = {};
+    double hudError[2] = {};
+
     for (int on = 0; on <= 1; ++on)
     {
         SetFill(flow, on != 0);
@@ -405,7 +422,7 @@ void PanChecks(Gpu& gpu, OpticalFlowDx12& flow, const Scene& s)
         Run(gpu, flow, s,
             [&](int frame)
             {
-                if (frame != kFrames - 1)
+                if (frame != s.frames - 1)
                     return;
                 xy = FlowXY(gpu, flow);
                 if (flow.NextFrameOnly() != nullptr)
@@ -419,7 +436,20 @@ void PanChecks(Gpu& gpu, OpticalFlowDx12& flow, const Scene& s)
             for (uint32_t i = 0; i < fw; ++i)
             {
                 const size_t t = (size_t) j * fw + i;
-                if (entered(i, j, 2.0f))
+                const float px = 2.0f * i + 1.0f, py = 2.0f * j + 1.0f;
+                if (s.hud && (Scene::InHud(px - 8.0f, py) || Scene::InHud(px, py - 8.0f) || Scene::InHud(px, py + 8.0f)))
+                {
+                    // The HUD and a band round it: scored on their own below
+                    if (Scene::InHudInside(px, py))
+                    {
+                        const float e = std::hypot(xy[t * 2], xy[t * 2 + 1]);
+                        ++hudCount[on];
+                        hudStill[on] += e <= 1.0f;
+                        hudError[on] += e;
+                        hudMarked[on] += !mark.empty() && mark[t] != 0;
+                    }
+                }
+                else if (entered(i, j, 2.0f))
                 {
                     const float e = std::hypot(xy[t * 2] + s.backX, xy[t * 2 + 1] + s.backY);
                     ++strip;
@@ -449,6 +479,18 @@ void PanChecks(Gpu& gpu, OpticalFlowDx12& flow, const Scene& s)
         }
         else
             Check("off: no mark", flow.NextFrameOnly() == nullptr && flow.ValidityError() == nullptr);
+    }
+
+    if (s.hud)
+    {
+        for (int on = 0; on <= 1; ++on)
+            printf("  fill %s: HUD inside %zu texels, %.1f%% within 1 px of still, mean |v| %.2f px, %zu marked\n",
+                   on ? "on " : "off", hudCount[on], 100.0 * hudStill[on] / std::max<size_t>(hudCount[on], 1),
+                   hudError[on] / std::max<size_t>(hudCount[on], 1), hudMarked[on]);
+        const double still0 = (double) hudStill[0] / std::max<size_t>(hudCount[0], 1),
+                     still1 = (double) hudStill[1] / std::max<size_t>(hudCount[1], 1);
+        Check("on: the still HUD stays still (within 0.5 points of off)", hudCount[1] > 0 && still1 >= still0 - 0.005);
+        Check("on: no HUD texel marked next-frame-only", hudMarked[1] == 0);
     }
 }
 
@@ -702,6 +744,7 @@ int main(int argc, char** argv)
     {
         PanChecks(gpu, flow, kScenes[0]);
         PanChecks(gpu, flow, kScenes[1]);
+        PanChecks(gpu, flow, kHudPan);
         DiscChecks(gpu, flow, kScenes[2]);
         DiscChecks(gpu, flow, kScenes[3]);
     }

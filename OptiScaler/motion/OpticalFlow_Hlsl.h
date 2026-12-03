@@ -49,7 +49,6 @@ cbuffer P : register(b0)
     float validityTolerance; // Validate: the round trip may miss by this many full-resolution pixels ...
     float validitySlope;     // ... and this share of the vector's own length more
     float fillLuma;          // FloodStep: cost of a candidate per lookRange of brightness difference, in texels
-    float fillDepth;         // FloodStep: cost per 10% of depth difference, in texels
     float fillWeight;        // FloodApply: how much of its source's confidence and support a filled vector keeps
     uint jumpStep;           // FloodStep: the jump distance, in texels
     uint firstStep;          // FloodStep: the first step, which reads the trusted texels from FbRatio
@@ -936,8 +935,8 @@ void Validate(uint3 id : SV_DispatchThreadID)
 }
 
 // Jump flooding with a cost that is not just the distance: each texel keeps the best trusted texel that its neighbours
-// at the jump distance know of, where best is the nearest, a little less when its brightness or its depth differs (so
-// a candidate across an edge is dearer than a farther one on this texel's own surface). A trusted texel is its own
+// at the jump distance know of, where best is the nearest, a little less when its brightness differs (so a candidate
+// across an edge is dearer than a farther one that looks like this texel). It runs only on frames without depth. A trusted texel is its own
 // best. The jump halves from step to step; the first step reads which texels are trusted from FbRatio.
 static const uint kNoSeed = 0xFFFFFFFFu;
 
@@ -963,7 +962,6 @@ void FloodStep(uint3 id : SV_DispatchThreadID)
     }
 
     const float lumaHere = GuideLuma.Load(int3(p, 0));
-    const float zHere = depthMatching != 0 ? Distance((float2(p) + 0.5) / float2(size)) : 0.0;
     uint best = kNoSeed;
     float bestCost = 1e30;
 
@@ -984,12 +982,6 @@ void FloodStep(uint3 id : SV_DispatchThreadID)
             const int2 sp = int2(s & 0xFFFFu, s >> 16);
             float cost = length(float2(p - sp)) +
                          fillLuma * abs(lumaHere - GuideLuma.Load(int3(sp, 0))) / max(lookRange, 1e-4);
-
-            if (depthMatching != 0)
-            {
-                const float zThere = Distance((float2(sp) + 0.5) / float2(size));
-                cost += fillDepth * 10.0 * abs(zHere - zThere) / max(min(zHere, zThere), 1e-6);
-            }
 
             if (cost < bestCost)
             {
@@ -1203,7 +1195,10 @@ void Smooth(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 loca
     // motion), and a frame generator can take it from the next frame only.
     if(offscreenModel!=0u) {
         uint nextOnly=0u;
-        if(hasGlobal==2u) {
+        // A still HUD at the edge is not new content: where the still age (this frame's, t7) has counted stillFrames,
+        // the pixel keeps its own (no) motion and is not marked.
+        bool stillHere=hasAge!=0u && stillFrames!=0u && LastAge.Load(int3(id.xy,0))>=stillFrames;
+        if(hasGlobal==2u && !stillHere) {
             float4 ox=GlobalFlow.Load(int3(0,0,0)),oy=GlobalFlow.Load(int3(1,0,0)),fit=GlobalFlow.Load(int3(2,0,0));
             // Where nothing can be matched any fit that most of its cells agree with beats a guess: the model the
             // smoothing trusts, or one held by fewer cells (8, agreement at least half; the fit's own gate wants 24).

@@ -82,6 +82,8 @@ class OpticalFlowDx12
         _globalReady = false;
         _sceneCut.Reset();
         _ageValid = false;
+        _validityRan = false;
+        _nextOnlyRan = false;
     }
 
     // How the debug views draw (see motion/FlowDebug_Hlsl.h); the menu changes these, the estimator never reads them.
@@ -229,12 +231,14 @@ class OpticalFlowDx12
         // finest, half resolution; 1 a quarter, about a quarter of level 0's cost) and searches validityRadius pixels
         // of that level round its best seed. A distrusted vector is then replaced by the vector of the best trusted
         // texel found by jump flooding over half-resolution texels, with jumps from fillReach down to 1. A candidate's
-        // cost is its distance plus fillLuma (per lookRange of brightness difference) plus fillDepth (per 10% of depth
-        // difference, with depth), all in half-resolution texels, so the fill does not cross an edge to reach a texel
-        // that looks or lies elsewhere. A filled vector votes in the smoothing at fillWeight of its source's. Measured
-        // on real game frames without depth: generated-frame edges +0.1..+0.3 dB at normal base frame rates, no clip
-        // worse; about 0.2 ms at 2560x1440 with offscreenModel (2026-12-03). With depth it cost the flow test's fast
-        // square its edges, so it does not run there (user decision, 2026-12-03).
+        // cost is its distance plus fillLuma (per lookRange of brightness difference), in half-resolution texels, so
+        // the fill does not cross an edge to reach a texel that looks elsewhere. A filled vector votes in the smoothing
+        // at fillWeight of its source's. Measured on real game frames without depth: generated-frame edges +0.1..+0.3
+        // dB at normal base frame rates, no clip worse; about 0.2 ms at 2560x1440 with offscreenModel (2026-12-03).
+        // With depth it cost the flow test's fast square its edges, so it does not run there (user decision,
+        // 2026-12-03). Known miss: a wrong depth (one whose edges are not the picture's) skips the fill too, so it
+        // gives worse motion than no depth with the fill (flow test, panning background: 67.2% within a pixel against
+        // 75.0%).
         bool validityFill = true;
         float validityTolerance = 1.0f;
         float validitySlope = 0.1f;
@@ -242,7 +246,6 @@ class OpticalFlowDx12
         int validityLevel = 1;
         int fillReach = 4;
         float fillLuma = 4.0f;
-        float fillDepth = 8.0f;
         float fillWeight = 0.5f;
         // Off-screen sources: a pixel whose source under this frame's camera model (see cameraPrior, which must run)
         // lies outside the last frame takes the model's vector (no match can find content that just came into the
@@ -254,6 +257,14 @@ class OpticalFlowDx12
 
     Settings& Tuning() { return _settings; }
     const std::string& Error() const { return _error; }
+    // A note for the log, once, when a part of the estimate could not start (a texture it needs could not be made);
+    // empty otherwise. Taking it clears it.
+    std::string TakeWarning()
+    {
+        std::string warning;
+        warning.swap(_warning);
+        return warning;
+    }
 
     // Timing, for the GPU test: with a timestamp query heap given, every pass records a timestamp after itself. The
     // owner resolves the first TimestampCount() entries (the one before the first pass included) and clears the count
@@ -303,7 +314,7 @@ class OpticalFlowDx12
         uint32_t padding[2];
         uint32_t backward;                      // Match: the backward match of the validity check
         float validityTolerance, validitySlope; // Validate
-        float fillLuma, fillDepth, fillWeight;  // FloodStep, FloodApply
+        float fillLuma, fillWeight;             // FloodStep, FloodApply
         uint32_t jumpStep, firstStep;           // FloodStep
         uint32_t offscreenModel;                // Smooth: off-screen sources take the camera model's vector
     };
@@ -315,6 +326,11 @@ class OpticalFlowDx12
     void StampBegin(ID3D12GraphicsCommandList* list);
     void StampEnd(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, const char* name = nullptr);
     bool EnsureValidityTextures(int backLevel);
+    void Warn(const char* what, HRESULT result);
+    HRESULT _lastCreate = S_OK;   // the last CreateTexture's result, for the note
+    bool _validityFailed = false; // the check's textures could not be made: not tried again until a size change
+    bool _nextOnlyFailed = false; // the same for the next-frame-only mark
+    std::string _warning;
     const char* _passName = nullptr; // names the next Pass in the timing (passes that share a pipeline)
     void Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* src0, DXGI_FORMAT format0,
               ID3D12Resource* src1, DXGI_FORMAT format1, ID3D12Resource* src2, DXGI_FORMAT format2, Tex& dst,

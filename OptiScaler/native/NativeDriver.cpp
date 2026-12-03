@@ -330,6 +330,9 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
 
     FrameOutput output;
     const auto result = _producer->Run(source.Queue(), input, options, apply, output);
+
+    if (const std::string warning = _producer->Flow()->TakeWarning(); !warning.empty())
+        LOG_WARN("{}: {}", _tag, warning);
     source.Return(input, output);
 
     // The flow for this present's Finished Picture pass, which runs after this list on the same queue and takes it
@@ -772,8 +775,19 @@ void NativeDriver::DrawFlowTuning()
     }
 
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", "What just came into view takes the camera's motion. In games without depth, motion "
-                                "that fails a two-way check is also replaced (about 0.2 ms).");
+    {
+        // The off-screen part needs the camera model, which these flow settings can switch off (see
+        // OpticalFlowDx12::Settings::cameraPrior)
+        const bool noCameraModel =
+            _producer && (!_producer->Flow()->Tuning().cameraPrior || !_producer->Flow()->Tuning().globalCandidate ||
+                          _producer->Flow()->Tuning().smoothRadius <= 0);
+        ImGui::SetTooltip("%s%s",
+                          "What just came into view takes the camera's motion. In games without depth, motion "
+                          "that fails a two-way check is also replaced (about 0.2 ms).",
+                          noCameraModel ? "\nThe camera part needs the camera model, which is off with these Flow "
+                                          "tuning settings: not running now."
+                                        : "");
+    }
 
     // The depth finder's size and the alignment: for a game whose depth is not found, or does not line up.
     if (ImGui::TreeNode("Depth selection and alignment##nativedepthalign"))

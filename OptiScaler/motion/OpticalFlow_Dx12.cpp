@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace
@@ -230,9 +231,14 @@ bool OpticalFlowDx12::CreateTexture(Tex& tex, uint32_t width, uint32_t height, D
 
     tex.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    if (FAILED(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, tex.state, nullptr,
-                                                IID_PPV_ARGS(&tex.resource))))
+    _lastCreate = _device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, tex.state, nullptr,
+                                                   IID_PPV_ARGS(&tex.resource));
+
+    if (FAILED(_lastCreate))
+    {
+        tex.resource = nullptr;
         return false;
+    }
 
     _ownedResources.insert(tex.resource);
     tex.resource->SetName(name);
@@ -273,6 +279,7 @@ void OpticalFlowDx12::ReleaseTextures()
     _validityRan = false;
     release(_nextOnly);
     _nextOnlyRan = false;
+    _validityFailed = _nextOnlyFailed = false; // tried again at the new size
     release(_preview);
     release(_depthPreview);
     _previewShown = nullptr;
@@ -329,17 +336,36 @@ bool OpticalFlowDx12::EnsureSize(uint32_t width, uint32_t height)
 // match's at the size of its pyramid level. False when one cannot be made (the check then does not run).
 bool OpticalFlowDx12::EnsureValidityTextures(int backLevel)
 {
+    if (_validityFailed)
+        return false;
+
     const uint32_t w = _flow.width, h = _flow.height;
     Tex& back = _flowBack[backLevel];
 
-    return (back.resource != nullptr ||
-            CreateTexture(back, _levelFlow[0][backLevel].width, _levelFlow[0][backLevel].height, kFlowFormat,
-                          L"OpticalFlow_FlowBack")) &&
-           (_fbError.resource != nullptr || CreateTexture(_fbError, w, h, kFbFormat, L"OpticalFlow_FbError")) &&
-           (_seed[0].resource != nullptr || CreateTexture(_seed[0], w, h, kStateFormat, L"OpticalFlow_Seed0")) &&
-           (_seed[1].resource != nullptr || CreateTexture(_seed[1], w, h, kStateFormat, L"OpticalFlow_Seed1")) &&
-           (_flowFilled.resource != nullptr ||
-            CreateTexture(_flowFilled, w, h, kFlowFormat, L"OpticalFlow_FlowFilled"));
+    const bool made =
+        (back.resource != nullptr ||
+         CreateTexture(back, _levelFlow[0][backLevel].width, _levelFlow[0][backLevel].height, kFlowFormat,
+                       L"OpticalFlow_FlowBack")) &&
+        (_fbError.resource != nullptr || CreateTexture(_fbError, w, h, kFbFormat, L"OpticalFlow_FbError")) &&
+        (_seed[0].resource != nullptr || CreateTexture(_seed[0], w, h, kStateFormat, L"OpticalFlow_Seed0")) &&
+        (_seed[1].resource != nullptr || CreateTexture(_seed[1], w, h, kStateFormat, L"OpticalFlow_Seed1")) &&
+        (_flowFilled.resource != nullptr || CreateTexture(_flowFilled, w, h, kFlowFormat, L"OpticalFlow_FlowFilled"));
+
+    // A failure is not tried again every frame: once, until the next size change, with a note for the log.
+    if (!made)
+    {
+        _validityFailed = true;
+        Warn("the motion check and fill could not make their textures", _lastCreate);
+    }
+
+    return made;
+}
+
+void OpticalFlowDx12::Warn(const char* what, HRESULT result)
+{
+    char text[160];
+    snprintf(text, sizeof(text), "%s (HRESULT 0x%08X); off until the picture size changes", what, (unsigned) result);
+    _warning = text;
 }
 
 void OpticalFlowDx12::Transition(ID3D12GraphicsCommandList* list, Tex& tex, D3D12_RESOURCE_STATES state)
@@ -543,6 +569,10 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
     _usedDepth = depthMatching;
     const D3D12_RESOURCE_DESC depthDesc = depthMatching ? depth->GetDesc() : D3D12_RESOURCE_DESC {};
 
+    // Until this frame's passes say otherwise (the first frame, or one after a Reset, runs none of them)
+    _validityRan = false;
+    _nextOnlyRan = false;
+
     bool wroteAge = false; // the finest match wrote this frame's ages
     Constants finest {};   // the finest level's constants, which the backward match starts from
 
@@ -691,20 +721,15 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
                 constants = Constants {};
                 constants.sizeX = _flow.width;
                 constants.sizeY = _flow.height;
-                constants.depthMatching = depthMatching ? 1 : 0;
-                constants.depthX = depthMatching ? (uint32_t) depthDesc.Width : 1;
-                constants.depthY = depthMatching ? depthDesc.Height : 1;
-                constants.reversed = depthReversed ? 1 : 0;
                 constants.lookRange = (std::max) (_settings.lookRange, 1e-4f);
                 constants.fillLuma = std::clamp(_settings.fillLuma, 0.0f, 64.0f);
-                constants.fillDepth = std::clamp(_settings.fillDepth, 0.0f, 64.0f);
                 constants.jumpStep = (uint32_t) jump;
                 constants.firstStep = first ? 1 : 0;
                 _passName = "flood";
                 Pass(list, _floodStep, _fbError.resource, kFbFormat, current[0].resource, kLumaFormat,
                      first ? nullptr : _seed[1 - target].resource, kStateFormat, _seed[target], kStateFormat, constants,
-                     nullptr, DXGI_FORMAT_UNKNOWN, depthMatching ? depth : nullptr, depthFormat, nullptr,
-                     DXGI_FORMAT_UNKNOWN, _fbError.resource, kFbFormat);
+                     nullptr, DXGI_FORMAT_UNKNOWN, nullptr, DXGI_FORMAT_UNKNOWN, nullptr, DXGI_FORMAT_UNKNOWN,
+                     _fbError.resource, kFbFormat);
             }
 
             // After the loop `target` is the one not written last.
@@ -765,9 +790,15 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
         _passAgeIn = wroteAge ? _age[_current].resource : nullptr;
 
         // Off-screen sources take the camera model's vector; the mark goes to its own texture through the second UAV.
-        _nextOnlyRan = _settings.offscreenModel && cameraModel &&
+        _nextOnlyRan = _settings.offscreenModel && cameraModel && !_nextOnlyFailed &&
                        (_nextOnly.resource != nullptr ||
                         CreateTexture(_nextOnly, _flow.width, _flow.height, kAgeFormat, L"OpticalFlow_NextFrameOnly"));
+
+        if (_settings.offscreenModel && cameraModel && !_nextOnlyRan && !_nextOnlyFailed)
+        {
+            _nextOnlyFailed = true;
+            Warn("the off-screen motion could not make its texture", _lastCreate);
+        }
         constants.offscreenModel = _nextOnlyRan ? 1 : 0;
 
         if (_nextOnlyRan)
@@ -843,7 +874,7 @@ bool OpticalFlowDx12::Visualise(ID3D12GraphicsCommandList* list, const PreviewIn
         uint32_t depthLinearize;
         float depthScale[2], depthOffset[2];
         float depthMultiplier, depthFarPlane;
-        uint32_t padding[15];
+        uint32_t padding[14];
     };
     static_assert(sizeof(ViewConstants) == sizeof(Constants), "the views use the flow's root constants");
 
