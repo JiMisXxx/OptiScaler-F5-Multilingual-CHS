@@ -128,7 +128,12 @@ inline RunsOn NrRunsOn(const NrInputs& in)
     RunsOn byDesign = RunsOn::Vulkan;
 
     if (in.routeOn)
-        byDesign = in.bridgeUp ? RunsOn::D3D12Bridge : RunsOn::D3D12GameCopy;
+        // Finished Picture on the bridge: the picture is copied to the bridge's D3D12 device, NR runs there at the
+        // present, and the bridge hands it on to frame generation
+        byDesign = in.bridgeUp && in.finishedPicture && in.finishedPictureRan && in.runningD3D12
+                       ? RunsOn::D3D12FinishedPicture
+                   : in.bridgeUp ? RunsOn::D3D12Bridge
+                                 : RunsOn::D3D12GameCopy;
     else if (in.finishedPicture && in.finishedPictureRunsOnVulkan && in.finishedPictureRan && in.runningD3D12)
         byDesign = RunsOn::D3D12FinishedPicture; // also with Optical F5Low's motion on: it makes the picture, Finished
                                                  // Picture runs NR

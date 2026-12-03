@@ -6,6 +6,7 @@
 #include <Config.h>
 #include <dlssnr/DlssNr.h>
 #include <dlssnr/DlssNr_ExposureScan_Vk.h>
+#include <dlssnr/DlssNr_FinishedVk.h>
 #include <resource_tracking/GenericDepth_Vk.h>
 #include <inputs/FG/Upscaler_Inputs_Dx12.h>
 #include <native/NativeDriverVk.h>
@@ -2378,6 +2379,20 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
 
     if (!IsInited())
         return false;
+
+    // Finished Picture on the frame generation bridge: the game's depth and motion, kept for the present the way the
+    // native Vulkan seam keeps them (dlssnr/DlssNr_FinishedVk.h), with NR then run at that present before the bridge
+    // hands the picture to frame generation (native/NativeDriverVk.cpp). Recorded first, into the game's own command
+    // buffer, while the parameters still hold its Vulkan images; not once this buffer's commands go to a virtual one
+    // (a second upscaler call in it), which would split the capture across two buffers.
+    {
+        const auto& cfg = *Config::Instance();
+
+        if (_bridgeDevice != nullptr && cfg.DlssNrFinishedPicture.value_or_default() &&
+            cfg.DlssNrEnabled.value_or_default() &&
+            Vulkan_wDx12::GetVirtualCommandBuffer(InCmdBuffer) == VK_NULL_HANDLE)
+            DlssNr::FinishedVk::Capture(InCmdBuffer, InParameters, VulkanPhysicalDevice, VulkanDevice, false);
+    }
 
     auto frame = _frameCount % VKDX12_BUFFER_COUNT;
     auto cmdList = Dx12CommandList[frame];
