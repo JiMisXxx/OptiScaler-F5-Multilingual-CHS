@@ -680,6 +680,12 @@ class Config
     // frame on each axis (centre < work <= 100); offset moves the centre band and shift moves pixels between the two
     // edges, both in percent of the frame. Out-of-range values leave compression off (the menu says why).
     CustomOptional<bool> DlssNrSpatialCompression { false };
+    // Smooth curve: the squeeze starts gently at the edge of the middle (no visible step in fog or haze); the named
+    // layouts then use a smaller middle unless auto-adjust is off. Area packing: the packed colour averages the whole
+    // native area under each pixel instead of a 5-tap filter. Both off by default (from TechvibeCoder07, PR #364).
+    CustomOptional<bool> DlssNrSpatialSmoothCurve { false };
+    CustomOptional<bool> DlssNrSpatialAutoAdjustCenter { true };
+    CustomOptional<bool> DlssNrSpatialAreaPacking { false };
     CustomOptional<float> DlssNrSpatialCenterX { 80.0f };
     CustomOptional<float> DlssNrSpatialCenterY { 80.0f };
     CustomOptional<float> DlssNrSpatialWorkX { 90.0f };

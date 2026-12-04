@@ -6,7 +6,11 @@
 //   - mode 101 (guides): depth is point-sampled (every packed depth is one of the source's values), motion is carried by
 //     its end points (Pack(p + mv) - Pack(p)), equal to the native vector in the 1:1 middle and shorter in the squeezed
 //     edges, scaled by the game's motion scale, and read from a subrect of a larger allocation;
-//   - the same at 75% model resolution (the packed picture is then resampled, the unpacked one is the 75% grid).
+//   - the same at 75% model resolution (the packed picture is then resampled, the unpacked one is the 75% grid);
+//   - the smooth curve and area packing (TechvibeCoder07, PR #364) pass the same checks;
+//   - with a reference blob as the argument (the colour shader built from a named commit, e.g. release/0.1.41 4ccd56bb0:
+//     dxc -T cs_6_0 -E CSMain -O3 -Qstrip_debug -Qstrip_reflect dlssnr_spatial.hlsl -Fo ref.cso): with both new switches
+//     off the pack is bit for bit the reference's, and each switch really changes the squeezed edges, never the middle.
 //
 //   vcvars64, then from the repo root:
 //   cl /std:c++20 /EHsc /O2 /W4 tests\nr_spatial_dx12_gpu.cpp d3d12.lib dxgi.lib
@@ -327,6 +331,26 @@ struct Gpu
     }
 
     // One dispatch. Outputs are created by the caller (UAV, COPY_DEST at rest); they end in UNORDERED_ACCESS.
+    // The reference colour shader (argument), used by Dispatch instead of the production one while useReference is set
+    ComPtr<ID3D12PipelineState> reference;
+    bool useReference = false;
+
+    bool LoadReference(const char* path)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "rb") != 0 || !f)
+            return false;
+        std::vector<unsigned char> code;
+        unsigned char buffer[4096];
+        for (size_t n; (n = std::fread(buffer, 1, sizeof(buffer), f)) > 0;)
+            code.insert(code.end(), buffer, buffer + n);
+        std::fclose(f);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd {};
+        pd.pRootSignature = rootSignature.Get();
+        pd.CS = { code.data(), code.size() };
+        return !code.empty() && SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&reference)));
+    }
+
     void Dispatch(const Sp::Constants& c, ID3D12Resource* in0, ID3D12Resource* in1, ID3D12Resource* in2,
                   ID3D12Resource* out0, ID3D12Resource* out1)
     {
@@ -355,7 +379,7 @@ struct Gpu
         ID3D12DescriptorHeap* heaps[] = { heap.Get() };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(rootSignature.Get());
-        list->SetPipelineState(c.mode == 101 ? guides.Get() : colour.Get());
+        list->SetPipelineState(c.mode == 101 ? guides.Get() : useReference ? reference.Get() : colour.Get());
         list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
         list->Dispatch((c.width + 7) / 8, (c.height + 7) / 8, 1);
         End();
@@ -684,9 +708,65 @@ void RunReplace(Gpu& gpu, const Sp::Settings& settings, float scale, const char*
     CHECK(worst103 < 0.002); // with it the picture is the uncompressed one, to half precision
     CHECK(centreDiffers == 0);
 }
+// Packs the same picture with the reference blob and the production one: identical bits when both new switches are off;
+// with one of them on, some squeezed texels differ and (at 100% model resolution) the 1:1 middle does not.
+void CompareWithReference(Gpu& gpu, Sp::Settings settings, float scale, const char* label)
+{
+    constexpr UINT W = 320, H = 192;
+    const Image source = SmoothPicture(W, H);
+    const auto halves = ToHalves(source);
+    auto src = gpu.Upload(DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, 8, halves.data());
+    const DlssNr::GuideRegions none { { 0, 0, W, H }, { 0, 0, W, H } };
+
+    const auto pack = [&](const Sp::Settings& s, bool useReference)
+    {
+        const Sp::Layout layout = Sp::Build(s, W, H, scale);
+        auto packed = gpu.Texture(DXGI_FORMAT_R16G16B16A16_FLOAT, layout.modelW, layout.modelH, true);
+        gpu.useReference = useReference;
+        gpu.Dispatch(Sp::MakeConstants(layout, 100, none, 1, 1), src.Get(), nullptr, nullptr, packed.Get(), nullptr);
+        gpu.useReference = false;
+        return std::pair { layout, gpu.Read(packed.Get(), 8) };
+    };
+
+    const auto [layout, expected] = pack(settings, true);
+    CHECK(pack(settings, false).second == expected);
+    std::printf("%s: switches off, %zu bytes %s the reference\n", label, expected.size(),
+                pack(settings, false).second == expected ? "equal to" : "DIFFERENT FROM");
+
+    for (int which = 0; which != 2; ++which)
+    {
+        Sp::Settings on = settings;
+        (which == 0 ? on.smoothCurve : on.areaPacking) = true;
+        const auto [onLayout, got] = pack(on, false);
+        CHECK(onLayout.modelW == layout.modelW && onLayout.modelH == layout.modelH && got.size() == expected.size());
+        if (got.size() != expected.size())
+            continue;
+
+        // Texels in the 1:1 middle (a margin of 3 inside its packed bounds) must not change
+        const auto packedX = [&](float f) { return pw::Pack(f * W, layout.warp.x); };
+        const auto packedY = [&](float f) { return pw::Pack(f * H, layout.warp.y); };
+        const int x0 = (int) packedX(layout.centerBounds.left) + 3, x1 = (int) packedX(layout.centerBounds.right) - 3;
+        const int y0 = (int) packedY(layout.centerBounds.top) + 3, y1 = (int) packedY(layout.centerBounds.bottom) - 3;
+        int edgeDiffers = 0, middleDiffers = 0;
+        for (UINT y = 0; y < layout.modelH; ++y)
+            for (UINT x = 0; x < layout.modelW; ++x)
+            {
+                const size_t at = ((size_t) y * layout.modelW + x) * 8;
+                if (std::memcmp(&got[at], &expected[at], 8) == 0)
+                    continue;
+                const bool middle = (int) x > x0 && (int) x < x1 && (int) y > y0 && (int) y < y1;
+                ++(middle ? middleDiffers : edgeDiffers);
+            }
+        std::printf("  %s on: %d squeezed texels differ, %d in the middle\n", which == 0 ? "smooth curve" : "area packing",
+                    edgeDiffers, middleDiffers);
+        // Below 100% the middle is resampled too (the classic filter blurs it there, area packing does not), so only at
+        // 100% must it stay untouched
+        CHECK(edgeDiffers > 0 && (scale < 1.0f || middleDiffers == 0));
+    }
+}
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     Gpu gpu;
     if (!gpu.Init())
@@ -706,6 +786,15 @@ int main()
     RunColour(gpu, defaults, 1.0f, "colour default 100%");
     RunColour(gpu, lopsided, 1.0f, "colour lopsided 100%");
     RunColour(gpu, defaults, 0.75f, "colour default 75%");
+    Sp::Settings smooth = defaults;
+    smooth.smoothCurve = true;
+    Sp::Settings area = defaults;
+    area.areaPacking = true;
+    Sp::Settings both = lopsided;
+    both.smoothCurve = both.areaPacking = true;
+    RunColour(gpu, smooth, 1.0f, "colour smooth curve 100%");
+    RunColour(gpu, area, 1.0f, "colour area packing 100%");
+    RunColour(gpu, both, 0.75f, "colour lopsided smooth + area 75%");
     RunGuides(gpu, defaults, 1.0f, "guides default 100%");
     RunGuides(gpu, lopsided, 1.0f, "guides lopsided 100%");
     RunGuides(gpu, defaults, 0.75f, "guides default 75%");
@@ -723,6 +812,18 @@ int main()
     RunReplace(gpu, defaults, 0.8f, "replace default 80%");
     RunReplace(gpu, defaults, 1.5f, "replace default 150%");
     RunReplace(gpu, lopsided, 1.0f, "replace lopsided 100%");
+
+    if (argc > 1)
+    {
+        if (!gpu.LoadReference(argv[1]))
+        {
+            std::printf("FAIL: could not load the reference colour shader %s\n", argv[1]);
+            return 1;
+        }
+        CompareWithReference(gpu, defaults, 1.0f, "reference default 100%");
+        CompareWithReference(gpu, lopsided, 1.0f, "reference lopsided 100%");
+        CompareWithReference(gpu, defaults, 0.75f, "reference default 75%");
+    }
 
     if (fails == 0)
         std::puts("PASS: NR compress screen edges D3D12 pack / unpack (colour, depth point-sampled, motion end points)");

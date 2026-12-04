@@ -4381,6 +4381,8 @@ static void RenderPostLutSection(Config* config)
 // history once); every edit goes through Spatial::Constrain, the same limits the runtime checks against.
 static void StoreSpatialSettings(Config* config, const DlssNr::Spatial::Settings& s)
 {
+    config->DlssNrSpatialSmoothCurve = s.smoothCurve;
+    config->DlssNrSpatialAreaPacking = s.areaPacking;
     config->DlssNrSpatialCenterX = s.centerX;
     config->DlssNrSpatialCenterY = s.centerY;
     config->DlssNrSpatialWorkX = s.workX;
@@ -4426,13 +4428,69 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
         return;
 
     Sp::Settings settings = Sp::ReadSettings(*config);
+    const bool autoAdjust = config->DlssNrSpatialAutoAdjustCenter.value_or_default();
     const float scale = EdgeCompressionScale(config, nr);
-    const int matched = Sp::MatchedLayout(settings);
+    int matched = Sp::MatchedLayout(settings, autoAdjust);
+
+    // The sharp middle a named layout uses: smaller with the smooth curve while auto-adjust is on
+    const auto activeCenter = [&](const Sp::NamedLayout& n)
+    { return settings.smoothCurve && autoAdjust ? n.smoothCenter : n.center; };
+
+    bool smoothCurve = settings.smoothCurve;
+    if (ImGui::Checkbox("Smooth curve##edgecompression", &smoothCurve))
+    {
+        settings.smoothCurve = smoothCurve;
+
+        // On a named layout, pick its middle for the new curve
+        if (matched >= 0 && autoAdjust)
+            Sp::ApplyNamedLayout(settings, matched, true);
+
+        Sp::Constrain(settings, scale);
+        StoreSpatialSettings(config, settings);
+        matched = Sp::MatchedLayout(settings, autoAdjust);
+    }
+
+    HelpMarker(
+        "The squeeze starts gently at the border of the sharp middle, so there is no visible box or step in fog, "
+        "haze or smooth skies. It squeezes the outer edges harder, so the layouts use a smaller sharp middle "
+        "with it (Balanced: 50 instead of 80).");
+
+    if (settings.smoothCurve)
+    {
+        bool autoAdjustValue = autoAdjust;
+        if (ImGui::Checkbox("Smaller middle for the smooth curve##edgecompression", &autoAdjustValue))
+        {
+            config->DlssNrSpatialAutoAdjustCenter = autoAdjustValue;
+
+            if (matched >= 0)
+            {
+                Sp::ApplyNamedLayout(settings, matched, autoAdjustValue);
+                Sp::Constrain(settings, scale);
+                StoreSpatialSettings(config, settings);
+            }
+
+            matched = Sp::MatchedLayout(settings, autoAdjustValue);
+        }
+
+        HelpMarker(
+            "On: picking a layout uses its smaller sharp middle for the smooth curve. Off: the layouts keep their "
+            "usual middle.");
+    }
+
+    bool areaPacking = settings.areaPacking;
+    if (ImGui::Checkbox("Area packing##edgecompression", &areaPacking))
+    {
+        settings.areaPacking = areaPacking;
+        StoreSpatialSettings(config, settings);
+    }
+
+    HelpMarker("Each pixel of the squeezed picture averages all of the frame it covers instead of a few samples. Less "
+               "shimmer on fine detail near the edges, a little more GPU time there.");
 
     char preview[48];
     if (matched >= 0)
         std::snprintf(preview, sizeof(preview), "%s (%.0f / %.0f)", Sp::kNamedLayouts[matched].name,
-                      Sp::kNamedLayouts[matched].center, Sp::kNamedLayouts[matched].work);
+                      activeCenter(Sp::kNamedLayouts[matched]), Sp::kNamedLayouts[matched].work);
     else
         std::snprintf(preview, sizeof(preview), "Custom");
 
@@ -4441,13 +4499,13 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
         for (int i = 0; i != 3; ++i)
         {
             char item[48];
-            std::snprintf(item, sizeof(item), "%s (%.0f / %.0f)", Sp::kNamedLayouts[i].name, Sp::kNamedLayouts[i].center,
-                          Sp::kNamedLayouts[i].work);
+            std::snprintf(item, sizeof(item), "%s (%.0f / %.0f)", Sp::kNamedLayouts[i].name,
+                          activeCenter(Sp::kNamedLayouts[i]), Sp::kNamedLayouts[i].work);
 
             if (ImGui::Selectable(item, matched == i))
             {
                 // Picking a layout is also the reset: it puts every advanced value back to that layout's own.
-                Sp::ApplyNamedLayout(settings, i);
+                Sp::ApplyNamedLayout(settings, i, autoAdjust);
                 Sp::Constrain(settings, scale);
                 StoreSpatialSettings(config, settings);
             }
@@ -4506,14 +4564,14 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
 
         {
             const auto r = range(1.0f, settings.workX - 0.5f);
-            changed |= DeferredSlider("Sharp middle width", &config->DlssNrSpatialCenterX, r.first, r.second, 80.0f,
-                                      "%.1f%%");
+            changed |= DeferredSlider("Sharp middle width", &config->DlssNrSpatialCenterX, r.first, r.second,
+                                      activeCenter(Sp::kNamedLayouts[Sp::kDefaultLayout]), "%.1f%%");
             HelpMarker("Width of the full-sharpness middle. Higher: more stays sharp, saves less. Lower: saves more.");
         }
         {
             const auto r = range(1.0f, settings.workY - 0.5f);
-            changed |= DeferredSlider("Sharp middle height", &config->DlssNrSpatialCenterY, r.first, r.second, 80.0f,
-                                      "%.1f%%");
+            changed |= DeferredSlider("Sharp middle height", &config->DlssNrSpatialCenterY, r.first, r.second,
+                                      activeCenter(Sp::kNamedLayouts[Sp::kDefaultLayout]), "%.1f%%");
             HelpMarker("Height of the full-sharpness middle. Higher: more stays sharp, saves less. Lower: saves "
                        "more.");
         }

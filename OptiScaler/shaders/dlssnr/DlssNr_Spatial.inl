@@ -98,11 +98,12 @@ bool Begin(const Config& cfg, unsigned int width, unsigned int height, float sca
     {
         if (frame.active)
             LOG_INFO("DLSS-NR compress screen edges: on, the model works on {}x{} instead of {}x{} ({:.0f}% of the "
-                     "pixels), middle {:.0f}%x{:.0f}% of the frame",
+                     "pixels), middle {:.0f}%x{:.0f}% of the frame, {} curve, {}",
                      next.modelW, next.modelH, next.ordinaryW, next.ordinaryH,
                      100.0 * next.modelW * next.modelH / (double) (next.ordinaryW * (double) next.ordinaryH),
                      100.0 * (next.centerBounds.right - next.centerBounds.left),
-                     100.0 * (next.centerBounds.bottom - next.centerBounds.top));
+                     100.0 * (next.centerBounds.bottom - next.centerBounds.top),
+                     settings.smoothCurve ? "smooth" : "classic", settings.areaPacking ? "area packing" : "5-tap filter");
         else if (settings.enabled)
             LOG_INFO("DLSS-NR compress screen edges: not applied ({})", Sp::Describe(frame.status));
         else
