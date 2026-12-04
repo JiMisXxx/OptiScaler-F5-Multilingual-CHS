@@ -56,6 +56,10 @@ NVSDK_NGX_Resource_VK* EvaluateBeforeUpscaleVk(VkCommandBuffer cmdBuffer, NVSDK_
 
 // Whether the native Vulkan path is up, and why not if it is not.
 bool IsRunningVk();
+
+struct SceneCutInfo; // DlssNrFeature_Dx12.h
+// Scene cuts on NR at a Vulkan game's DLSS call (DlssNr_SceneCut_Vk.inl; [DlssNr] SceneCut=2 only): as SceneCutStatus
+SceneCutInfo SceneCutStatusVk();
 const char* FailureReasonVk();
 
 // Whether a retry could help with the failure FailureReasonVk reports (not when the model has no usable Vulkan surface

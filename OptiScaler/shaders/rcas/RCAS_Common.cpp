@@ -13,18 +13,39 @@ void RCAS_Common::FillMotionConstants(InternalConstants& OutConstants, const Rca
     OutConstants.MvScaleX = InConstants.MvScaleX;
     OutConstants.MvScaleY = InConstants.MvScaleY;
 
-    OutConstants.DisplaySizeMV = OutConstants.MotionWidth == OutConstants.OutputWidth ? 1 : 0;
+    OutConstants.DisplaySizeMV =
+        (OutConstants.MotionWidth == OutConstants.OutputWidth && OutConstants.MotionHeight == OutConstants.OutputHeight)
+            ? 1
+            : 0;
 
     OutConstants.DynamicSharpenEnabled = Config::Instance()->MotionSharpnessEnabled.value_or_default() ? 1 : 0;
     OutConstants.MotionSharpness = Config::Instance()->MotionSharpness.value_or_default();
     OutConstants.Debug = Config::Instance()->MotionSharpnessDebug.value_or_default() ? 1 : 0;
     OutConstants.Threshold = Config::Instance()->MotionThreshold.value_or_default();
     OutConstants.ScaleLimit = Config::Instance()->MotionScaleLimit.value_or_default();
+}
 
-    if (OutConstants.DisplaySizeMV)
-        OutConstants.MotionTextureScale = 1.0f;
-    else
-        OutConstants.MotionTextureScale = (float) OutConstants.MotionWidth / (float) OutConstants.OutputWidth;
+void RCAS_Common::SetTimedShader(SharpenShader InShader)
+{
+    // Same names as the Method combo of the menu
+    const char* name = "RCAS";
+
+    switch (InShader)
+    {
+    case SharpenShader::DepthAware:
+        name = "Depth Aware (RCAS)";
+        break;
+    case SharpenShader::LocalContrastDepthAware:
+        name = "Depth Aware (DAS)";
+        break;
+    case SharpenShader::BabaNeural:
+        name = "Neural (BaBa)";
+        break;
+    default:
+        break;
+    }
+
+    _timedShaderName = name;
 }
 
 void RCAS_Common::FillMotionConstants(InternalConstantsDA& OutConstants, const RcasConstants& InConstants)
@@ -51,12 +72,43 @@ void RCAS_Common::FillMotionConstants(InternalConstantsDA& OutConstants, const R
     OutConstants.DepthLinearC = InConstants.CameraFar - InConstants.CameraNear;
 
     OutConstants.DepthTextureScale = (float) OutConstants.DepthWidth / (float) OutConstants.OutputWidth;
-    OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(InConstants.IsHdr) ? 0 : 1;
+    // true clamps to 0..1; unset: an SDR picture is clamped, an HDR one is not
+    OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(!InConstants.IsHdr) ? 1 : 0;
 
-    OutConstants.DisplaySizeMV = OutConstants.MotionWidth == OutConstants.OutputWidth ? 1 : 0;
+    OutConstants.DisplaySizeMV =
+        (OutConstants.MotionWidth == OutConstants.OutputWidth && OutConstants.MotionHeight == OutConstants.OutputHeight)
+            ? 1
+            : 0;
+}
 
-    if (OutConstants.DisplaySizeMV)
-        OutConstants.MotionTextureScale = 1.0f;
-    else
-        OutConstants.MotionTextureScale = (float) OutConstants.MotionWidth / (float) OutConstants.OutputWidth;
+void RCAS_Common::FillMotionConstants(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants)
+{
+    // Like the depth aware shaders: 0.5 is the ReShade shader's Intensity 1.0, 1.0 its maximum 2.0
+    OutConstants.Sharpness = InConstants.Sharpness * 2.0f;
+    OutConstants.EdgeResponse = std::clamp(Config::Instance()->BabaEdgeResponse.value_or_default(), -1.0f, 1.0f);
+    OutConstants.Model = Config::Instance()->BabaModel.value_or_default();
+    OutConstants.ViewMode = Config::Instance()->BabaDebugView.value_or_default();
+
+    // HDR input is scene-linear: the shader gamma encodes its luma for the network. Off unless asked for: a game that
+    // reports SDR can still send values above 1 (pre-tonemap colour), the shader scales for that
+    OutConstants.HdrInput = InConstants.IsHdr ? 1 : 0;
+    OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(false) ? 1 : 0;
+
+    OutConstants.MvScaleX = InConstants.MvScaleX;
+    OutConstants.MvScaleY = InConstants.MvScaleY;
+
+    // No motion texture, nothing to read the motion from
+    OutConstants.DynamicSharpenEnabled = (Config::Instance()->MotionSharpnessEnabled.value_or_default() &&
+                                          OutConstants.MotionWidth > 0 && OutConstants.MotionHeight > 0)
+                                             ? 1
+                                             : 0;
+    OutConstants.Debug = Config::Instance()->MotionSharpnessDebug.value_or_default() ? 1 : 0;
+    OutConstants.MotionSharpness = Config::Instance()->MotionSharpness.value_or_default();
+    OutConstants.MotionThreshold = Config::Instance()->MotionThreshold.value_or_default();
+    OutConstants.MotionScaleLimit = Config::Instance()->MotionScaleLimit.value_or_default();
+
+    OutConstants.DisplaySizeMV =
+        (OutConstants.MotionWidth == OutConstants.OutputWidth && OutConstants.MotionHeight == OutConstants.OutputHeight)
+            ? 1
+            : 0;
 }

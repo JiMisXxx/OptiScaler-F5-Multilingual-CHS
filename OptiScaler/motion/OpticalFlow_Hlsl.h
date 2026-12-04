@@ -44,6 +44,16 @@ cbuffer P : register(b0)
                             // be to count as better; the rounding allowance of the acceptance test
     float evidenceNoise;    // Match: the luma noise floor the vector evidence (.w) is measured against
     uint2 padding;
+    uint backward;           // Match: the backward match, previous frame into this one, seeded with the forward flow turned
+                             // round (History, t3), read at the pixel and at the place that lands on
+    float validityTolerance; // Validate: the round trip may miss by this many full-resolution pixels ...
+    float validitySlope;     // ... and this share of the vector's own length more
+    float fillLuma;          // FloodStep: cost of a candidate per lookRange of brightness difference, in texels
+    float fillWeight;        // FloodApply: how much of its source's confidence and support a filled vector keeps
+    uint jumpStep;           // FloodStep: the jump distance, in texels
+    uint firstStep;          // FloodStep: the first step, which reads the trusted texels from FbRatio
+    uint offscreenModel;     // Smooth: a pixel whose source under the camera model lies outside the last frame takes the
+                             // model's vector, and is marked next-frame-only in OutAge (u1)
 };
 
 SamplerState Linear : register(s0);
@@ -59,6 +69,10 @@ Texture2D<float>  SceneDepth : register(t4);
 Texture2D<float4> GlobalFlow : register(t5);
 Texture2D<uint>   CutFlag : register(t6);
 Texture2D<uint>   LastAge : register(t7);
+Texture2D<float4> BackFlow : register(t2); // Validate: the backward match
+Texture2D<uint>   SeedPrev : register(t2); // FloodStep, FloodApply: the packed position (y << 16 | x) of each texel's best trusted texel
+Texture2D<float>  FbRatio : register(t6);  // the round-trip error as a share of what is allowed (over 1: not trusted)
+RWTexture2D<uint>   OutSeed : register(u0);
 RWTexture2D<float>  OutLuma : register(u0);
 RWTexture2D<float4> OutFlow : register(u0);
 RWTexture2D<uint>   OutAge : register(u1);
@@ -372,6 +386,8 @@ void Match(uint3 id : SV_DispatchThreadID)
             w[ls] *= before / after;
     }
 
+)HLSL" // the match goes on in a literal of its own (the 16 KB limit)
+                                       R"HLSL(
     // The candidates for where to search: no motion, the coarser level's answer at the cells around this pixel (doubled, it is
     // in this level's pixels) and the last frame's flow here. The one that matches
     // best is where the search starts, so a steady pan carries over from frame to frame and an edge is not stuck with the
@@ -407,14 +423,15 @@ void Match(uint3 id : SV_DispatchThreadID)
 
         if (g.z > 0.5)
         {
-            int2 d = int2(round(g.xy * scale));
+            const float2 gm = backward != 0 ? -g.xy : g.xy; // the backward match looks the other way
+            int2 d = int2(round(gm * scale));
             float c = all(d == centre) ? start : all(d == 0) ? zeroCost : Cost(p, d, w, cur, weightTotal);
 
             if (pictureStill ? c + stillMargin < start : c <= start)
             {
                 start = c;
                 centre = d;
-                inheritedPrediction=g.xy*scale;
+                inheritedPrediction=gm*scale;
             }
         }
     }
@@ -458,6 +475,8 @@ void Match(uint3 id : SV_DispatchThreadID)
     if (hasHistory != 0)
     {
         historyPrediction=History.Load(int3(p,0)).xy;
+        if (backward != 0)
+            historyPrediction = -historyPrediction; // the way back is the forward flow turned round
         int2 d=int2(round(historyPrediction));
         float c = all(d == centre) ? start : all(d == 0) ? zeroCost : Cost(p, d, w, cur, weightTotal);
 
@@ -466,6 +485,23 @@ void Match(uint3 id : SV_DispatchThreadID)
             start = c;
             centre = d;
             inheritedPrediction=historyPrediction;
+        }
+
+        // The backward match's second seed: the forward flow turned round, read where the first seed lands, which is
+        // where the forward flow of the thing that came to this pixel is found.
+        if (backward != 0)
+        {
+            const int2 landed = clamp(p + int2(round(historyPrediction)), 0, int2(size) - 1);
+            const float2 seed = -History.Load(int3(landed, 0)).xy;
+            int2 d2 = int2(round(seed));
+            float c2 = all(d2 == centre) ? start : all(d2 == 0) ? zeroCost : Cost(p, d2, w, cur, weightTotal);
+
+            if (c2 < start)
+            {
+                start = c2;
+                centre = d2;
+                inheritedPrediction = seed;
+            }
         }
     }
 
@@ -863,6 +899,123 @@ void Global(uint3 id : SV_DispatchThreadID)
         OutFlow[uint2(0, 0)] = camera ? float4(gMiddle, 1.0, total) : float4(0.0, 0.0, 0.0, total);
     }
 }
+)HLSL" // the validity check and the fill in a literal of their own (the 16 KB limit)
+                                       R"HLSL(
+// The forward-backward consistency check: the forward flow takes this pixel to a place in the previous frame, the
+// backward match there takes it back, and the two should cancel. The error is a share of what is allowed (a tolerance
+// and a part of the vector's own length), so over 1 means not trusted. A vector that points out of the picture cannot
+// be checked and is not trusted either. FlowIn is the median's flow in full-resolution pixels, BackFlow the backward
+// match in its level's pixels (scale: full-resolution pixels per pixel of that level).
+[numthreads(8, 8, 1)]
+void Validate(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= size.x || id.y >= size.y)
+        return;
+
+    // Where the picture has not changed for as long as the still age counts (a HUD), the vector is no motion and is
+    // trusted: the backward match of a flat panel may take the camera's motion in a tie, which says nothing about it.
+    if (hasAge != 0 && stillFrames != 0 && LastAge.Load(int3(id.xy, 0)) >= stillFrames)
+    {
+        OutLuma[id.xy] = 0.0;
+        return;
+    }
+
+    const float2 f = FlowIn.Load(int3(id.xy, 0)).xy;
+    const float2 uv = (float2(id.xy) + 0.5 * f + 0.5) / float2(size);
+    float ratio = 2.0;
+
+    if (all(uv >= 0.0) && all(uv <= 1.0))
+    {
+        const float allowed = max(validityTolerance, 1e-3) * (1.0 + validitySlope * length(f));
+        const float2 b = BackFlow.SampleLevel(Linear, uv, 0).xy * scale;
+        ratio = length(f + b) / allowed;
+    }
+
+    OutLuma[id.xy] = min(ratio, 60000.0);
+}
+
+// Jump flooding with a cost that is not just the distance: each texel keeps the best trusted texel that its neighbours
+// at the jump distance know of, where best is the nearest, a little less when its brightness differs (so a candidate
+// across an edge is dearer than a farther one that looks like this texel). It runs only on frames without depth. A trusted texel is its own
+// best. The jump halves from step to step; the first step reads which texels are trusted from FbRatio.
+static const uint kNoSeed = 0xFFFFFFFFu;
+
+uint PackSeed(int2 q)
+{
+    return (uint(q.y) << 16) | uint(q.x);
+}
+
+[numthreads(8, 8, 1)]
+void FloodStep(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= size.x || id.y >= size.y)
+        return;
+
+    const int2 p = int2(id.xy);
+    const int2 hi = int2(size) - 1;
+    const bool fromError = firstStep != 0;
+
+    if (fromError && FbRatio.Load(int3(p, 0)) <= 1.0)
+    {
+        OutSeed[id.xy] = PackSeed(p);
+        return;
+    }
+
+    const float lumaHere = GuideLuma.Load(int3(p, 0));
+    uint best = kNoSeed;
+    float bestCost = 1e30;
+
+    [unroll] for (int j = -1; j <= 1; ++j)
+        [unroll] for (int i = -1; i <= 1; ++i)
+        {
+            const int2 q = p + int2(i, j) * int(jumpStep);
+
+            if (any(q < 0) || any(q > hi))
+                continue;
+
+            const uint s = fromError ? (FbRatio.Load(int3(q, 0)) <= 1.0 ? PackSeed(q) : kNoSeed)
+                                     : SeedPrev.Load(int3(q, 0));
+
+            if (s == kNoSeed)
+                continue;
+
+            const int2 sp = int2(s & 0xFFFFu, s >> 16);
+            float cost = length(float2(p - sp)) +
+                         fillLuma * abs(lumaHere - GuideLuma.Load(int3(sp, 0))) / max(lookRange, 1e-4);
+
+            if (cost < bestCost)
+            {
+                bestCost = cost;
+                best = s;
+            }
+        }
+
+    OutSeed[id.xy] = best;
+}
+
+// The fill: a distrusted vector takes its best trusted texel's, at a share of its confidence and support (so it counts
+// for less than a measured one in the smoothing). Trusted vectors, and distrusted ones no trusted texel was found for,
+// stay as they are.
+[numthreads(8, 8, 1)]
+void FloodApply(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= size.x || id.y >= size.y)
+        return;
+
+    const float4 own = FlowIn.Load(int3(id.xy, 0));
+    const uint s = SeedPrev.Load(int3(id.xy, 0));
+
+    if (FbRatio.Load(int3(id.xy, 0)) <= 1.0 || s == kNoSeed)
+    {
+        OutFlow[id.xy] = own;
+        return;
+    }
+
+    const float4 source = FlowIn.Load(int3(int2(s & 0xFFFFu, s >> 16), 0));
+    OutFlow[id.xy] = float4(source.xy, source.z * fillWeight, source.w * fillWeight);
+}
+)HLSL"
+                                       R"HLSL(
 
 [numthreads(8, 8, 1)]
 void Median(uint3 id : SV_DispatchThreadID)
@@ -1037,6 +1190,31 @@ void Smooth(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 loca
     float4 regional=SmoothRegion(at,here);
     float support=max(centre.z,centreSupport);
     filtered=CameraFuse(int2(id.xy),filtered,centre.z,centreSupport,true,regional.xy,regional.w,regional.z,support);
+    // Content that came into the picture this frame: its source under the camera model lies outside the last frame, so
+    // no match can find it and its own vector is a guess; the camera's motion is the best answer there (dominant
+    // motion), and a frame generator can take it from the next frame only.
+    if(offscreenModel!=0u) {
+        uint nextOnly=0u;
+        // A still HUD at the edge is not new content: where the still age (this frame's, t7) has counted stillFrames,
+        // the pixel keeps its own (no) motion and is not marked.
+        bool stillHere=hasAge!=0u && stillFrames!=0u && LastAge.Load(int3(id.xy,0))>=stillFrames;
+        if(hasGlobal==2u && !stillHere) {
+            float4 ox=GlobalFlow.Load(int3(0,0,0)),oy=GlobalFlow.Load(int3(1,0,0)),fit=GlobalFlow.Load(int3(2,0,0));
+            // Where nothing can be matched any fit that most of its cells agree with beats a guess: the model the
+            // smoothing trusts, or one held by fewer cells (8, agreement at least half; the fit's own gate wants 24).
+            bool usable=(ox.w>0.5 && oy.w>0.0) || (fit.y>=0.5 && fit.w>=8.0 && all(abs(float4(ox.xyz,oy.x))<1e5));
+            if(usable) {
+                float3 position=float3(1.0,2.0*(float2(id.xy)+0.5)/float2(size)-1.0);
+                float2 camera=float2(dot(ox.xyz,position),dot(oy.xyz,position));
+                float2 source=float2(id.xy)+0.5+0.5*camera;
+                if(any(source<0.0) || any(source>float2(size))) {
+                    filtered=camera;
+                    nextOnly=1u;
+                }
+            }
+        }
+        OutAge[id.xy]=nextOnly;
+    }
     OutFlow[id.xy]=float4(filtered,centre.z,support);
 }
 )HLSL" F5LOW_CAMERA_MODEL_HLSL;

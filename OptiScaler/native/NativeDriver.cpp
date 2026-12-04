@@ -7,10 +7,14 @@
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <dlssnr/DlssNr_NativeMode.h>
 #include <dlssnr/DlssNr_OpticalMotion.h>
+#include <framegen/FGOutput.h>
 #include <framegen/OpticalMotionFg_Dx12.h>
+#include <framegen/xefg/XeFG_ShownRate.h>
+#include <native/FpsLog.h>
 
 #include <imgui/imgui.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace native
@@ -224,34 +228,10 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
             PauseVirtualUpscaler();
     }
 
-    ID3D12Device* device = source.Device();
-
-    if (_producer == nullptr || _producer->Device() != device)
+    if (!EnsureProducer(source.Device()))
     {
-        auto fresh = std::make_unique<NativeProducer>();
-
-        const double initStart = Util::MillisecondsNow();
-
-        if (!fresh->Init(device))
-        {
-            _failure = fresh->Error();
-            _status = Status::Failed;
-            LOG_ERROR("{}: {}", _tag, _failure);
-            source.Return(input, FrameOutput {});
-            return out;
-        }
-
-        // The upscaler backend belongs to the old device too.
-        if (_virtualUpscaler != nullptr)
-        {
-            delete _virtualUpscaler;
-            _virtualUpscaler = nullptr;
-        }
-
-        _producer = std::move(fresh);
-        ApplyMotionProfile();
-        LOG_INFO("{}: optical flow and trust mask ready{} (in {:.1f} ms, on the present thread)", _tag, _readyNote,
-                 Util::MillisecondsNow() - initStart);
+        source.Return(input, FrameOutput {});
+        return out;
     }
 
     // Presents the picture to an upscaler backend as a synthetic call instead of running DLSS-NR on it. Takes priority
@@ -325,10 +305,7 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
         _opticalDepth = input.depthCount > 0;
     }
 
-    auto& look = _producer->Flow()->DebugTuning();
-    look.depthLinearize = config->DlssNrNativeDepthLinearize.value_or_default();
-    look.depthMultiplier = config->DlssNrNativeDepthMultiplier.value_or_default();
-    look.depthFarPlane = config->DlssNrNativeDepthFarPlane.value_or_default();
+    ApplyDepthLook();
 
     const auto apply = [this, &source, useVirtualUpscaler](ID3D12GraphicsCommandList* cmd, const NativeFrame& frame)
     {
@@ -353,6 +330,9 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
 
     FrameOutput output;
     const auto result = _producer->Run(source.Queue(), input, options, apply, output);
+
+    if (const std::string warning = _producer->Flow()->TakeWarning(); !warning.empty())
+        LOG_WARN("{}: {}", _tag, warning);
     source.Return(input, output);
 
     // The flow for this present's Finished Picture pass, which runs after this list on the same queue and takes it
@@ -446,6 +426,209 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     return out;
 }
 
+bool NativeDriver::EnsureProducer(ID3D12Device* device)
+{
+    if (_producer != nullptr && _producer->Device() == device)
+        return true;
+
+    auto fresh = std::make_unique<NativeProducer>();
+
+    const double initStart = Util::MillisecondsNow();
+
+    if (!fresh->Init(device))
+    {
+        _failure = fresh->Error();
+        _status = Status::Failed;
+        LOG_ERROR("{}: {}", _tag, _failure);
+        return false;
+    }
+
+    // The upscaler backend belongs to the old device too.
+    if (_virtualUpscaler != nullptr)
+    {
+        delete _virtualUpscaler;
+        _virtualUpscaler = nullptr;
+    }
+
+    _producer = std::move(fresh);
+    ApplyMotionProfile();
+    LOG_INFO("{}: optical flow and trust mask ready{} (in {:.1f} ms, on the present thread)", _tag, _readyNote,
+             Util::MillisecondsNow() - initStart);
+    return true;
+}
+
+void NativeDriver::ApplyDepthLook()
+{
+    auto* config = Config::Instance();
+    auto& look = _producer->Flow()->DebugTuning();
+    look.depthLinearize = config->DlssNrNativeDepthLinearize.value_or_default();
+    look.depthMultiplier = config->DlssNrNativeDepthMultiplier.value_or_default();
+    look.depthFarPlane = config->DlssNrNativeDepthFarPlane.value_or_default();
+}
+
+bool NativeDriver::RunFlowOnGameGuides(IFrameSource& source, const FrameInput& input, bool continues,
+                                       GameGuideFlow& flow)
+{
+    flow = GameGuideFlow {};
+
+    if (Failed() || !input.hasGameGuides || input.picture == nullptr || input.width == 0 || input.height == 0 ||
+        !EnsureProducer(source.Device()))
+        return false;
+
+    // The producer's previous picture is not the present right before (the first flow, a present without one, the
+    // flow ran for Optical F5Low's own modes in between): its histories start over, and so does NR's
+    if (!continues)
+        _producer->Reset();
+
+    NativeProducer::Options options;
+    options.guidesOnly = true;
+    options.gameDepth = true;
+
+    // The game's depth from the same call as the guides NR takes, placed by its subrect (dynamic resolution is the same
+    // scene: no reset). The frame source's input is the guide runner's too, so the producer gets a copy with it.
+    FrameInput flowInput = input;
+    const auto& game = input.game.frame;
+    DlssNr::OpticalMotion::DepthRect rect;
+
+    if (input.game.depth != nullptr)
+    {
+        const auto desc = input.game.depth->GetDesc();
+        rect = DlssNr::OpticalMotion::DepthRectForGameCall((uint32_t) desc.Width, desc.Height, game.depthBaseX,
+                                                           game.depthBaseY, game.renderWidth, game.renderHeight);
+        flowInput.depth[0] = input.game.depth;
+        flowInput.depthCount = 1;
+        flowInput.depthView = DXGI_FORMAT_R32_FLOAT;
+        flowInput.depthWidth = rect.allocationWidth;
+        flowInput.depthHeight = rect.allocationHeight;
+        flowInput.depthReversed = game.depthInverted;
+        flowInput.depthState = D3D12_RESOURCE_STATE_COMMON;
+        DlssNr::OpticalMotion::DepthTransformForRect(rect, input.width, input.height, options.depthTransform);
+    }
+
+    const bool withDepth = flowInput.depthCount > 0;
+
+    if (!_opticalRan || withDepth != _opticalDepth)
+        LOG_INFO("{}: the flow for Neural Rendering runs beside the game's DLSS, {}", _tag,
+                 withDepth ? std::format("with the game's depth ({}x{}, subrect {}x{} at {},{})", rect.allocationWidth,
+                                         rect.allocationHeight, rect.width, rect.height, rect.x, rect.y)
+                           : std::string("without depth (the game's call gave none)"));
+
+    ApplyDepthLook();
+
+    // Guides only: the consumer is the caller's Finished Picture list
+    const auto noConsumer = [](ID3D12GraphicsCommandList*, const NativeFrame&) { return false; };
+    FrameOutput output;
+    const auto result = _producer->Run(source.Queue(), flowInput, options, noConsumer, output);
+
+    _opticalRan = true;
+    _opticalDepth = withDepth;
+    ++_diagPresents;
+    ++_diagReady;
+    _diagFlowValid += result.flowValid ? 1 : 0;
+    _diagDepth += result.flowValid && _producer->Flow() != nullptr && _producer->Flow()->UsedDepth() ? 1 : 0;
+    _diagTrust += result.trustRan ? 1 : 0;
+    _diagSubmitted += result.submitted ? 1 : 0;
+
+    if (result.stoppedAt != nullptr && (++_stopped == 1 || _stopped == 100 || _stopped % 1000 == 0))
+        LOG_WARN("{}: the producer stopped at \"{}\" (HRESULT 0x{:X}, device removed reason 0x{:X}), {} frames so far",
+                 _tag, result.stoppedAt, (unsigned) result.stoppedHr, (unsigned) result.deviceRemoved, _stopped);
+
+    if (result.sceneCut)
+    {
+        ++_cuts;
+        LOG_INFO("{}: scene cut seen ({:.0f}% of the picture distrusted), histories reset", _tag,
+                 result.distrustedShare * 100.0f);
+    }
+
+    LogDiagnostics();
+    flow.submitted = result.submitted;
+
+    if (!result.submitted || !result.guidesBuilt)
+        return false;
+
+    ++_frame;
+    _status = Status::OpticalForGame;
+    flow.motion = _producer->Trust()->GuideMotion();
+    flow.mask = _producer->Trust()->Mask();
+    flow.reset = result.guidesReset || !continues;
+    return flow.motion != nullptr && flow.mask != nullptr;
+}
+
+namespace
+{
+const char* ModeName(DlssNrNativeMode::Shown shown)
+{
+    switch (shown)
+    {
+    case DlssNrNativeMode::Shown::NrOnly:
+        return "NR only";
+    case DlssNrNativeMode::Shown::NrAndFrameGeneration:
+        return "NR + frame generation";
+    case DlssNrNativeMode::Shown::MotionOnly:
+        return "motion only";
+    default:
+        return "Off";
+    }
+}
+
+const char* OutputName(FGOutput output)
+{
+    switch (output)
+    {
+    case FGOutput::FSRFG:
+        return "FSR FG";
+    case FGOutput::DLSSG:
+        return "DLSS-G";
+    case FGOutput::XeFG:
+        return "XeFG";
+    case FGOutput::F5Low:
+        return "F5Low";
+    case FGOutput::FlipMeter:
+        return "Flip Meter";
+    default:
+        return "none";
+    }
+}
+} // namespace
+
+void LogFpsAfterChange(fpslog::Tracker& tracker, bool xefgShownCounted, bool modelPercentKnown)
+{
+    auto* config = Config::Instance();
+    auto& state = State::Instance();
+    const bool xefgApi = UsesXeFGApi(state.activeFgOutput);
+
+    fpslog::Settings settings;
+    settings.nr = config->DlssNrEnabled.value_or_default();
+    settings.modelScale = config->DlssNrWorkingScale.value_or_default();
+    settings.modelAuto = config->DlssNrModelResolutionAuto.value_or_default();
+    settings.upscalerPass = config->DlssNrNativeUpscalerPass.value_or_default();
+    settings.mode = ModeName(DlssNrNativeMode::FromKeys(
+        { config->DlssNrNativeDepthFinder.value_or_default(), config->DlssNrNativeMotion.value_or_default(),
+          config->DlssNrNativeInput.value_or_default(), config->DlssNrNativeUpscaler.value_or_default() }));
+    settings.fgOutput = OutputName(state.activeFgOutput);
+    settings.fgEnabled = state.activeFgOutput != FGOutput::NoFG && config->IsFGEnabled();
+    // XeFG's API (XeFG, F5Low) takes the count asked for; FSR FG makes one frame; DLSS-G's count is its own
+    settings.fgCount = xefgApi ? (uint32_t) (std::max) (config->FGXeFGInterpolationCount.value_or_default(), 1) + 1 : 2;
+    settings.dynamicMfg = xefgApi && config->FGXeFGDynamicMFG.value_or_default();
+    settings.capFps = config->FramerateLimit.value_or_default();
+
+    // Read as the present hooks around it read it (wrapped_swapchain.cpp, FG_Hooks.cpp; the Vulkan FG output on a
+    // Vulkan game)
+    fpslog::Live live;
+    auto* fg = state.CurrentFG();
+    live.fgRunning = fg != nullptr && fg->IsActive() && !fg->IsPaused();
+    live.fgMultiplier = live.fgRunning ? fg->GetInterpolatedFrameCount() + 1 : 1;
+
+    if (xefgShownCounted && xefgApi && fg != nullptr)
+        live.shownTotal = state.xefgShown.load(std::memory_order_relaxed) >> xefg::kShownPresentBits;
+
+    live.shownMask = xefg::kShownFrameMask;
+    live.modelPercent = settings.nr && modelPercentKnown ? DlssNr::CurrentModelResolutionPercent() : 0;
+
+    if (auto line = tracker.OnPresent(Util::MillisecondsNow(), settings, live))
+        LOG_INFO("{}", *line);
+}
+
 bool NativeDriver::NrOnlyRunning() const
 {
     return _status == Status::Running && _nativeRan && !Config::Instance()->DlssNrNativeUpscaler.value_or_default();
@@ -533,7 +716,22 @@ void NativeDriver::ApplyMotionProfile()
     const auto profile = config->DlssNrNativeMotionProfile.value_or_default();
     const std::string custom = config->DlssNrNativeMotionProfileCustom.value_or_default();
     native::motion::ApplyProfile(profile, custom, _producer->Flow()->Tuning(), _producer->Trust()->Tuning());
-    LOG_INFO("{}: motion profile {}", _tag, native::motion::ProfileIniText(profile));
+    ApplyMotionFill();
+    LOG_INFO("{}: motion profile {}, fill {}", _tag, native::motion::ProfileIniText(profile),
+             Config::Instance()->DlssNrNativeMotionFill.value_or_default() ? "on" : "off");
+}
+
+// [DlssNr] NativeMotionFill over whatever the profile set: the validity check with its fill and the camera model's
+// vector for off-screen sources, on or off together. Not a profile knob, so it is the player's choice in every profile.
+void NativeDriver::ApplyMotionFill()
+{
+    if (!_producer)
+        return;
+
+    const bool fill = Config::Instance()->DlssNrNativeMotionFill.value_or_default();
+    auto& tune = _producer->Flow()->Tuning();
+    tune.validityFill = fill;
+    tune.offscreenModel = fill;
 }
 
 void NativeDriver::DrawFlowTuning()
@@ -567,6 +765,29 @@ void NativeDriver::DrawFlowTuning()
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", "Settings of the motion estimate for a kind of game. Default suits most games. "
                                 "Moving a control under Flow tuning saves your values as Custom, kept for this game.");
+
+    bool fill = config->DlssNrNativeMotionFill.value_or_default();
+
+    if (ImGui::Checkbox("Fill motion that cannot be matched##motionfill", &fill))
+    {
+        config->DlssNrNativeMotionFill = fill;
+        ApplyMotionFill();
+    }
+
+    if (ImGui::IsItemHovered())
+    {
+        // The off-screen part needs the camera model, which these flow settings can switch off (see
+        // OpticalFlowDx12::Settings::cameraPrior)
+        const bool noCameraModel =
+            _producer && (!_producer->Flow()->Tuning().cameraPrior || !_producer->Flow()->Tuning().globalCandidate ||
+                          _producer->Flow()->Tuning().smoothRadius <= 0);
+        ImGui::SetTooltip("%s%s",
+                          "What just came into view takes the camera's motion. In games without depth, motion "
+                          "that fails a two-way check is also replaced (about 0.2 ms).",
+                          noCameraModel ? "\nThe camera part needs the camera model, which is off with these Flow "
+                                          "tuning settings: not running now."
+                                        : "");
+    }
 
     // The depth finder's size and the alignment: for a game whose depth is not found, or does not line up.
     if (ImGui::TreeNode("Depth selection and alignment##nativedepthalign"))
@@ -732,7 +953,10 @@ void NativeDriver::DrawFlowTuning()
     ImGui::SameLine();
 
     if (ImGui::Button("Defaults##flowdefaults"))
+    {
         native::motion::ApplyProfile(Profile::Default, {}, tune, guides);
+        ApplyMotionFill();
+    }
 
     // A control moved: the values are the Custom profile now (saved with the ini), or Default again when they are its
     // values

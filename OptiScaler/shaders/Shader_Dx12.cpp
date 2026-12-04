@@ -101,7 +101,7 @@ bool Shader_Dx12::CreateComputePipeline(ID3D12Device* device, ID3D12PipelineStat
 
     // Compile if not using precompiled
     if (!Config::Instance()->UsePrecompiledShaders.value_or_default() && source)
-        shaderBlob = CompileShader(source, "CSMain", "cs_5_0");
+        shaderBlob.Attach(CompileShader(source, "CSMain", "cs_5_0")); // CompileShader returns an owned blob
 
     return CreateComputeShader(device, _rootSignature, pipelineState, shaderBlob.Get(),
                                CD3DX12_SHADER_BYTECODE(bytecode, bytecodeSize));

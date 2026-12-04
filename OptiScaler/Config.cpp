@@ -648,6 +648,7 @@ bool Config::Reload(std::filesystem::path iniPath)
         {
             SharpnessShader.set_from_config(readString("Sharpness", "Shader", true).transform(CodeToSharpnessShader));
             OverrideSharpness.set_from_config(readBool("Sharpness", "OverrideSharpness"));
+            SharpenAfterNr.set_from_config(readBool("Sharpness", "AfterNeuralRendering"));
 
             if (auto setting = readFloat("Sharpness", "Sharpness"); setting.has_value())
                 Sharpness.set_from_config(std::clamp(setting.value(), 0.0f, 1.3f));
@@ -757,6 +758,15 @@ bool Config::Reload(std::filesystem::path iniPath)
             DADepthScale.set_from_config(readFloat("CAS", "DADepthScale"));
             DADepthBias.set_from_config(readFloat("CAS", "DADepthBias"));
             DAClampOutput.set_from_config(readBool("CAS", "DAClampOutput"));
+
+            if (auto setting = readInt("CAS", "BabaModel"); setting.has_value())
+                BabaModel.set_from_config(std::clamp(setting.value(), 0, 1));
+
+            if (auto setting = readFloat("CAS", "BabaEdgeResponse"); setting.has_value())
+                BabaEdgeResponse.set_from_config(std::clamp(setting.value(), -1.0f, 1.0f));
+
+            if (auto setting = readInt("CAS", "BabaDebugView"); setting.has_value())
+                BabaDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
 
             MotionSharpnessDebug.set_from_config(readBool("CAS", "SharpenerDebug"));
         }
@@ -1384,6 +1394,9 @@ void Config::ReadDlssNr()
             DlssNrInputStructureStrength = std::clamp(DlssNrInputStructureStrength.value(), 0.0f, 3.0f);
     }
     DlssNrSpatialCompression.set_from_config(readBool("DlssNr", "SpatialCompression"));
+    DlssNrSpatialSmoothCurve.set_from_config(readBool("DlssNr", "SpatialSmoothCurve"));
+    DlssNrSpatialAutoAdjustCenter.set_from_config(readBool("DlssNr", "SpatialAutoAdjustCenter"));
+    DlssNrSpatialAreaPacking.set_from_config(readBool("DlssNr", "SpatialAreaPacking"));
     DlssNrSpatialCenterX.set_from_config(readFloat("DlssNr", "SpatialCenterX"));
     DlssNrSpatialCenterY.set_from_config(readFloat("DlssNr", "SpatialCenterY"));
     DlssNrSpatialWorkX.set_from_config(readFloat("DlssNr", "SpatialWorkX"));
@@ -1429,6 +1442,7 @@ void Config::ReadDlssNr()
     DlssNrNativeMotionProfile.set_from_config(
         readString("DlssNr", "NativeMotionProfile", true).transform(native::motion::ProfileFromIniText));
     DlssNrNativeMotionProfileCustom.set_from_config(readString("DlssNr", "NativeMotionProfileCustom"));
+    DlssNrNativeMotionFill.set_from_config(readBool("DlssNr", "NativeMotionFill"));
     DlssNrNativeMotion.set_from_config(readBool("DlssNr", "NativeMotion"));
     DlssNrNativeInput.set_from_config(readBool("DlssNr", "NativeInput"));
     DlssNrNativeUpscaler.set_from_config(readBool("DlssNr", "NativeUpscaler"));
@@ -1680,6 +1694,10 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     }
     out.SetValue("DlssNr", "SpatialCompression",
                  GetBoolValue(c.DlssNrSpatialCompression.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialSmoothCurve", GetBoolValue(c.DlssNrSpatialSmoothCurve.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialAutoAdjustCenter",
+                 GetBoolValue(c.DlssNrSpatialAutoAdjustCenter.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialAreaPacking", GetBoolValue(c.DlssNrSpatialAreaPacking.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialCenterX", GetFloatValue(c.DlssNrSpatialCenterX.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialCenterY", GetFloatValue(c.DlssNrSpatialCenterY.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialWorkX", GetFloatValue(c.DlssNrSpatialWorkX.value_for_config()).c_str());
@@ -1738,6 +1756,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
                  native::motion::ProfileIniText(c.DlssNrNativeMotionProfile.value_or_default()));
     out.SetValue("DlssNr", "NativeMotionProfileCustom",
                  c.DlssNrNativeMotionProfileCustom.value_for_config_or("").c_str());
+    out.SetValue("DlssNr", "NativeMotionFill", GetBoolValue(c.DlssNrNativeMotionFill.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeMotion", GetBoolValue(c.DlssNrNativeMotion.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeInput", GetBoolValue(c.DlssNrNativeInput.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeUpscaler",
@@ -2208,10 +2227,14 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("NativeDepthOffsetY", DlssNrNativeDepthOffsetY),
         NR_PROFILE_FIELD("NativeMotionProfile", DlssNrNativeMotionProfile),
         NR_PROFILE_FIELD("NativeMotionProfileCustom", DlssNrNativeMotionProfileCustom),
+        NR_PROFILE_FIELD("NativeMotionFill", DlssNrNativeMotionFill),
         NR_PROFILE_FIELD("NativeUpscalerPass", DlssNrNativeUpscalerPass),
         NR_PROFILE_FIELD("NativeLowLatencyBoost", DlssNrNativeLowLatencyBoost),
         NR_PROFILE_FIELD("NativeLowLatencyDxvkGameThread", DlssNrNativeLowLatencyDxvkGameThread),
         NR_PROFILE_FIELD("SpatialCompression", DlssNrSpatialCompression),
+        NR_PROFILE_FIELD("SpatialSmoothCurve", DlssNrSpatialSmoothCurve),
+        NR_PROFILE_FIELD("SpatialAutoAdjustCenter", DlssNrSpatialAutoAdjustCenter),
+        NR_PROFILE_FIELD("SpatialAreaPacking", DlssNrSpatialAreaPacking),
         NR_PROFILE_FIELD("SpatialCenterX", DlssNrSpatialCenterX),
         NR_PROFILE_FIELD("SpatialCenterY", DlssNrSpatialCenterY),
         NR_PROFILE_FIELD("SpatialWorkX", DlssNrSpatialWorkX),
@@ -2744,6 +2767,8 @@ bool Config::SaveIni()
         ini.SetValue("Sharpness", "OverrideSharpness",
                      GetBoolValue(Instance()->OverrideSharpness.value_for_config()).c_str());
         ini.SetValue("Sharpness", "Sharpness", GetFloatValue(Instance()->Sharpness.value_for_config()).c_str());
+        ini.SetValue("Sharpness", "AfterNeuralRendering",
+                     GetBoolValue(Instance()->SharpenAfterNr.value_for_config()).c_str());
     }
 
     // CAS
@@ -2762,6 +2787,10 @@ bool Config::SaveIni()
         ini.SetValue("CAS", "DADepthScale", GetFloatValue(Instance()->DADepthScale.value_for_config()).c_str());
         ini.SetValue("CAS", "DADepthBias", GetFloatValue(Instance()->DADepthBias.value_for_config()).c_str());
         ini.SetValue("CAS", "DAClampOutput", GetBoolValue(Instance()->DAClampOutput.value_for_config()).c_str());
+
+        ini.SetValue("CAS", "BabaModel", GetIntValue(Instance()->BabaModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaEdgeResponse", GetFloatValue(Instance()->BabaEdgeResponse.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaDebugView", GetIntValue(Instance()->BabaDebugView.value_for_config()).c_str());
 
         ini.SetValue("CAS", "SharpenerDebug",
                      GetBoolValue(Instance()->MotionSharpnessDebug.value_for_config()).c_str());

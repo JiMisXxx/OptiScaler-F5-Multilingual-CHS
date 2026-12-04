@@ -4,6 +4,7 @@
 
 #include <native/DebugPreviewVk.h>
 #include <native/FlowDiagnosticUi.h>
+#include <native/FpsLog.h>
 #include <native/GuideRunner.h>
 #include <native/NativeDriver.h>
 #include <native/VkFrameSource.h>
@@ -13,6 +14,7 @@
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <dlssnr/DlssNr_FinishedVk.h>
 #include <dlssnr/DlssNr_FinishedVkRules.h>
+#include <dlssnr/DlssNr_OpticalMotion.h>
 #include <framegen/IFGFeature.h>
 #include <misc/IdentifyGpu.h>
 #include <resource_tracking/GenericDepth_Vk.h>
@@ -40,6 +42,10 @@ native::VkFrameSource g_source;
 std::mutex g_runMutex;
 native::FlowDiagnosticUi g_ui;
 native::DebugPreviewVk g_preview;
+// The frame rate after a settings change (native/FpsLog.h), under g_runMutex: fed once per game present (F5Low's
+// generated frames go through its driver entry, not this hook). No XeFG shown-frame total on Vulkan: the shown rate
+// says "?" while frame generation runs.
+native::fpslog::Tracker g_fps;
 
 bool VulkanMenu()
 {
@@ -74,11 +80,30 @@ std::unique_ptr<native::GuideRunner> g_guideRunner;
 std::atomic<bool> g_fpWanted { false };
 // NR ran on the last present from the game's guides
 std::atomic<bool> g_fpRan { false };
+// The last present went to the Vulkan frame generation bridge's D3D12 swapchain
+bool g_bridgedPresent = false;
 
 // When the last present that ran NR from the game's guides was, or Finished Picture last wanted one (steady
 // milliseconds)
 double g_fpActiveMs = 0.0;
 constexpr double kFpIdleMs = 10000.0; // as the other NR paths: ten seconds off, and the pass goes
+
+// [DlssNr] MotionSource=optical (dlssnr/DlssNr_OpticalMotion.h): the present the flow was last measured for (0: none),
+// and the guides handed to the Finished Picture list, held kFlowHeld presents: past the guide runner's ring
+// (GuideRunner::kRing), which has waited for the list that read them by then. The producer makes its guides again at a
+// size change while that list may still run.
+uint64_t g_flowPresent = 0;
+constexpr uint32_t kFlowHeld = 4;
+Microsoft::WRL::ComPtr<ID3D12Resource> g_flowHeld[kFlowHeld][2];
+uint32_t g_flowNext = 0;
+
+void ReleaseFlowHeld()
+{
+    for (auto& held : g_flowHeld)
+        held[0].Reset(), held[1].Reset();
+
+    g_flowPresent = 0;
+}
 
 // Frame generation on this swapchain: OptiScaler's own (FSR FG, DLSS-G output, ...) or the game's DLSS-G. Finished
 // Picture takes its pictures from the game's present, which these replace or follow with frames of their own: a later
@@ -196,11 +221,37 @@ bool RunGameGuides(const DlssNr::FinishedVk::Guides& taken, uint64_t presentCoun
         }
     }
 
+    // MotionSource=optical: the flow measured on this picture with the game's depth, in a list on the same queue just
+    // before the guide runner's, which then takes it in place of the game's motion. Without guides this present (the
+    // first frame after a reset has no previous picture yet) the game's motion for this one; the flow's history goes
+    // on from every present the producer took, and starts over after one it did not.
+    DlssNr::FinishedGameFlow gameFlow;
+    bool flowRan = false;
+
+    // Not yet on the Vulkan frame generation bridge: the game's motion there (Optical F5Low's on the bridge needs a
+    // game run first; the menu says so)
+    if (native::NativeDriver::OpticalForNrWanted() && !g_bridgedPresent)
+    {
+        native::NativeDriver::GameGuideFlow flow;
+        flowRan = g_driver.RunFlowOnGameGuides(g_source, input,
+                                               DlssNr::OpticalMotion::FlowContinues(g_flowPresent, presentCount), flow);
+
+        g_flowPresent = flow.submitted ? presentCount : 0;
+
+        if (flowRan)
+        {
+            g_flowHeld[g_flowNext][0] = flow.motion;
+            g_flowHeld[g_flowNext][1] = flow.mask;
+            g_flowNext = (g_flowNext + 1) % kFlowHeld;
+            gameFlow = { flow.motion, flow.mask, flow.reset };
+        }
+    }
+
     const auto apply = [&](ID3D12GraphicsCommandList* cmd, const native::FrameInput& in)
     {
-        return DlssNr::ApplyFinishedGameGuides(g_source.Queue(), cmd, in.picture, in.game.depth, in.game.motion,
-                                               in.game.frame, ToDxgiSpace(in.colorSpace), in.pictureState,
-                                               native::PresentEpoch(native::Api::Vulkan, 0, presentCount));
+        return DlssNr::ApplyFinishedGameGuides(
+            g_source.Queue(), cmd, in.picture, in.game.depth, in.game.motion, in.game.frame, ToDxgiSpace(in.colorSpace),
+            in.pictureState, native::PresentEpoch(native::Api::Vulkan, 0, presentCount), flowRan ? &gameFlow : nullptr);
     };
 
     native::FrameOutput output;
@@ -253,6 +304,9 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
     if (!lock.owns_lock())
         return;
 
+    // NR on the D3D12 pass (Finished Picture, Optical F5Low's NR) is what CurrentModelResolutionPercent reports
+    native::LogFpsAfterChange(g_fps, false, NativeMotionVk::NrOnlyRunning());
+
     // The depth finder closes the frame first (whether or not the producer runs, as on D3D12), so the frame source
     // hands over this frame's copy.
     uint32_t width = 0, height = 0;
@@ -264,9 +318,12 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
     // to the D3D12 swapchain: every present is handled, producer or not.
     const bool bridged = VkPresentBridge::Active(present->pSwapchains[0]);
     g_source.SetBridged(bridged);
+    g_bridgedPresent = bridged;
 
-    // Finished Picture, while the game calls its own DLSS: its guides, not Optical F5Low's motion. Not with frame
-    // generation or the bridge (said in the status line), and no present is touched until a capture is ready.
+    // Finished Picture, while the game calls its own DLSS: its guides, not Optical F5Low's motion. Not with FSR FG or
+    // DLSS-G output on the Vulkan swapchain (said in the status line), and no present is touched until a capture is
+    // ready. On the frame generation bridge every output takes NR's picture: the bridge copies it to frame
+    // generation's swapchain after NR wrote it.
     const uint64_t presentCount = State::Instance().vulkanPresentCount.load(std::memory_order_relaxed);
     g_source.TrimGuides(presentCount);
     const auto& cfg = *Config::Instance();
@@ -277,7 +334,8 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
 
     LetGoWhenIdle(presentCount);
 
-    // Whether this present can take a capture at all: not under the bridge or frame generation, and only a picture NR
+    // Whether this present can take a capture at all: not with FSR FG or DLSS-G on the Vulkan swapchain, not the moment
+    // NR at the game's upscaler call on the bridge stopped (its list may still run), and only a picture NR
     // can read (the shared formats, and the colour spaces VkFrameSource maps: sRGB, HDR10 and scRGB; HLG, Display P3
     // and the rest would be decoded as SDR). Said in the status line, and the capture records nothing meanwhile.
     std::string blocked;
@@ -289,12 +347,11 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
         VkFormat sharedFormat = VK_FORMAT_UNDEFINED;
         DXGI_FORMAT dxgiFormat = DXGI_FORMAT_UNKNOWN;
 
-        if (bridged)
-            blocked =
-                "Finished Picture does not run on the Vulkan frame generation bridge yet. Turn the bridge route off, "
-                "or pick After Super Resolution.";
-        else if (const auto fgBlock = DlssNr::FinishedVkRules::BlockedByFrameGeneration(
-                     OptiFrameGenerationOn(), State::Instance().activeFgOutput == FGOutput::F5Low,
+        if (bridged &&
+            DlssNr::FinishedVkRules::OtherPlacementSettling(Util::MillisecondsNow(), DlssNr::UpscalerSeamUsedMs()))
+            blocked = "Switching NR Pass at: Finished Picture starts in a moment.";
+        else if (const auto fgBlock = DlssNr::FinishedVkRules::BlockedOnPresent(
+                     bridged, OptiFrameGenerationOn(), State::Instance().activeFgOutput == FGOutput::F5Low,
                      GameDlssgGenerates(presentCount));
                  fgBlock != DlssNr::FinishedVkRules::FgBlock::None)
             blocked = DlssNr::FinishedVkRules::FgBlockText(fgBlock);
@@ -373,7 +430,11 @@ void OnPresent(VkQueue queue, VkPresentInfoKHR* present, VkDevice device, VkPhys
 
     if (guides)
     {
-        g_fpRan.store(RunGameGuides(taken, presentCount), std::memory_order_relaxed);
+        const bool ran = RunGameGuides(taken, presentCount);
+        g_fpRan.store(ran, std::memory_order_relaxed);
+
+        if (ran && bridged)
+            DlssNr::NoteFinishedPresentRan();
     }
     else if (producing)
     {
@@ -482,6 +543,8 @@ void OnDeviceDestroyed(VkDevice device)
         g_guideRunner.reset();
     }
 
+    // Its lists are done (waited for above): the flow it read can go
+    ReleaseFlowHeld();
     g_source.OnDeviceDestroyed(device);
     DlssNr::FinishedVk::OnDeviceDestroyed(device);
 
@@ -515,12 +578,23 @@ void DrawStatus()
         // Finished Picture from the game's own guides: what NR says about the picture is the status
         const std::string status = DlssNr::FinishedPictureStatus();
         ImGui::TextDisabled("%s", status.empty() ? "Waiting for a finished picture." : status.c_str());
+
+        // MotionSource=optical, and the flow could not start: NR keeps the game's motion, the line says why
+        if (native::NativeDriver::OpticalForNrWanted() && g_driver.Failed())
+            g_driver.DrawStatus();
     }
     else if (g_frameGenerationMode)
     {
         ImGui::TextDisabled("Waiting for the game to make a new swapchain for frame generation (it was told to). If "
                             "nothing changes, switch the game's window mode or resolution once. OptiFG (Upscaler) and "
                             "an output must be set when the game starts.");
+    }
+    else if (g_driver.GetStatus() == native::NativeDriver::Status::OpticalForGame)
+    {
+        // The flow ran beside the game's DLSS (MotionSource=optical), and Finished Picture takes no capture now:
+        // nothing runs until the game's DLSS calls come back
+        ImGui::TextDisabled("Optical F5Low motion for Neural Rendering waits for the game's DLSS (with Finished "
+                            "Picture on).");
     }
     else
     {

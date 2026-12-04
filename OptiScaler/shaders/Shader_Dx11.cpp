@@ -115,7 +115,7 @@ HRESULT Shader_Dx11::CreateComputeShader(ID3D11Device* device, ID3D11ComputeShad
 
     // Compile if not using precompiled
     if (!Config::Instance()->UsePrecompiledShaders.value_or_default() && shaderCode)
-        shaderBlob = CompileShader(shaderCode, "CSMain", "cs_5_0");
+        shaderBlob.Attach(CompileShader(shaderCode, "CSMain", "cs_5_0")); // CompileShader returns an owned blob
 
     auto shaderBlob_p = shaderBlob.Get();
 
