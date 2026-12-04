@@ -263,6 +263,8 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
 
     SetInitParameters(InParameters);
 
+    FakeHdr = std::make_unique<FakeHdr_Dx11>("FakeHDR", InDevice);
+
     // The list has to be recording, and what is recorded on it has to run.
     //
     // Every command list here is closed the moment it is created, and the note this replaces said
@@ -689,6 +691,28 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         {
             LOG_ERROR("Can't copy output texture back!");
             break;
+        }
+
+        // Fake HDR runs here, on the D3D11 side of the bridge, after the upscale has been
+        // copied back to the game's output. Writing the D3D12 shared output from the
+        // upscale pipeline hangs this bridge; this is the same path plain D3D11 uses.
+        if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default() &&
+            cache.ParamOutput[resourceFrame] != nullptr)
+        {
+            auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
+                                                 Config::Instance()->FakeHdrRadius1.value_or_default(),
+                                                 Config::Instance()->FakeHdrRadius2.value_or_default());
+            settings.LinearInput = IsHdr();
+
+            auto gameOutput = cache.ParamOutput[resourceFrame];
+            if (FakeHdr->CreateBufferResource(Device, gameOutput) && FakeHdr->CanRender())
+            {
+                InDeviceContext->CopyResource(FakeHdr->Buffer(), gameOutput);
+
+                if (!FakeHdr->Dispatch(InDeviceContext, (ID3D11Texture2D*) FakeHdr->Buffer(),
+                                       (ID3D11Texture2D*) gameOutput, settings))
+                    Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
+            }
         }
 
         evalResult = true;
