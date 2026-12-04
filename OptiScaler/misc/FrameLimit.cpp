@@ -1,18 +1,25 @@
 #include "pch.h"
 #include "FrameLimit.h"
+#include "FrameLimitClock.h"
 
 #include "Config.h"
 #include "State.h"
 // #include "hooks/D3D11Hooks.h"
 
+// Nanoseconds on the performance counter: a clock Windows never sets back or forward (FrameLimitClock.h)
 inline uint64_t FrameLimit::get_timestamp()
 {
-    FILETIME fileTime;
-    GetSystemTimePreciseAsFileTime(&fileTime);
+    static const uint64_t frequency = []
+    {
+        LARGE_INTEGER f {};
+        QueryPerformanceFrequency(&f);
+        return static_cast<uint64_t>(f.QuadPart);
+    }();
 
-    uint64_t time = (static_cast<uint64_t>(fileTime.dwHighDateTime) << 32) | fileTime.dwLowDateTime;
+    LARGE_INTEGER counter {};
+    QueryPerformanceCounter(&counter);
 
-    return time * 100;
+    return FrameLimitClock::TicksToNs(static_cast<uint64_t>(counter.QuadPart), frequency);
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/sync/using-waitable-timer-objects

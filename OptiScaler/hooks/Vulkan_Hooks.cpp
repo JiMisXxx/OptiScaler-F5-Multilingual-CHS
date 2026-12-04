@@ -1597,6 +1597,16 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
             native::lowlatency::OnPresentBegin(
                 const_cast<IUnknown*>(static_cast<const IUnknown*>(lowLatencyTarget.device)));
     };
+    const auto lowLatencyFinished = [&]
+    {
+        native::lowlatency::DxvkSiteLock siteLock(dxvkBridged);
+
+        if (lowLatencyTarget.api == native::lowlatency::Api::Vulkan)
+            native::lowlatency::OnPresentFinishedVulkan(presentDevice);
+        else
+            native::lowlatency::OnPresentFinished(
+                const_cast<IUnknown*>(static_cast<const IUnknown*>(lowLatencyTarget.device)));
+    };
     const auto lowLatencyEnd = [&]
     {
         native::lowlatency::DxvkSiteLock siteLock(dxvkBridged);
@@ -1608,7 +1618,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
                 const_cast<IUnknown*>(static_cast<const IUnknown*>(lowLatencyTarget.device)));
     };
 
-    // The sleep is inside OnPresentEnd, so the low-latency time is both calls together
+    // The sleep is inside OnPresentEnd, so the low-latency time is the three calls together (not the limiter's wait)
     double lowLatencyMs = 0.0;
 
     if (lowLatency)
@@ -1640,6 +1650,23 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
         DeferredRelease::Process();
 
     _presentTiming.Record(Stage::Present, Util::MillisecondsNow() - presentStartMs);
+
+    // PRESENT_END now, then OptiScaler's frame limiter (not with the bridge: its D3D12 present below is paced), then
+    // the Sleep and the next frame's SIMULATION_START: the limiter's wait is neither the present's nor the next frame's
+    // simulation time (TechvibeCoder07, PR #364)
+    // (With the bridge nothing waits between them: OnPresentEnd sends PRESENT_END itself, in one lock scope with dxvk)
+    if (lowLatency && !bridged)
+    {
+        const auto begin = Util::MillisecondsNow();
+        lowLatencyFinished();
+        lowLatencyMs += Util::MillisecondsNow() - begin;
+    }
+
+    // Unsure about Vulkan Reflex fps limit and if that could be causing an issue here
+    if (!bridged && !State::Instance().reflexLimitsFps && !native::lowlatency::OwnsFrameCap())
+        FrameLimit::sleep(nativeFgPresent ? native::lowlatency::ShownPerRendered(nativeFg->IsGenerating(),
+                                                                                 nativeFg->GetInterpolatedFrameCount())
+                                          : 1);
 
     if (lowLatency)
     {
@@ -1673,12 +1700,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
             VkPresentBridge::WantsNewSwapchain(pPresentInfo->pSwapchains[0]))
             result = VK_ERROR_OUT_OF_DATE_KHR;
 
-        // Unsure about Vulkan Reflex fps limit and if that could be causing an issue here
-        if (!State::Instance().reflexLimitsFps && !native::lowlatency::OwnsFrameCap())
-            FrameLimit::sleep(nativeFgPresent
-                                  ? native::lowlatency::ShownPerRendered(nativeFg->IsGenerating(),
-                                                                         nativeFg->GetInterpolatedFrameCount())
-                                  : 1);
+        // (OptiScaler's frame limiter waited above, before the low latency Sleep)
 
         // A changed present mode override needs a new swapchain: suboptimal after the present asks for one
         // (OUT_OF_DATE from an acquire is fatal to Enshrouded)
