@@ -223,9 +223,10 @@ void XeLL::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
     case MarkerType::PRESENT_END:
         add_marker(frame_id, XELL_PRESENT_END);
         break;
-    // case MarkerType::INPUT_SAMPLE:
-    //     add_marker(marker_params.frame_id, XELL_INPUT_SAMPLE);
-    // break;
+    // The game's own input sample marker (Reflex sends one when the game does), forwarded as XeLL's
+    case MarkerType::INPUT_SAMPLE:
+        add_marker(frame_id, XELL_INPUT_SAMPLE);
+        break;
     default:
         break;
     }
