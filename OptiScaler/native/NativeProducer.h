@@ -20,6 +20,8 @@
 #include <memory>
 #include <string>
 
+class FakeHdr_Dx12;
+
 namespace native
 {
 
@@ -108,7 +110,7 @@ class NativeProducer
         long deviceRemoved = 0;          // the device's removed reason at that moment (0: not removed)
     };
 
-    NativeProducer() = default;
+    NativeProducer();
     ~NativeProducer();
 
     NativeProducer(const NativeProducer&) = delete;
@@ -147,6 +149,7 @@ class NativeProducer
 
     std::unique_ptr<OpticalFlowDx12> _flow;
     std::unique_ptr<TrustMaskDx12> _trust;
+    std::unique_ptr<FakeHdr_Dx12> _fakeHdr;
     ID3D12Device* _device = nullptr;
     ID3D12CommandAllocator* _allocators[kRing] = {};
     ID3D12GraphicsCommandList* _list = nullptr;
