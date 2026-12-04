@@ -1229,6 +1229,7 @@ void Config::ReadDlssNr()
     DlssNrVitEveryPlain.set_from_config(readUInt("DlssNr", "VitEveryPlain"));
     if (DlssNrVitEveryPlain.value_or_default() < 1u || DlssNrVitEveryPlain.value_or_default() > 2u)
         DlssNrVitEveryPlain = std::clamp<uint32_t>(DlssNrVitEveryPlain.value_or_default(), 1u, 2u);
+    DlssNrVitReuseCopyFp8.set_from_config(readBool("DlssNr", "VitReuseCopyFp8"));
     DlssNrDetailReuse.set_from_config(readBool("DlssNr", "DetailReuse"));
     DlssNrDetailReuseDebug.set_from_config(readBool("DlssNr", "DetailReuseDebug"));
     DlssNrDetailReuseSteady.set_from_config(readFloat("DlssNr", "DetailReuseSteady"));
@@ -1593,6 +1594,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "Precision", GetIntValue(c.DlssNrPrecision.value_for_config()).c_str());
     out.SetValue("DlssNr", "VitEvery", GetIntValue(c.DlssNrVitEvery.value_for_config()).c_str());
     out.SetValue("DlssNr", "VitEveryPlain", GetIntValue(c.DlssNrVitEveryPlain.value_for_config()).c_str());
+    out.SetValue("DlssNr", "VitReuseCopyFp8", GetBoolValue(c.DlssNrVitReuseCopyFp8.value_for_config()).c_str());
     out.SetValue("DlssNr", "DetailReuse", GetBoolValue(c.DlssNrDetailReuse.value_for_config()).c_str());
     out.SetValue("DlssNr", "DetailReuseDebug", GetBoolValue(c.DlssNrDetailReuseDebug.value_for_config()).c_str());
     out.SetValue("DlssNr", "DetailReuseSteady", GetFloatValue(c.DlssNrDetailReuseSteady.value_for_config()).c_str());
@@ -2090,6 +2092,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("ScalingDownscaler", DlssNrScalingDownscaler),
         NR_PROFILE_FIELD("VitEvery", DlssNrVitEvery),
         NR_PROFILE_FIELD("VitEveryPlain", DlssNrVitEveryPlain),
+        NR_PROFILE_FIELD("VitReuseCopyFp8", DlssNrVitReuseCopyFp8),
         NR_PROFILE_FIELD("DetailReuse", DlssNrDetailReuse),
         NR_PROFILE_FIELD("DetailReuseSteady", DlssNrDetailReuseSteady),
         NR_PROFILE_FIELD("DetailReuseFill", DlssNrDetailReuseFill),

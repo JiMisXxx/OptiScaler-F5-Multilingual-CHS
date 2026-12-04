@@ -332,6 +332,10 @@ class Config
     CustomOptional<uint32_t> DlssNrPrecision { 0 }; // 0 NVIDIA FP8 (default), 4 Experimental NVFP4 hybrid
     CustomOptional<uint32_t> DlssNrVitEvery { 2 };  // NVIDIA model: compute the ViT bottleneck every N-th frame (1 = always; 2 = every other frame, default), reuse it in between
     CustomOptional<uint32_t> DlssNrVitEveryPlain { 2 }; // the same for the plain fp16 kernel set (used by some modified DLSS-NR DLLs); VitEvery is the fp8 set
+    // Not Vulkan (D3D12, and D3D11 with DLSS on 12): reuse the fp8 set through our own copy of the bottleneck too (as
+    // Vulkan does), instead of skipping the run and keeping the DLL's result. Off by default (from TechvibeCoder07, PR
+    // #364).
+    CustomOptional<bool> DlssNrVitReuseCopyFp8 { false };
     // Reuse detail between frames (dlssnr/DlssNrDetailReuse.h, shaders/dlssnr/DlssNr_DetailReuse.inl): run the model
     // every other frame and move the last frame's detail onto the new input in between. D3D12, NR after SR only, and
     // off while frame generation is on. Experimental, off by default.

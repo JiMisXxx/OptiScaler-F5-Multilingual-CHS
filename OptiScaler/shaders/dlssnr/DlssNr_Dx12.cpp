@@ -6156,18 +6156,20 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         const auto tuning = PassTuning(cfg, pass);
 
         MakeModelWritable(passOutput);
-        // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how often to compute the bottleneck,
-        // and the frame slot (successfulDispatches counts NR frames and is constant across one frame's passes, so all passes compute on the
-        // same frame and all reuse on the next; see DlssNrVitReuse.h for why the passes must not be offset)
-        // While detail reuse runs, full frames are every other frame: a ViT slot keyed to them would compute only
-        // every fourth game frame (or never, on the odd parity), so the bottleneck is computed every time.
-        // The edit cache likewise: the model runs one frame in N.
-        // Copy mode (DlssNrVitReuse.h): the plain set always reuses through our own copy of the ViT output. A Vulkan game
-        // reaching this through the D3D12 bridge (IFeature_VkwDx12) uses it for the fp8 set too: on the native Vulkan path
-        // the kept result was overwritten between frames (dark scenes flashed), and the copy does not depend on it staying.
+        // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how
+        // often to compute the bottleneck, and the frame slot (successfulDispatches counts NR frames and is constant
+        // across one frame's passes, so all passes compute on the same frame and all reuse on the next; see
+        // DlssNrVitReuse.h for why the passes must not be offset). While detail reuse runs, full frames are every other
+        // frame: a ViT slot keyed to them would compute only every fourth game frame (or never, on the odd parity), so
+        // the bottleneck is computed every time. The edit cache likewise: the model runs one frame in N. Copy mode
+        // (DlssNrVitReuse.h): the plain set always reuses through our own copy of the ViT output. A Vulkan game
+        // reaching this through the D3D12 bridge (IFeature_VkwDx12) uses it for the fp8 set too: on the native Vulkan
+        // path the kept result was overwritten between frames (dark scenes flashed), and the copy does not depend on it
+        // staying. D3D12 games use it for the fp8 set only when [DlssNr] VitReuseCopyFp8 asks (TechvibeCoder07, PR
+        // #364).
         const bool vitEveryFrame = reusePlan.active || cachePlan.runs;
         const unsigned copySets =
-            DlssNrVitReuse::kCopyPlain | (State::Instance().api == Vulkan ? DlssNrVitReuse::kCopyFp8 : 0u);
+            DlssNrVitReuse::CopySets(State::Instance().api == Vulkan, cfg.DlssNrVitReuseCopyFp8.value_or_default());
         DlssNrNative::BeginEvaluate(passFeature, passReset,
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
