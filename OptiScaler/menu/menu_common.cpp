@@ -2719,12 +2719,15 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             const bool showGpuHotspot = config->FpsOverlayShowGpuHotspot.value_or_default();
             const bool showGpuPower = config->FpsOverlayShowGpuPower.value_or_default();
             const bool showGpuUsage = config->FpsOverlayShowGpuUsage.value_or_default();
+            const bool showGpuClock = config->FpsOverlayShowGpuClock.value_or_default();
             const bool showCpuTemp = config->FpsOverlayShowCpuTemp.value_or_default();
             const bool showCpuHotspot = config->FpsOverlayShowCpuHotspot.value_or_default();
             const bool showCpuUsage = config->FpsOverlayShowCpuUsage.value_or_default();
-            const bool needGpu =
-                overlayType >= FpsOverlay_Simple && (showGpuTemp || showGpuHotspot || showGpuPower || showGpuUsage);
-            const bool needCpu = overlayType >= FpsOverlay_Simple && (showCpuTemp || showCpuHotspot || showCpuUsage);
+            const bool showCpuClock = config->FpsOverlayShowCpuClock.value_or_default();
+            const bool needGpu = overlayType >= FpsOverlay_Simple &&
+                                 (showGpuTemp || showGpuHotspot || showGpuPower || showGpuUsage || showGpuClock);
+            const bool needCpu =
+                overlayType >= FpsOverlay_Simple && (showCpuTemp || showCpuHotspot || showCpuUsage || showCpuClock);
 
             static OverlayTelemetry::GpuMetrics gpuMetrics {};
             static OverlayTelemetry::CpuMetrics cpuMetrics {};
@@ -2741,9 +2744,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     previousTelemetryPoll = now;
 
                     if (needGpu)
-                        gpuMetrics = OverlayTelemetry::QueryGpu(state);
+                        gpuMetrics = OverlayTelemetry::QueryGpu(state, showGpuClock);
                     if (needCpu)
-                        cpuMetrics = OverlayTelemetry::QueryCpu(state);
+                        cpuMetrics = OverlayTelemetry::QueryCpu(state, showCpuClock);
                 }
             }
 
@@ -2767,6 +2770,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 const bool hasGpuTemp = showGpuTemp && gpuMetrics.tempC.has_value();
                 const bool hasGpuPower = showGpuPower && gpuMetrics.powerW.has_value();
                 const bool hasGpuUsage = showGpuUsage && gpuMetrics.usagePercent.has_value();
+                const bool hasGpuClock = showGpuClock && gpuMetrics.clockMhz.has_value();
 
                 std::string gpuValues;
                 int gpuValueCount = 0;
@@ -2776,12 +2780,20 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     appendValue(gpuValues, gpuValueCount, StrFmt("%.0f W", gpuMetrics.powerW.value()));
                 if (hasGpuUsage)
                     appendValue(gpuValues, gpuValueCount, StrFmt("%.0f%%", gpuMetrics.usagePercent.value()));
+                if (hasGpuClock)
+                    appendValue(gpuValues, gpuValueCount, StrFmt("%.0f MHz", gpuMetrics.clockMhz.value()));
 
                 if (gpuValueCount > 0)
                 {
                     std::string gpuText;
                     if (gpuValueCount == 1 && !hasGpuTemp)
-                        gpuText = StrFmt(hasGpuPower ? "GPU Power: %s" : "GPU Usage: %s", gpuValues.c_str());
+                    {
+                        // Say which reading the lone value is: clock, power or usage
+                        const char* label = hasGpuClock   ? "GPU Clock: %s"
+                                            : hasGpuPower ? "GPU Power: %s"
+                                                          : "GPU Usage: %s";
+                        gpuText = StrFmt(label, gpuValues.c_str());
+                    }
                     else
                         gpuText = "GPU: " + gpuValues;
 
@@ -2799,6 +2811,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             {
                 const bool hasCpuTemp = showCpuTemp && cpuMetrics.tempC.has_value();
                 const bool hasCpuUsage = showCpuUsage && cpuMetrics.usagePercent.has_value();
+                const bool hasCpuClock = showCpuClock && cpuMetrics.clockMhz.has_value();
 
                 std::string cpuValues;
                 int cpuValueCount = 0;
@@ -2806,12 +2819,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     appendValue(cpuValues, cpuValueCount, StrFmt("%.0f C", cpuMetrics.tempC.value()));
                 if (hasCpuUsage)
                     appendValue(cpuValues, cpuValueCount, StrFmt("%.0f%%", cpuMetrics.usagePercent.value()));
+                if (hasCpuClock)
+                    appendValue(cpuValues, cpuValueCount, StrFmt("%.0f MHz", cpuMetrics.clockMhz.value()));
 
                 if (cpuValueCount > 0)
                 {
                     std::string cpuText;
                     if (cpuValueCount == 1 && !hasCpuTemp)
-                        cpuText = StrFmt("CPU Usage: %s", cpuValues.c_str());
+                        cpuText = StrFmt(hasCpuClock ? "CPU Clock: %s" : "CPU Usage: %s", cpuValues.c_str());
                     else
                         cpuText = "CPU: " + cpuValues;
 
@@ -9114,9 +9129,10 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         ImGui::Spacing();
         ImGui::TextUnformatted("Hardware (Simple and above)");
         MenuCommon::ShowHelpMarker(
-            "GPU: the driver (temp, hotspot, power), Windows' engine counters (usage). CPU temperature: HWiNFO, MSI "
-            "Afterburner, "
-            "Core Temp or an AMD APU's driver. CPU usage: Windows' CPU times.");
+            "GPU: the driver (temp, hotspot, power, clock), Windows' engine counters (usage). CPU temperature: HWiNFO, "
+            "MSI Afterburner, "
+            "Core Temp or an AMD APU's driver. CPU usage: Windows' CPU times. CPU clock: Windows' PDH frequency "
+            "counters, /proc/cpuinfo under Proton.");
 
         // What the last CPU poll found; opening the menu polls nothing. Until a CPU row has been on once, the CPU
         // options stay open: whether a sensor app is running is not known yet.
@@ -9146,6 +9162,12 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         if (ImGui::Checkbox("GPU Usage", &gpuUsage))
             config->FpsOverlayShowGpuUsage = gpuUsage;
         ShowTooltip("Busiest GPU engine utilization; appended to GPU temp/power when enabled");
+
+        bool gpuClock = config->FpsOverlayShowGpuClock.value_or_default();
+        if (ImGui::Checkbox("GPU Clock", &gpuClock))
+            config->FpsOverlayShowGpuClock = gpuClock;
+        ShowTooltip("The graphics core's current clock, as the driver reports it (NVML / NVAPI, ADL or amdgpu hwmon "
+                    "under Proton); appended to the GPU row when enabled");
 
         ImGui::NextColumn();
 
@@ -9181,6 +9203,13 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         if (ImGui::Checkbox("CPU Usage", &cpuUsage))
             config->FpsOverlayShowCpuUsage = cpuUsage;
         ShowTooltip("Total CPU utilization; appended to CPU temp when enabled");
+
+        bool cpuClock = config->FpsOverlayShowCpuClock.value_or_default();
+        if (ImGui::Checkbox("CPU Clock", &cpuClock))
+            config->FpsOverlayShowCpuClock = cpuClock;
+        ShowTooltip("The whole CPU's effective clock, boost included: Windows' PDH counters (every Intel and AMD CPU), "
+                    "else HWiNFO, MSI Afterburner, Core Temp or an AMD APU's driver; /proc/cpuinfo under Proton. "
+                    "Appended to the CPU row when enabled");
 
         ImGui::Columns(1);
 

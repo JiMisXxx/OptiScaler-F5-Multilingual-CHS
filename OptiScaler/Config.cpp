@@ -701,9 +701,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             FpsOverlayShowGpuHotspot.set_from_config(readBool("Menu", "FpsOverlayShowGpuHotspot"));
             FpsOverlayShowGpuPower.set_from_config(readBool("Menu", "FpsOverlayShowGpuPower"));
             FpsOverlayShowGpuUsage.set_from_config(readBool("Menu", "FpsOverlayShowGpuUsage"));
+            FpsOverlayShowGpuClock.set_from_config(readBool("Menu", "FpsOverlayShowGpuClock"));
             FpsOverlayShowCpuTemp.set_from_config(readBool("Menu", "FpsOverlayShowCpuTemp"));
             FpsOverlayShowCpuHotspot.set_from_config(readBool("Menu", "FpsOverlayShowCpuHotspot"));
             FpsOverlayShowCpuUsage.set_from_config(readBool("Menu", "FpsOverlayShowCpuUsage"));
+            FpsOverlayShowCpuClock.set_from_config(readBool("Menu", "FpsOverlayShowCpuClock"));
 
             if (auto setting = readFloat("Menu", "FpsOverlayAlpha"); setting.has_value())
                 FpsOverlayAlpha.set_from_config(std::clamp(setting.value(), 0.0f, 1.0f));
@@ -2851,12 +2853,16 @@ bool Config::SaveIni()
                      GetBoolValue(Instance()->FpsOverlayShowGpuPower.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowGpuUsage",
                      GetBoolValue(Instance()->FpsOverlayShowGpuUsage.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowGpuClock",
+                     GetBoolValue(Instance()->FpsOverlayShowGpuClock.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowCpuTemp",
                      GetBoolValue(Instance()->FpsOverlayShowCpuTemp.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowCpuHotspot",
                      GetBoolValue(Instance()->FpsOverlayShowCpuHotspot.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowCpuUsage",
                      GetBoolValue(Instance()->FpsOverlayShowCpuUsage.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowCpuClock",
+                     GetBoolValue(Instance()->FpsOverlayShowCpuClock.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayAlpha", GetFloatValue(Instance()->FpsOverlayAlpha.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsScale", GetFloatValue(Instance()->FpsScale.value_for_config()).c_str());
         ini.SetValue("Menu", "FontSize", GetFloatValue(Instance()->FontSize.value_for_config()).c_str());

@@ -148,7 +148,8 @@ struct Found
 
 // HWiNFO64's sensors block. The GPU's readings come from the sensor named as the GPU when there is one, so an iGPU's
 // are not taken.
-inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, const char* gpuName)
+inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, const char* gpuName,
+                         bool wantClock = false)
 {
     Found found;
     const auto* mapped = view.At<HWiNFOHeader>(0);
@@ -226,6 +227,14 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
                     found.cpu = true;
                 }
             }
+
+            // One core's clock is not the CPU's: the bus clock is the base, the effective clock the whole CPU's
+            if (wantClock && r->readingType == 6 && !cpu->clockMhz.has_value() && r->value < 100000.0 &&
+                (Contains(label, "Core Clocks") || Contains(label, "Bus Clock") || Contains(label, "CPU Core Clock")))
+            {
+                cpu->clockMhz = r->value;
+                found.cpu = true;
+            }
         }
 
         if (gpu != nullptr && (!gpuSensorFound || sensorIsGpu(r->sensorIndex)))
@@ -248,6 +257,12 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
             {
                 gpu->powerW = r->value;
             }
+            else if (wantClock && r->readingType == 6 && !gpu->clockMhz.has_value() && r->value < 100000.0 &&
+                     (Contains(label, "GPU Clock") || Contains(label, "GPU Core Clock")))
+            {
+                gpu->clockMhz = r->value;
+                found.gpu = true;
+            }
         }
     }
 
@@ -255,12 +270,14 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
 }
 
 // MSI Afterburner's hardware monitoring block (MAHM). Its CPU readings need them shown in its monitoring settings.
-inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu)
+inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, bool wantClock = false)
 {
     // MONITORING_SOURCE_ID_* of the MSI Afterburner SDK
     constexpr uint32_t srcGpuTemperature = 0x00;
+    constexpr uint32_t srcCoreClock = 0x20;
     constexpr uint32_t srcGpuPower = 0x60;
     constexpr uint32_t srcCpuTemperature = 0x80;
+    constexpr uint32_t srcCpuClock = 0xA0;
 
     Found found;
     const auto* mapped = view.At<MAHMHeader>(0);
@@ -308,6 +325,11 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
             {
                 gpu->powerW = e->data;
             }
+            else if (wantClock && e->srcId == srcCoreClock && !gpu->clockMhz.has_value() && e->data < 100000.0f)
+            {
+                gpu->clockMhz = e->data;
+                found.gpu = true;
+            }
         }
 
         if (cpu != nullptr)
@@ -320,6 +342,14 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
                 if (!cpu->tempC.has_value() && Equals(e->srcName, "CPU temperature") && e->data < 150.0f)
                     cpu->tempC = e->data;
 
+                found.cpu = true;
+            }
+
+            // Afterburner's CPU clock is the whole CPU's, unlike its per-core temperatures
+            if (wantClock && e->srcId == srcCpuClock && e->gpu == 0xFFFFFFFFu && !cpu->clockMhz.has_value() &&
+                e->data < 100000.0f)
+            {
+                cpu->clockMhz = e->data;
                 found.cpu = true;
             }
         }
