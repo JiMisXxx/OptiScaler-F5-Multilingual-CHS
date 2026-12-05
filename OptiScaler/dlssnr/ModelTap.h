@@ -83,8 +83,9 @@ struct Output
     int pass = 0;
 };
 constexpr int kPasses = 3;
-// The latest read of `pass` (0..2) on any device. False when nothing was read yet (or the tap is off).
-bool GetOutput(Output& out, int pass = 0);
+// The latest read of `pass` (0..2) on `onlyDevice` (any device when null). False when nothing was read yet (or the tap
+// is off).
+bool GetOutput(Output& out, int pass = 0, ID3D12Device* onlyDevice = nullptr);
 
 // One line for the log / menu: what the tap is doing and why not
 std::string Status();

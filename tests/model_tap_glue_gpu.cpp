@@ -644,6 +644,11 @@ static bool Exact(unsigned rows, unsigned cols, const char* label)
     std::printf("    setup: %s\n", LogLine("ready: our kernel").c_str());
     Check(OnceEach() && !LogHas("switched off"), "nothing skipped twice, nothing switched off");
     Check(std::string(ModelTap::Status()) == "reading", "status says reading");
+    {
+        Output od;
+        Check(GetOutput(od, 0, dev) && od.device == dev, "asked for our device: its read");
+        Check(!GetOutput(od, 0, (ID3D12Device*) (uintptr_t) 0x10), "asked for another device: nothing");
+    }
     return true;
 }
 

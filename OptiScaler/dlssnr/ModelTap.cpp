@@ -993,14 +993,15 @@ class Impl final : public Host
     }
 
     // ---- what the rest of the program asks ----
-    bool GetOut(Output& out, int pass)
+    bool GetOut(Output& out, int pass, ID3D12Device* onlyDevice)
     {
         LockGuard g(lock);
         if (pass < 0 || pass >= kPass)
             return false;
         const Own* best = nullptr;
         for (auto& o : own_)
-            if (o.state == 1 && o.evaluation[pass] && (!best || o.evaluation[pass] > best->evaluation[pass]))
+            if (o.state == 1 && o.evaluation[pass] && (!onlyDevice || o.dev.Get() == onlyDevice) &&
+                (!best || o.evaluation[pass] > best->evaluation[pass]))
                 best = &o;
         if (!best)
             return false;
@@ -1267,11 +1268,11 @@ void NoteUnsupportedApi(const char* api)
             api);
 }
 
-bool GetOutput(Output& out, int pass)
+bool GetOutput(Output& out, int pass, ID3D12Device* onlyDevice)
 {
     if (!Enabled())
         return false;
-    return Get().GetOut(out, pass);
+    return Get().GetOut(out, pass, onlyDevice);
 }
 
 std::string Status()
