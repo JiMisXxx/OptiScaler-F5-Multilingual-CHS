@@ -249,6 +249,39 @@ static Rgb SkinRef(Rgb base, Rgb edited, float detail, float colour, bool guarde
     return { out[0], out[1], out[2] };
 }
 
+// A second, independent reference written from the offline study's numpy model (tools/skinmask strength_lib.extrap, STRENGTH.md
+// recommendation 1 and 2), not from the shader: per pixel luma lerp with `fd`, chroma-ratio lerp with `fc`, then the guards in
+// the study's order -- 'dark' (the colour extension fades with smoothstep(0.02, 0.10) of the darker endpoint luma, in linear
+// light relative to the white point: `normScale` divides it, and a display-encoded frame is brought to linear first),
+// 'floor' (chroma ratio >= 0.5 x the smaller endpoint) and 'luma' (wanted luma >= 0.5 x the darker endpoint). Guards only act
+// where the strength is above 1.
+static Rgb ExtrapRef(Rgb base, Rgb edited, float fd, float fc, float normScale, bool displayEncoded)
+{
+    const float bY = Lum(base), eY = Lum(edited);
+    float wY = bY + fd * (eY - bY);
+    const float bc[3] = { base.r / std::max(bY, 1e-6f), base.g / std::max(bY, 1e-6f), base.b / std::max(bY, 1e-6f) };
+    const float ec[3] = { edited.r / std::max(eY, 1e-6f), edited.g / std::max(eY, 1e-6f), edited.b / std::max(eY, 1e-6f) };
+    float cf[3];
+    for (int i = 0; i < 3; ++i)
+        cf[i] = bc[i] + fc * (ec[i] - bc[i]);
+    if (fc > 1.0f)
+    {
+        float y = std::min(bY, eY) / normScale;
+        if (displayEncoded)
+            y = SrgbLin(y);
+        const float t = std::min(std::max((y - 0.02f) / (0.10f - 0.02f), 0.0f), 1.0f);
+        const float w = t * t * (3.0f - 2.0f * t);
+        for (int i = 0; i < 3; ++i)
+        {
+            cf[i] = ec[i] + (fc - 1.0f) * w * (ec[i] - bc[i]); // 'dark'
+            cf[i] = std::max(cf[i], 0.5f * std::min(bc[i], ec[i])); // 'floor'
+        }
+    }
+    if (fd > 1.0f)
+        wY = std::max(wY, 0.5f * std::min(bY, eY)); // 'luma'
+    return { cf[0] * wY, cf[1] * wY, cf[2] * wY };
+}
+
 int wmain(int argc, wchar_t** argv) try
 {
     // "--host" as the last argument: the same checks again on the Superior Scaling resolve build of the file
@@ -387,6 +420,51 @@ int wmain(int argc, wchar_t** argv) try
                                    " pixel " + std::to_string(i));
                 }
             }
+        }
+        // The same cases against the study's own formulas (an independent reference), in the display-encoded frame
+        for (const auto& cs : cases)
+            for (int i = 0; i < N; ++i)
+            {
+                const Row got = Resolve(gpu, shader.Get(), hi, Constants(1, 2, true, false, cs.d, cs.c, 0.2f, 0.2f, 1), ones, N);
+                const Rgb want = ExtrapRef(rgb(hi.original[i]), rgb(edit[i]), cs.d, cs.c, 1.0f, true);
+                const bool ok = std::fabs(got[i].r - want.r) < 3e-4f && std::fabs(got[i].g - want.g) < 3e-4f && std::fabs(got[i].b - want.b) < 3e-4f;
+                expect(ok, std::string("strength above 1 against the study's formulas (display-encoded): ") + cs.what + " pixel " + std::to_string(i));
+            }
+        // HDR / not passthrough: the frame is linear light in units of the white point (here 2), so the fade reads the darker
+        // luma divided by it and SrgbToLinear is NOT applied. Pixels of `hi` scaled by 2 are the same pixels relative to white.
+        {
+            constexpr float kWhite = 2.0f;
+            Frames hdr = hi;
+            for (auto* fr : { &hdr.original, &hdr.model, &hdr.proxy })
+                for (auto& p : *fr)
+                {
+                    p.r *= kWhite;
+                    p.g *= kWhite;
+                    p.b *= kWhite;
+                }
+            auto hdrK = [&](bool skin, float d, float c)
+            {
+                DlssNrConstants k = Constants(0, 0, skin, false, d, c, 0.2f, 0.2f, 1);
+                k.WhitePoint = kWhite;
+                return k;
+            };
+            const Row hdrEdit = Resolve(gpu, shader.Get(), hdr, hdrK(false, 1, 1), ones, N);
+            bool anyDifferent = false;
+            for (const auto& cs : cases)
+            {
+                const Row got = Resolve(gpu, shader.Get(), hdr, hdrK(true, cs.d, cs.c), ones, N);
+                for (int i = 0; i < N; ++i)
+                {
+                    const Rgb want = ExtrapRef(rgb(hdr.original[i]), rgb(hdrEdit[i]), cs.d, cs.c, kWhite, false);
+                    const bool ok = std::fabs(got[i].r - want.r) < 6e-4f && std::fabs(got[i].g - want.g) < 6e-4f &&
+                                    std::fabs(got[i].b - want.b) < 6e-4f;
+                    expect(ok, std::string("strength above 1, HDR (white point 2), against the study's formulas: ") + cs.what + " pixel " + std::to_string(i));
+                    // the sRGB step would change the dark-fade pixels: the same reference WITH it must differ somewhere
+                    const Rgb wrong = ExtrapRef(rgb(hdr.original[i]), rgb(hdrEdit[i]), cs.d, cs.c, kWhite, true);
+                    anyDifferent |= std::fabs(wrong.r - want.r) > 1e-3f || std::fabs(wrong.g - want.g) > 1e-3f || std::fabs(wrong.b - want.b) > 1e-3f;
+                }
+            }
+            expect(anyDifferent, "test case: the HDR branch is told apart from the display-encoded one by at least one pixel");
         }
         // The case the guard is for (pixel 3: dark red whose chroma swings): the plain extension goes negative at 1.5, the
         // guarded one does not, and the shader's own output is the guarded one
