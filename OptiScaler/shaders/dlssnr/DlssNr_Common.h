@@ -10,6 +10,8 @@
 // do. The model itself is separate again: creating and evaluating an NGX feature is not a dispatch,
 // so it does not belong in a shader class.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "DlssNr_DepthFade.h"
@@ -367,6 +369,13 @@ struct alignas(256) DlssNrConstants
     uint32_t SkinMaskModel;
 };
 static_assert(sizeof(DlssNrConstants) == 512);
+
+// The skin / non-skin Detail and Colour strengths (SkinDetail, SkinColour, EnvironmentDetail, EnvironmentColour) run
+// from 0 to this: above 1 pushes the model's own change further (measured offline, the shader guards the extension).
+// Every reader clamps through SkinStrength, so a hand-edited ini value cannot reach the shader out of range; not a
+// number (or infinite) is the default, 1.
+inline constexpr float kSkinStrengthMax = 1.5f;
+inline float SkinStrength(float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, kSkinStrengthMax) : 1.0f; }
 
 // The reduce dispatch (DlssNrMode_AutoExposure) has no use for the Trim fields, so the meter's choice rides in them: the
 // percentile meter is ExposureTrimAnchorCount == 1, ExposureTrimAnchorExposure0 its low percent and

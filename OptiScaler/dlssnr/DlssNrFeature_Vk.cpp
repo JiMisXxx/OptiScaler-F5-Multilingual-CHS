@@ -1946,13 +1946,13 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     encode.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
     encode.ApplyModel = cfg.DlssNrApplyModel.value_or_default() ? 1u : 0u;
     encode.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
-    const auto strength = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f; };
     encode.SkinProtection = cfg.DlssNrSkinProtection.value_or_default();
     encode.ShowSkinMask = cfg.DlssNrShowSkinMask.value_or_default();
-    encode.SkinDetail = strength(cfg.DlssNrSkinDetail.value_or_default());
-    encode.SkinColour = cfg.DlssNrSkinToneEnabled.value_or_default() ? strength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
-    encode.EnvironmentDetail = strength(cfg.DlssNrEnvironmentDetail.value_or_default());
-    encode.EnvironmentColour = strength(cfg.DlssNrEnvironmentColour.value_or_default());
+    encode.SkinDetail = SkinStrength(cfg.DlssNrSkinDetail.value_or_default());
+    encode.SkinColour =
+        cfg.DlssNrSkinToneEnabled.value_or_default() ? SkinStrength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
+    encode.EnvironmentDetail = SkinStrength(cfg.DlssNrEnvironmentDetail.value_or_default());
+    encode.EnvironmentColour = SkinStrength(cfg.DlssNrEnvironmentColour.value_or_default());
     encode.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
     encode.ReplaceDetailStrength = cfg.DlssNrReplaceDetailStrength.value_or_default();
     encode.ModelWorkScale = (reduced && workScale < 1.0f) ? workScale : 1.0f;

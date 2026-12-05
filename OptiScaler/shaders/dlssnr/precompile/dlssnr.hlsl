@@ -2339,11 +2339,30 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         float wantedY = lerp(baseY, editedY, detail);
         float3 baseChroma = originalSample.rgb / max(baseY, 1e-6);
         float3 editedChroma = result / max(editedY, 1e-6);
+        float3 wantedChroma = lerp(baseChroma, editedChroma, colour);
+        // Strengths above 1 push the model's own change further (the sliders go to 1.5). Both extensions only act where
+        // the strength is above 1, so everything at 1 or below is the same arithmetic as before. Detail: the luma lerp
+        // extrapolates, so it may not drop under half of the darker endpoint. Colour: the chroma change fades out on dark
+        // pixels (their chroma ratio is noise, and an extension there swings through neutral to the opposite hue) and each
+        // channel keeps at least half of the smaller endpoint. The fade is set in linear light relative to the white
+        // point (measured on skin that sits at 0.04..0.23 there); a passthrough (display-encoded) frame is brought to that
+        // light first, so the same fade means the same pixels in SDR and HDR.
+        if (detail > 1.0)
+            wantedY = max(wantedY, 0.5 * min(baseY, editedY));
+        if (colour > 1.0)
+        {
+            float guardLuma = min(baseY, editedY) / normScale;
+            if (gPassthrough != 0)
+                guardLuma = SrgbToLinear(guardLuma.xxx).x;
+            const float fade = smoothstep(0.02, 0.10, guardLuma);
+            wantedChroma = max(editedChroma + (colour - 1.0) * fade * (editedChroma - baseChroma),
+                               0.5 * min(baseChroma, editedChroma));
+        }
         // Exact endpoints avoid changing the default image or fully protected pixels.
         if (detail == 0.0 && colour == 0.0)
             result = originalSample.rgb;
         else if (detail != 1.0 || colour != 1.0)
-            result = ClampAp1(lerp(baseChroma, editedChroma, colour) * wantedY);
+            result = ClampAp1(wantedChroma * wantedY);
         if (gShowSkinMask != 0)
             result = mask.xxx * normScale;
     }

@@ -6535,13 +6535,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         resolveParams.Width = width;
         resolveParams.Height = height;
         resolveParams.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
-        const auto strength = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f; };
         resolveParams.SkinProtection = cfg.DlssNrSkinProtection.value_or_default();
         resolveParams.ShowSkinMask = cfg.DlssNrShowSkinMask.value_or_default();
-        resolveParams.SkinDetail = strength(cfg.DlssNrSkinDetail.value_or_default());
-        resolveParams.SkinColour = cfg.DlssNrSkinToneEnabled.value_or_default() ? strength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
-        resolveParams.EnvironmentDetail = strength(cfg.DlssNrEnvironmentDetail.value_or_default());
-        resolveParams.EnvironmentColour = strength(cfg.DlssNrEnvironmentColour.value_or_default());
+        resolveParams.SkinDetail = SkinStrength(cfg.DlssNrSkinDetail.value_or_default());
+        resolveParams.SkinColour =
+            cfg.DlssNrSkinToneEnabled.value_or_default() ? SkinStrength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
+        resolveParams.EnvironmentDetail = SkinStrength(cfg.DlssNrEnvironmentDetail.value_or_default());
+        resolveParams.EnvironmentColour = SkinStrength(cfg.DlssNrEnvironmentColour.value_or_default());
         resolveParams.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
         // Replace's detail injection puts back the game frame's own fine texture, which is what a style removed:
         // off while the picture was restyled, so Replace shows the model's painting of the restyled picture.

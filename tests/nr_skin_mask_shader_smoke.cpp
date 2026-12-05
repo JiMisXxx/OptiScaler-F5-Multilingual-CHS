@@ -8,6 +8,10 @@
 //   2. The model mask on: the preview paints the mask itself (white = skin); where the mask is 1 the environment
 //      controls change nothing and where it is 0 the skin controls change nothing; a mask in between blends.
 //   3. A mask of another size than the frame is read at the same place of the picture (the input styles' case).
+//   4. Strengths above 1 (up to kSkinStrengthMax): the shader against a CPU copy of the maths (luma lerp that extrapolates with a
+//      floor of half the darker endpoint; chroma extension that fades out on dark pixels with a per-channel floor), at 1
+//      and below the same lerp as before, the dark-red case that goes negative without the guard stays positive, the
+//      environment side takes the same maths, and the clamp helper (SkinStrength) caps at 1.5 and turns NaN into 1.
 //
 // Build: cl /nologo /std:c++20 /EHsc /W3 tests\nr_skin_mask_shader_smoke.cpp /link d3d11.lib d3dcompiler.lib
 // Run:   nr_skin_mask_shader_smoke.exe OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl [<old dlssnr.hlsl>]
@@ -16,6 +20,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -203,6 +208,47 @@ static Row Resolve(Gpu& gpu, ID3D11ComputeShader* shader, const Frames& fr, cons
 
 static bool SameBits(const Row& a, const Row& b) { return std::memcmp(a.data(), b.data(), sizeof(Row)) == 0; }
 
+// CPU copy of the skin block's maths in a display-encoded (passthrough, white point 1) frame, before ClampAp1 (which leaves
+// a colour with no negative channel as it is). guarded = false is the extension without the dark fade and channel floor,
+// to show the case the guard is for.
+struct Rgb { float r, g, b; };
+static float Lum(Rgb c) { return 0.2126f * std::max(c.r, 0.0f) + 0.7152f * std::max(c.g, 0.0f) + 0.0722f * std::max(c.b, 0.0f); }
+static float SrgbLin(float v)
+{
+    v = std::min(std::max(v, 0.0f), 1.0f);
+    return v < 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+static float Smooth(float a, float b, float x)
+{
+    const float t = std::min(std::max((x - a) / (b - a), 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+static Rgb SkinRef(Rgb base, Rgb edited, float detail, float colour, bool guarded)
+{
+    const float by = Lum(base), ey = Lum(edited);
+    float wantedY = by + (ey - by) * detail;
+    const float bc[3] = { base.r / std::max(by, 1e-6f), base.g / std::max(by, 1e-6f), base.b / std::max(by, 1e-6f) };
+    const float ec[3] = { edited.r / std::max(ey, 1e-6f), edited.g / std::max(ey, 1e-6f), edited.b / std::max(ey, 1e-6f) };
+    float out[3];
+    float fade = 1.0f;
+    if (guarded && detail > 1.0f)
+        wantedY = std::max(wantedY, 0.5f * std::min(by, ey));
+    if (guarded && colour > 1.0f)
+        fade = Smooth(0.02f, 0.10f, SrgbLin(std::min(by, ey)));
+    for (int i = 0; i < 3; ++i)
+    {
+        float c = bc[i] + (ec[i] - bc[i]) * colour;
+        if (colour > 1.0f)
+        {
+            c = ec[i] + (colour - 1.0f) * fade * (ec[i] - bc[i]);
+            if (guarded)
+                c = std::max(c, 0.5f * std::min(bc[i], ec[i]));
+        }
+        out[i] = c * wantedY;
+    }
+    return { out[0], out[1], out[2] };
+}
+
 int wmain(int argc, wchar_t** argv) try
 {
     // "--host" as the last argument: the same checks again on the Superior Scaling resolve build of the file
@@ -302,7 +348,75 @@ int wmain(int argc, wchar_t** argv) try
         expect(ok, "a coarser mask is read at the same place of the picture");
     }
 
+    // 4. Strengths above 1
+    {
+        Frames hi;
+        hi.original = {{ {0.75f, 0.52f, 0.42f, 1}, {0.60f, 0.42f, 0.33f, 1}, {0.05f, 0.04f, 0.04f, 1},
+                         {0.30f, 0.02f, 0.02f, 1}, {0.90f, 0.85f, 0.80f, 1}, {0.80f, 0.80f, 0.80f, 1} }};
+        hi.model = {{ {0.80f, 0.53f, 0.41f, 1}, {0.66f, 0.45f, 0.34f, 1}, {0.06f, 0.045f, 0.04f, 1},
+                      {0.10f, 0.08f, 0.09f, 1}, {0.95f, 0.80f, 0.78f, 1}, {0.05f, 0.05f, 0.05f, 1} }};
+        hi.proxy = hi.model;
+        const std::vector<float> ones(N, 1.0f), zeros(N, 0.0f);
+        // the edit as the resolve hands it to the skin block: the same frame with the controls off
+        const Row edit = Resolve(gpu, shader.Get(), hi, Constants(1, 2, false, false, 1, 1, 1, 1, 1), ones, N);
+        const auto rgb = [](const Pixel& p) { return Rgb { p.r, p.g, p.b }; };
+        const auto allPositive = [](Rgb c) { return c.r >= 0.0f && c.g >= 0.0f && c.b >= 0.0f; };
+        struct Case { float d, c; const char* what; };
+        const Case cases[] = { { 0.5f, 0.7f, "below 1" }, { 1.0f, 0.4f, "colour below 1" }, { 0.8f, 1.0f, "detail below 1" },
+                               { 1.25f, 1.0f, "detail 1.25" }, { 1.5f, 1.0f, "detail 1.5" }, { 1.0f, 1.25f, "colour 1.25" },
+                               { 1.0f, 1.5f, "colour 1.5" }, { 1.5f, 1.5f, "both 1.5" }, { 1.25f, 1.5f, "detail 1.25 colour 1.5" } };
+        for (const auto& cs : cases)
+        {
+            // skin side: mask 1 takes the skin controls; the environment side: mask 0 with the same numbers there
+            for (const bool skinSide : { true, false })
+            {
+                const DlssNrConstants k = skinSide ? Constants(1, 2, true, false, cs.d, cs.c, 0.2f, 0.2f, 1)
+                                                   : Constants(1, 2, true, false, 0.2f, 0.2f, cs.d, cs.c, 1);
+                const Row got = Resolve(gpu, shader.Get(), hi, k, skinSide ? ones : zeros, N);
+                for (int i = 0; i < N; ++i)
+                {
+                    const Rgb want = SkinRef(rgb(hi.original[i]), rgb(edit[i]), cs.d, cs.c, true);
+                    if (!allPositive(want))
+                    {
+                        expect(false, std::string("reference left a negative channel: ") + cs.what + " pixel " + std::to_string(i));
+                        continue;
+                    }
+                    const bool ok = std::fabs(got[i].r - want.r) < 3e-4f && std::fabs(got[i].g - want.g) < 3e-4f &&
+                                    std::fabs(got[i].b - want.b) < 3e-4f;
+                    expect(ok, std::string("strength above 1 against the CPU maths: ") + cs.what + (skinSide ? " skin" : " non-skin") +
+                                   " pixel " + std::to_string(i));
+                }
+            }
+        }
+        // The case the guard is for (pixel 3: dark red whose chroma swings): the plain extension goes negative at 1.5, the
+        // guarded one does not, and the shader's own output is the guarded one
+        {
+            const Rgb plain = SkinRef(rgb(hi.original[3]), rgb(hi.model[3]), 1.0f, 1.5f, false);
+            const Rgb guarded = SkinRef(rgb(hi.original[3]), rgb(hi.model[3]), 1.0f, 1.5f, true);
+            expect(!allPositive(plain), "test case: the plain chroma extension goes negative on the dark red pixel");
+            expect(allPositive(guarded), "the guarded chroma extension has no negative channel on the dark red pixel");
+        }
+        // The luma floor (pixel 5: bright to nearly black, detail 1.5 would extrapolate below black)
+        {
+            const Row got = Resolve(gpu, shader.Get(), hi, Constants(1, 2, true, false, 1.5f, 1.0f, 1, 1, 1), ones, N);
+            const float floorY = 0.5f * std::min(Lum(rgb(hi.original[5])), Lum(rgb(edit[5])));
+            expect(Lum(rgb(got[5])) >= floorY - 1e-4f && Lum(rgb(got[5])) > 0.0f, "detail above 1 keeps half of the darker luma");
+            expect(Lum(rgb(hi.original[5])) + 1.5f * (Lum(rgb(hi.model[5])) - Lum(rgb(hi.original[5]))) < 0.0f,
+                   "test case: the plain luma extrapolation would go below black");
+        }
+        // Up to 1 nothing changed: the strengths 1 / 1 leave the edit, and the guard maths is not part of it
+        {
+            const Row same = Resolve(gpu, shader.Get(), hi, Constants(1, 2, true, false, 1, 1, 1, 1, 1), ones, N);
+            expect(SameBits(same, edit), "strengths 1: the edit as it was");
+        }
     }
+    }
+
+    // the clamp every reader goes through
+    expect(SkinStrength(0.0f) == 0.0f && SkinStrength(1.0f) == 1.0f && SkinStrength(1.5f) == 1.5f, "SkinStrength keeps 0..1.5");
+    expect(SkinStrength(1.6f) == 1.5f && SkinStrength(100.0f) == 1.5f && SkinStrength(-0.5f) == 0.0f, "SkinStrength clamps to 0..1.5");
+    expect(SkinStrength(NAN) == 1.0f && SkinStrength(INFINITY) == 1.0f && SkinStrength(-INFINITY) == 1.0f,
+           "SkinStrength: not a number or infinite is the default 1");
 
     std::printf(fails ? "nr_skin_mask_shader_smoke: %d FAILED\n" : "nr_skin_mask_shader_smoke: all passed\n", fails);
     return fails ? 1 : 0;

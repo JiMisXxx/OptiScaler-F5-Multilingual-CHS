@@ -5566,13 +5566,16 @@ static void RenderPassesPage(Config* config, float menuResScale)
             const auto slider = [](const char* label, auto& option)
             {
                 float v = option.value_or_default();
-                if (ImGui::SliderFloat(label, &v, 0.0f, 1.0f, "%.2f"))
-                    option = v;
+                if (ImGui::SliderFloat(label, &v, 0.0f, kSkinStrengthMax, "%.2f"))
+                    option = SkinStrength(v);
                 ImGui::SameLine();
                 const std::string resetId = std::string("Reset##") + label;
                 if (ImGui::SmallButton(resetId.c_str()))
                     option = 1.0f;
-                HelpMarker("NR strength in this region. Higher: more effect. 0: none. Default: 1 (full).");
+                HelpMarker(
+                    "NR strength in this region. Higher: more effect. 0: none. Default: 1 (full). Above 1 pushes "
+                    "the model's own change further, up to 1.5. Detail / lighting is what shows; colour above 1 "
+                    "adds little, because the model changes colour little (it fades out in dark areas).");
             };
 
             if (ImGui::BeginTabItem("Skin"))
