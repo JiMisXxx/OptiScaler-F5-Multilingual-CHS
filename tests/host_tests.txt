@@ -111,6 +111,7 @@ ue_low_latency_input_smoke
 vulkan_route_rule_smoke
 xefg_dynamic_count_smoke
 xess_ue_decode_smoke
+model_tap_core_smoke
 nr_profiles_smoke -- OptiScaler\Config.cpp
 
 # Shader tests: compile the live shader (D3DCompile, WARP) and check its answers

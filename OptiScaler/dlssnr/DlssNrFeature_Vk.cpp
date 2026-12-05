@@ -2,6 +2,7 @@
 #include "DlssNr_SuperiorScaling.h"
 
 #include "DlssNrFeature_Vk.h"
+#include "ModelTap.h"
 #include "DlssNrFeature_Dx12.h"
 #include "DlssNr_FinishedVk.h"
 #include "PassProfiles.h"
@@ -2871,6 +2872,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         // runs the bottleneck is computed every time (as on D3D12). No command list: the kernel profiler is D3D12's.
         const bool vitEveryFrame = reusePlan.active;
         DlssNrNative::VkEvaluateDevice(g_vk.device, g_vk.physicalDevice);
+        ModelTap::NoteUnsupportedApi("Vulkan");
         DlssNrNative::BeginEvaluate(passFeature, passReset,
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),

@@ -251,6 +251,7 @@ inline constexpr std::string_view kLeftOutKeys[] = {
     "ProbeD3D11",
     "FrameStats",
     "KernelProfile",
+    "ModelSkinMask",
     "AutoCapture",
     "ScanExposure",
     "RecordExposureScan",

@@ -2272,6 +2272,11 @@
   <ItemGroup>
     <ClInclude Include="dlssnr\DlssNr_StreamlinePicture.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_GpuLifetime.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTap.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapCore.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapData.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapKernel.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapRecKey.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_AllocatorEpochs.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_GuidedShaping.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_InterPassPolicy.h"><Filter>Header Files</Filter></ClInclude>
@@ -2285,6 +2290,7 @@
     <ClInclude Include="shaders\dlssnr\superior\Shader.inl"><Filter>Header Files</Filter></ClInclude>
     <ClCompile Include="dlssnr\DlssNr_StreamlinePicture.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="dlssnr\DlssNr_GpuLifetime.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="dlssnr\ModelTap.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="dlssnr\DlssNr_AllocatorEpochs.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
