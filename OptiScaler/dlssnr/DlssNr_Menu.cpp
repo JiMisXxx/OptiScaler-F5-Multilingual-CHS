@@ -4953,8 +4953,9 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
             HelpMarker("Apply the input styles only on skin, by the same mask as the skin controls (Colour: skin and "
                        "environment, mask source). By colour, warm materials can match too and coloured light can hide "
                        "skin; the model's mask (Direct3D 12, ModelSkinMask) follows faces, arms and hands. The model's "
-                       "mask here is the one made one frame earlier; with Compress screen edges on, the styles use the "
-                       "colour test.");
+                       "mask here is the one made one frame earlier (it is made whenever Faces only is on, with or "
+                       "without the "
+                       "skin controls); with Compress screen edges on, the styles use the colour test.");
         }
 
         if (changed)
@@ -5597,11 +5598,13 @@ static void RenderPassesPage(Config* config, float menuResScale)
 
             ImGui::EndTabBar();
         }
-        const std::string previewLabel = std::string("Preview ") + (inUse ? "model" : "colour-based") + " mask";
+        // A fixed id: the checkbox keeps its state when the mask in use changes
         bool preview = config->DlssNrShowSkinMask.value_or_default();
-        if (ImGui::Checkbox(previewLabel.c_str(), &preview))
+        if (ImGui::Checkbox("Preview mask##skinpreview", &preview))
             config->DlssNrShowSkinMask = preview;
-        HelpMarker("Paints the mask the controls use: white is skin. The label names the mask in use.");
+        HelpMarker("Paints the mask the controls use: white is skin. The line below names the mask in use.");
+        if (preview)
+            ImGui::TextDisabled("Preview shows: %s", inUse ? "the model's mask" : "the colour-based mask");
         ImGui::EndDisabled();
     }
 

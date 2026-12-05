@@ -65,6 +65,10 @@ float2 NativeUvOf(float2 modelPixel)
     return PwUnpack(modelPixel) / gNativeWorkSize.xy;
 }
 
+// The guide colours only have to tell skin from what is next to it, not be a colour model: the power is applied to
+// display-encoded input too (gWhiteInv = 0) on purpose. It lifts the dark end, where players' skin and dark floors sit,
+// and the kRangeSigma / ramp constants were tuned and checked on real maps with it. Not a second sRGB encode in intent;
+// do not "fix" it without redoing that tuning.
 float3 Perceptual(float3 c)
 {
     c = max(c, 0.0);

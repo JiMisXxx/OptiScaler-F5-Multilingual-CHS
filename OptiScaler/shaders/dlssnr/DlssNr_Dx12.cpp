@@ -366,6 +366,7 @@ struct NrState
     D3D12_RESOURCE_STATES skinMaskState[2] = {};
     int skinMaskCurrent = 0;
     unsigned int skinMaskAge = 0;
+    uint64_t skinMaskTickMs = 0; // when the age last moved (a long gap forgets the mask)
     ID3D12Resource* skinTokens = nullptr;
     D3D12_RESOURCE_STATES skinTokensState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
@@ -2580,6 +2581,7 @@ void SwapView(ViewState& v)
     NR_VIEW_SWAP(skinMaskState);
     NR_VIEW_SWAP(skinMaskCurrent);
     NR_VIEW_SWAP(skinMaskAge);
+    NR_VIEW_SWAP(skinMaskTickMs);
     NR_VIEW_SWAP(skinTokens);
     NR_VIEW_SWAP(skinTokensState);
     NR_VIEW_SWAP(superUp);
@@ -3870,6 +3872,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // return.
     WatchNrList(cmdList);
     TickNrRetired(frame.SubmissionEpoch);
+    SkinMaskTick(); // the held skin mask gets a call older, whatever route this call takes
 
     // Superior Scaling (superior/Pipeline.inl) runs only while selected and not given up on this session; otherwise the
     // ordinary path runs, with Matched residual in its place. Selecting it again retries.
@@ -6802,7 +6805,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // (SetSkinMask is for the next dispatch only), by the ordinary resolve and by Superior's.
         const auto prepareSkinMask = [&]
         {
-            if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default())
+            // (also made for "Faces only", which reads the mask of the call before: it follows the same mask as the
+            // skin controls, with or without them on)
+            const bool facesWantsMask = inputStyles.facesOnly && inputPassCount > 0 && !spatial;
+            if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default() ||
+                facesWantsMask)
             {
                 SkinMaskFrame skin;
                 skin.pass = this;
@@ -6827,7 +6834,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     skin.packed = &EdgeCompression::Layout();
                 skin.modelRan = !reused && !cached && effectivePasses > 0;
                 skin.evalBefore = skinEvalBefore;
-                skin.reset = superiorReset;
+                skin.reset = g_nr.reset || frame.Reset; // the game's reset flag and ours (a format or placement change)
                 if (ID3D12Resource* mask = SkinMaskPrepare(skin))
                 {
                     resolveParams.SkinMaskModel = 1u;
@@ -6842,8 +6849,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // the output takes a UAV, so resolveTarget is the output there)
         if (cached)
         {
-            EditCache::ApplyCached(cacheFrame, resolveTarget);
-            SkinMaskNoteRoute(DlssNrSkinMask::Why::RouteSkipped);
+            EditCache::ApplyCached(cacheFrame, resolveTarget); // carries the refresh frame's edit, so the mask it was
+                                                               // made with: the last decision stands
         }
         // Supersampling under SuperiorAtNative steadies the pair the down-leg averaged to native; without it (down-leg
         // failed) the ordinary resolve below takes the supersampled pair, as with Superior off.

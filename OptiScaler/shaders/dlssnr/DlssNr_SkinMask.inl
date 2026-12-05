@@ -71,6 +71,14 @@ void SkinMaskNoteRoute(DlssNrSkinMask::Why why)
     SkinMaskLogWhy(why, DlssNrSkinMask::kModel);
 }
 
+// Once per Neural Rendering call, first thing (DlssNr_Dx12::Dispatch): the held mask gets a call older
+void SkinMaskTick()
+{
+    const uint64_t now = GetTickCount64();
+    g_nr.skinMaskAge = DlssNrSkinMask::AdvanceAge(g_nr.skinMaskAge, g_nr.skinMaskTickMs, now);
+    g_nr.skinMaskTickMs = now;
+}
+
 // The masks (made again when the size changes), the guide, and where each one rests
 bool SkinMaskEnsureTextures(ID3D12Device* device, unsigned int width, unsigned int height, unsigned int cols,
                             unsigned int rows)
@@ -110,15 +118,16 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
 {
     using namespace DlssNrSkinMask;
 
-    if (g_nr.skinMaskAge > 0 && g_nr.skinMaskAge < 1000)
-        ++g_nr.skinMaskAge;
-
+    // (the age has moved already: SkinMaskTick, at the top of the call)
     ModelTap::Output tap {};
-    const bool tapRunning = ClampSource(f.source) != kColour && ModelTap::GetOutput(tap, 0) && tap.scores != nullptr;
+    // only a read made on OUR device: a second device's reader is none of this call's
+    const bool tapRunning =
+        ClampSource(f.source) != kColour && ModelTap::GetOutput(tap, 0, f.device) && tap.scores != nullptr;
 
     Facts facts;
     facts.source = f.source;
     facts.d3d12 = State::Instance().api != Vulkan;
+    facts.tapEnabled = ModelTap::Enabled();
     facts.tapRunning = tapRunning;
     facts.freshMap = tapRunning && f.modelRan && tap.evaluation > f.evalBefore;
     facts.gridFits = tapRunning && GridFits(tap.cols, tap.rows, f.modelW, f.modelH);
@@ -232,7 +241,7 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
 ID3D12Resource* SkinMaskForStyle(unsigned int source)
 {
     using namespace DlssNrSkinMask;
-    if (ClampSource(source) == kColour || g_nr.skinMaskAge == 0 || g_nr.skinMaskAge > kMaxHeldEvaluations)
+    if (ClampSource(source) == kColour || !StyleMaskUsable(g_nr.skinMaskAge))
         return nullptr;
     ID3D12Resource* const mask = g_nr.skinMask[g_nr.skinMaskCurrent];
     return mask != nullptr && g_nr.skinMaskState[g_nr.skinMaskCurrent] == kSkinRest ? mask : nullptr;

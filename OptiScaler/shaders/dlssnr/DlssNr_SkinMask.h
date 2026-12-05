@@ -51,6 +51,22 @@ constexpr float kHistoryClamp = 0.25f; // the old mask may differ from the new o
 constexpr uint32_t kMaxHeldEvaluations =
     3; // age (calls since made, +1) up to which a mask is held over calls that did not run the model
 
+// The age of the held mask is counted in Neural Rendering calls and moves once per call, first thing, whatever route
+// the call takes (a cached frame, a skipped resolve, a call that fails later). A long gap since the last call (Neural
+// Rendering was off) forgets the mask: the first call after it never reads an old one.
+constexpr uint64_t kForgetAfterMs = 500;
+inline uint32_t AdvanceAge(uint32_t age, uint64_t lastMs, uint64_t nowMs)
+{
+    if (age == 0)
+        return 0;
+    if (lastMs != 0 && nowMs - lastMs > kForgetAfterMs)
+        return 0;
+    return age < 1000 ? age + 1 : age;
+}
+// "Faces only" runs before the model in a call, after the age moved: the mask of the call before has age 2
+constexpr uint32_t kMaxHeldAgeForStyle = kMaxHeldEvaluations + 1;
+inline bool StyleMaskUsable(uint32_t age) { return age >= 2 && age <= kMaxHeldAgeForStyle; }
+
 inline float SmoothStep(float a, float b, float x)
 {
     const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
@@ -82,7 +98,8 @@ enum class Why : uint32_t
 {
     None = 0,       // the model's mask is in use
     ChosenColour,   // SkinMaskSource = colour
-    TapOff,         // ModelSkinMask is off, or the tap has no reading (not warmed up, unknown model, small network)
+    TapOff,         // ModelSkinMask is off (needs the ini key and a restart)
+    NoReading,      // the reader is on but has no reading for this model (warming up, another model, not tested)
     UnsupportedApi, // not Direct3D 12 (Vulkan, the Vulkan bridge, dxvk)
     RouteSkipped,   // this route never calls the mask pass (a cached frame of the edit cache)
     ControlsOff,    // the skin controls and the preview are off: no mask is made
@@ -102,7 +119,8 @@ struct Facts
 {
     uint32_t source = kAuto;
     bool d3d12 = true;              // the model tap serves this API
-    bool tapRunning = false;        // ModelTap::GetOutput has a reading
+    bool tapEnabled = false;        // ModelSkinMask is on (the reader exists)
+    bool tapRunning = false;        // ModelTap::GetOutput has a reading (for our device)
     bool freshMap = false;          // the model ran in this call and the pass's counter moved
     bool gridFits = false;          // the grid covers the model's picture
     bool pass = true;               // the mask pass is available
@@ -118,7 +136,7 @@ inline Decision Decide(const Facts& f)
     else if (!f.d3d12)
         d.why = Why::UnsupportedApi;
     else if (!f.tapRunning)
-        d.why = Why::TapOff;
+        d.why = f.tapEnabled ? Why::NoReading : Why::TapOff;
     else if (!f.pass)
         d.why = Why::PassFailed;
     else if (f.freshMap && !f.gridFits)
@@ -141,8 +159,9 @@ inline const char* WhyText(Why why)
     case Why::ChosenColour:
         return "colour (chosen)";
     case Why::TapOff:
-        return "colour (the model mask has no reading: needs ModelSkinMask=true in the ini and a restart; the reader "
-               "line below says more)";
+        return "colour (the model mask is off: set ModelSkinMask=true in OptiScaler.ini and restart)";
+    case Why::NoReading:
+        return "colour (the model reader is on but has no reading for this model yet: the reader line below says why)";
     case Why::UnsupportedApi:
         return "colour (the model mask is Direct3D 12 only)";
     case Why::RouteSkipped:

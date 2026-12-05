@@ -117,7 +117,43 @@ int main()
         f.heldSize = false; // the picture changed size
         expect(Decide(f).why == Why::Stale, "held mask of another size");
     }
-    for (Why w : { Why::None, Why::ChosenColour, Why::TapOff, Why::UnsupportedApi, Why::RouteSkipped, Why::ControlsOff, Why::Stale,
+    {
+        // the reader is on (ModelSkinMask) but has nothing for this model: its own words, not the ini key
+        Facts f;
+        f.source = kModel;
+        f.tapEnabled = true;
+        expect(Decide(f).why == Why::NoReading && !Decide(f).model, "reader on, no reading");
+        expect(std::string(WhyText(Why::NoReading)).find("ModelSkinMask") == std::string::npos, "no-reading text does not tell to set the key");
+        expect(std::string(WhyText(Why::NoReading)).find("reader") != std::string::npos, "no-reading text names the reader");
+    }
+    {
+        // The held mask's age: moves once per call whatever the route; a long gap (NR off) forgets it; "Faces only" reads
+        // only the mask of the call before, up to kMaxHeldEvaluations calls ago
+        uint32_t age = 0;
+        uint64_t last = 0;
+        auto tick = [&](uint64_t now) { age = AdvanceAge(age, last, now); last = now; };
+        tick(1000);
+        expect(age == 0 && !StyleMaskUsable(age), "no mask: the age stays 0");
+        age = 1; // a mask was made in this call
+        expect(!StyleMaskUsable(age), "the mask of this very call is not for the styles");
+        tick(1016);
+        expect(age == 2 && StyleMaskUsable(age), "the next call: the mask of the call before is usable");
+        tick(1033);
+        tick(1050);
+        expect(age == 4 && StyleMaskUsable(age), "three calls later: still held");
+        tick(1066);
+        expect(age == 5 && !StyleMaskUsable(age), "older than the limit: expired for the styles, with the skin controls off too");
+        age = 1;
+        last = 1000;
+        tick(1000 + kForgetAfterMs + 1); // Neural Rendering was off for a while
+        expect(age == 0 && !StyleMaskUsable(age), "a long gap forgets the mask: the first call after NR returns uses none");
+        age = 999;
+        last = 0;
+        tick(5);
+        tick(6);
+        expect(age == 1000, "the age stops at its cap");
+    }
+    for (Why w : { Why::None, Why::ChosenColour, Why::TapOff, Why::NoReading, Why::UnsupportedApi, Why::RouteSkipped, Why::ControlsOff, Why::Stale,
                    Why::WrongGrid, Why::PassFailed })
         expect(WhyText(w) != nullptr && WhyText(w)[0] != 0, "every reason has words");
     expect(std::string(WhyText(Why::UnsupportedApi)).find("Direct3D 12") != std::string::npos, "api text says Direct3D 12");
