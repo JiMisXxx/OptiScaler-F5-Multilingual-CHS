@@ -23,6 +23,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string>
 #include <vector>
 #include "../OptiScaler/shaders/dlssnr/DlssNr_Common.h"
 using Microsoft::WRL::ComPtr;
@@ -56,11 +57,14 @@ struct Gpu
         check(device->CreateSamplerState(&sampling, &sampler));
     }
 
-    ComPtr<ID3D11ComputeShader> Compile(const wchar_t* path)
+    ComPtr<ID3D11ComputeShader> Compile(const wchar_t* path, bool host = false)
     {
         ComPtr<ID3DBlob> code, errors;
         const D3D_SHADER_MACRO noMeter[] = { { "DLSSNR_NO_PERCENTILE_METER", "1" }, { nullptr, nullptr } };
-        HRESULT hr = D3DCompileFromFile(path, noMeter, D3D_COMPILE_STANDARD_FILE_INCLUDE, "CSMain", "cs_5_0",
+        // Superior Scaling's resolves are this file built with these (see tools/compile_nr_interpass.ps1)
+        const D3D_SHADER_MACRO hostMacros[] = { { "DLSSNR_SUPERIOR_HOST_RESOLVE", "1" }, { "DLSSNR_SUPERIOR_HOST_SDR", "1" },
+                                                { nullptr, nullptr } };
+        HRESULT hr = D3DCompileFromFile(path, host ? hostMacros : noMeter, D3D_COMPILE_STANDARD_FILE_INCLUDE, "CSMain", "cs_5_0",
                                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
         if (errors && FAILED(hr)) std::fprintf(stderr, "%s", (char*) errors->GetBufferPointer());
         check(hr);
@@ -159,12 +163,20 @@ static bool SameBits(const Row& a, const Row& b) { return std::memcmp(a.data(), 
 
 int wmain(int argc, wchar_t** argv) try
 {
-    if (argc < 2 || argc > 3) throw std::runtime_error("Pass <dlssnr.hlsl> [<dlssnr.hlsl from before the model mask>]");
+    // "--host" as the last argument: the same checks again on the Superior Scaling resolve build of the file
+    const bool hostBuild = argc >= 3 && std::wstring(argv[argc - 1]) == L"--host";
+    if (hostBuild) --argc;
+    if (argc < 2 || argc > 3) throw std::runtime_error("Pass <dlssnr.hlsl> [<dlssnr.hlsl from before the model mask>] [--host]");
     static_assert(sizeof(DlssNrConstants) == 512);
     Gpu gpu;
-    auto shader = gpu.Compile(argv[1]);
+    // Every check runs on the ordinary build and, with "--host", again on Superior Scaling's resolve build
+    for (const bool host : { false, true })
+    {
+    if (host && !hostBuild) break;
+    std::printf(host ? "-- Superior Scaling resolve build\n" : "-- ordinary build\n");
+    auto shader = gpu.Compile(argv[1], host);
     ComPtr<ID3D11ComputeShader> before;
-    if (argc == 3) before = gpu.Compile(argv[2]);
+    if (argc == 3) before = gpu.Compile(argv[2], host);
 
     Frames fr;
     fr.model = {{ {0.02f, 0.03f, 0.05f, 1}, {0.55f, 0.35f, 0.28f, 1}, {0.5f, 0.45f, 0.4f, 1},
@@ -245,6 +257,8 @@ int wmain(int argc, wchar_t** argv) try
         for (int i = 0; i < N; ++i)
             ok &= std::fabs(preview[i].r - want[i]) < 1e-5f;
         expect(ok, "a coarser mask is read at the same place of the picture");
+    }
+
     }
 
     std::printf(fails ? "nr_skin_mask_shader_smoke: %d FAILED\n" : "nr_skin_mask_shader_smoke: all passed\n", fails);

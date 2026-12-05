@@ -80,9 +80,8 @@ cbuffer Params : register(b0)
     // Resolve only: gOriginal is the game's own texture (still in gInputEncoding), not the encode's kept copy.
     uint  gOriginalIsGameColour;
     // Resolve only: the depth fade (DlssNr_DepthFade.h, Block, same order). gDepthFadeFlags bit 0 = on and the game's
-    // depth is bound in gDepth, bit 1 = depth runs the other way round (far is 0). The shared Superior resolve blobs
-    // keep the cbuffer they were built with.
-#if !defined(DLSSNR_SUPERIOR_HOST_RESOLVE)
+    // depth is bound in gDepth, bit 1 = depth runs the other way round (far is 0). The Superior resolve blobs declare
+    // the same fields (unread there) so that gSkinMaskModel below lands where the host writes it.
     uint  gDepthFadeFlags;
     uint  gDepthFadeWidth;   // the depth's valid region
     uint  gDepthFadeHeight;
@@ -99,7 +98,6 @@ cbuffer Params : register(b0)
     // 1 = the skin controls read the model's mask (t6, DlssNr_SkinMask.h) instead of the colour test. Direct3D 12 only:
     // the Vulkan build of this file is exactly what it was.
     uint  gSkinMaskModel;
-#endif
 #endif
 };
 
@@ -363,8 +361,9 @@ Texture2D<float4>   gDepth    : register(t5);
 
 // The skin weight at a pixel of this dispatch: the model's mask when gSkinMaskModel is set (the mask is one value per
 // pixel of the resolve; an input style pass works at the model's size, so the mask is read at the same place of the
-// picture), else the colour test on `displayRgb`. The Vulkan build and Superior's host resolves keep the colour test.
-#if !defined(DLSSNR_SUPERIOR_HOST_RESOLVE) && !defined(VK_MODE)
+// picture), else the colour test on `displayRgb`. The Vulkan build keeps the colour test. t6 is free in Superior's
+// resolves too (their sixth slot is t5).
+#if !defined(VK_MODE)
 Texture2D<float>    gSkinMask : register(t6);
 float SkinWeightAt(uint2 pixel, float3 displayRgb)
 {

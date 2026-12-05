@@ -5554,8 +5554,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
         else
             ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
         if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                               "The model's mask is not available: the colour test is used.");
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
+                               vulkan ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
         ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status());
 
         ImGui::BeginDisabled(!filter);

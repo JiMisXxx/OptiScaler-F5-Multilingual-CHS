@@ -47,6 +47,28 @@ void SkinMaskLogWhy(DlssNrSkinMask::Why why, unsigned int source)
         LOG_INFO("DLSS-NR skin mask source: {}", DlssNrSkinMask::WhyText(why));
 }
 
+// A route that does not run the mask pass says so: the status and the log name the colour test instead of keeping the
+// last frame's word (once per change, like every other reason)
+void SkinMaskNoteRoute(DlssNrSkinMask::Why why)
+{
+    if (why == DlssNrSkinMask::Why::ControlsOff)
+    {
+        DlssNrSkinMask::gStatusWhy = (uint32_t) why;
+        DlssNrSkinMask::gStatusSeen = true;
+        return;
+    }
+    // A cached frame of the edit cache comes and goes between ordinary frames: said once, the status follows each frame
+    static bool saidRoute = false;
+    if (why == DlssNrSkinMask::Why::RouteSkipped && saidRoute)
+    {
+        DlssNrSkinMask::gStatusWhy = (uint32_t) why;
+        DlssNrSkinMask::gStatusSeen = true;
+        return;
+    }
+    saidRoute = saidRoute || why == DlssNrSkinMask::Why::RouteSkipped;
+    SkinMaskLogWhy(why, DlssNrSkinMask::kModel);
+}
+
 // The masks (made again when the size changes), the guide, and where each one rests
 bool SkinMaskEnsureTextures(ID3D12Device* device, unsigned int width, unsigned int height, unsigned int cols,
                             unsigned int rows)

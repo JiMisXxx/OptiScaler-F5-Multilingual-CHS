@@ -44,11 +44,12 @@ inline uint32_t ClampSource(uint32_t value) { return value <= kModel ? value : (
 
 constexpr float kRampCentre = 0.35f;
 constexpr float kRampWidth = 0.20f;
-constexpr float kRangeSigma = 0.12f;    // colour distance (perceptual 0..1) at which a token's weight falls to 0.6
-constexpr float kWeightFloor = 1e-3f;   // so a pixel unlike all four tokens still gets a bilinear answer
-constexpr float kHistoryWeight = 0.5f;  // share of the moved old mask in the result
-constexpr float kHistoryClamp = 0.25f;  // the old mask may differ from the new one by this much at most
-constexpr uint32_t kMaxHeldEvaluations = 3; // age (calls since made, +1) up to which a mask is held over calls that did not run the model
+constexpr float kRangeSigma = 0.12f;   // colour distance (perceptual 0..1) at which a token's weight falls to 0.6
+constexpr float kWeightFloor = 1e-3f;  // so a pixel unlike all four tokens still gets a bilinear answer
+constexpr float kHistoryWeight = 0.5f; // share of the moved old mask in the result
+constexpr float kHistoryClamp = 0.25f; // the old mask may differ from the new one by this much at most
+constexpr uint32_t kMaxHeldEvaluations =
+    3; // age (calls since made, +1) up to which a mask is held over calls that did not run the model
 
 inline float SmoothStep(float a, float b, float x)
 {
@@ -79,19 +80,21 @@ inline float BlendHistory(float current, float moved)
 // Why the model's mask is not used for a frame (the menu and the log say it in words)
 enum class Why : uint32_t
 {
-    None = 0,      // the model's mask is in use
-    ChosenColour,  // SkinMaskSource = colour
-    TapOff,        // ModelSkinMask is off, or the tap has no reading (not warmed up, unknown model, small network)
+    None = 0,       // the model's mask is in use
+    ChosenColour,   // SkinMaskSource = colour
+    TapOff,         // ModelSkinMask is off, or the tap has no reading (not warmed up, unknown model, small network)
     UnsupportedApi, // not Direct3D 12 (Vulkan, the Vulkan bridge, dxvk)
-    NotComposed,   // this resolve does not take the mask (Superior Scaling's own resolve, Compress screen edges)
-    Stale,         // the model did not run this call and the last mask is too old
-    WrongGrid,     // the token grid does not fit the model's picture
-    PassFailed,    // the mask pass could not be built or recorded
+    NotComposed,    // this resolve does not take the mask (Compress screen edges' packed resolve)
+    RouteSkipped,   // this route never calls the mask pass (a cached frame of the edit cache)
+    ControlsOff,    // the skin controls and the preview are off: no mask is made
+    Stale,          // the model did not run this call and the last mask is too old
+    WrongGrid,      // the token grid does not fit the model's picture
+    PassFailed,     // the mask pass could not be built or recorded
 };
 
 struct Decision
 {
-    bool model = false; // use the model's mask for this frame
+    bool model = false;   // use the model's mask for this frame
     bool produce = false; // run the mask pass (a fresh map is there)
     Why why = Why::None;
 };
@@ -104,9 +107,9 @@ struct Facts
     bool freshMap = false;   // the model ran in this call and the pass's counter moved
     bool gridFits = false;   // the grid covers the model's picture
     bool resolveTakes = true;
-    bool pass = true;        // the mask pass is available
+    bool pass = true;               // the mask pass is available
     uint32_t heldAge = 0xFFFFFFFFu; // calls since the last produced mask (0xFFFFFFFF: none)
-    bool heldSize = false;   // the held mask has the size this resolve needs
+    bool heldSize = false;          // the held mask has the size this resolve needs
 };
 
 inline Decision Decide(const Facts& f)
@@ -142,11 +145,16 @@ inline const char* WhyText(Why why)
     case Why::ChosenColour:
         return "colour (chosen)";
     case Why::TapOff:
-        return "colour (the model mask is not running: needs ModelSkinMask=true in the ini, a restart, and a model it knows)";
+        return "colour (the model mask is not running: needs ModelSkinMask=true in the ini, a restart, and a model it "
+               "knows)";
     case Why::UnsupportedApi:
         return "colour (the model mask is Direct3D 12 only)";
     case Why::NotComposed:
-        return "colour (not available with Superior Scaling's resolve or Compress screen edges)";
+        return "colour (not available with Compress screen edges)";
+    case Why::RouteSkipped:
+        return "colour (this route does not use the model mask)";
+    case Why::ControlsOff:
+        return "none (the skin controls and the preview are off)";
     case Why::Stale:
         return "colour (no fresh model map this frame)";
     case Why::WrongGrid:
@@ -173,17 +181,17 @@ inline std::atomic<bool> gStatusSeen { false }; // a resolve has decided at leas
 // The mask pass's constants (dlssnr_skinmask.hlsl cbuffer, same order, flat 4-byte scalars)
 struct alignas(256) Constants
 {
-    uint32_t Width, Height;           // the mask (the resolve's output size)
-    uint32_t Cols, Rows;              // token grid
-    float ModelW, ModelH;             // the model's picture in pixels
+    uint32_t Width, Height; // the mask (the resolve's output size)
+    uint32_t Cols, Rows;    // token grid
+    float ModelW, ModelH;   // the model's picture in pixels
     float RampCentre, RampWidth;
-    float WhiteInv;                   // linear HDR: 1 / white point; 0 = the picture is already display encoded
+    float WhiteInv; // linear HDR: 1 / white point; 0 = the picture is already display encoded
     float RangeSigma;
     uint32_t HasHistory;
     float HistoryWeight, HistoryClamp;
     uint32_t HasMotion;
     uint32_t MotionW, MotionH, MotionBaseX, MotionBaseY; // the motion texture's valid region
-    float MvToUvX, MvToUvY;           // vector units -> uv displacement (previous = current + mv * this)
+    float MvToUvX, MvToUvY; // vector units -> uv displacement (previous = current + mv * this)
 };
 static_assert(sizeof(Constants) == 256);
 } // namespace DlssNrSkinMask

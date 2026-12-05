@@ -120,7 +120,7 @@ int main()
         f.heldSize = false; // the picture changed size
         expect(Decide(f).why == Why::Stale, "held mask of another size");
     }
-    for (Why w : { Why::None, Why::ChosenColour, Why::TapOff, Why::UnsupportedApi, Why::NotComposed, Why::Stale,
+    for (Why w : { Why::None, Why::ChosenColour, Why::TapOff, Why::UnsupportedApi, Why::NotComposed, Why::RouteSkipped, Why::ControlsOff, Why::Stale,
                    Why::WrongGrid, Why::PassFailed })
         expect(WhyText(w) != nullptr && WhyText(w)[0] != 0, "every reason has words");
     expect(std::string(WhyText(Why::UnsupportedApi)).find("Direct3D 12") != std::string::npos, "api text says Direct3D 12");

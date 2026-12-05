@@ -6796,10 +6796,53 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
+        // The skin controls' mask (t6): the model's, when [DlssNr] SkinMaskSource has one for this frame, else none and
+        // the shader runs its colour test as it always did. Made on this list right before the resolve's own dispatch
+        // (SetSkinMask is for the next dispatch only), by the ordinary resolve and by Superior's.
+        const auto prepareSkinMask = [&]
+        {
+            if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default())
+            {
+                SkinMaskFrame skin;
+                skin.pass = this;
+                skin.cmd = cmdList;
+                skin.device = device;
+                skin.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
+                skin.width = width;
+                skin.height = height;
+                skin.modelW = modelWidth;
+                skin.modelH = modelHeight;
+                skin.picture = resolveOriginal;
+                skin.motion = motionIn;
+                skin.motionW = (unsigned int) motionWidth;
+                skin.motionH = (unsigned int) motionHeight;
+                skin.motionBaseX = (unsigned int) motionBaseX;
+                skin.motionBaseY = (unsigned int) motionBaseY;
+                skin.mvScaleX = g_nr.guideMvScaleX;
+                skin.mvScaleY = g_nr.guideMvScaleY;
+                skin.passthrough = !isHdrBuffer;
+                skin.whitePoint = resolveParams.WhitePoint;
+                skin.resolveTakes = !spatial;
+                skin.modelRan = !reused && !cached && effectivePasses > 0;
+                skin.evalBefore = skinEvalBefore;
+                skin.reset = superiorReset;
+                if (ID3D12Resource* mask = SkinMaskPrepare(skin))
+                {
+                    resolveParams.SkinMaskModel = 1u;
+                    SetSkinMask(mask);
+                }
+            }
+            else
+                SkinMaskNoteRoute(DlssNrSkinMask::Why::ControlsOff);
+        };
+
         // A cached frame of the edit cache writes the output from the carried edit instead (the cache runs only where
         // the output takes a UAV, so resolveTarget is the output there)
         if (cached)
+        {
             EditCache::ApplyCached(cacheFrame, resolveTarget);
+            SkinMaskNoteRoute(DlssNrSkinMask::Why::RouteSkipped);
+        }
         // Supersampling under SuperiorAtNative steadies the pair the down-leg averaged to native; without it (down-leg
         // failed) the ordinary resolve below takes the supersampled pair, as with Superior off.
         else if (superiorGeneration && (!superiorSupersample || superDownOk) &&
@@ -6836,6 +6879,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             auto* pso = SuperiorResolvePipeline(resolveParams, !signedResidual, !signedResidual && g.shaping, g.packed,
                                                 g.warpCache.Get() != nullptr);
             const bool lowReady = (gains.high == 1.0f && gains.low == 1.0f) || low != nullptr;
+            if (residual && lowReady && pso)
+                prepareSkinMask();
             composed = residual && lowReady && pso &&
                        DispatchPass(cmdList, resolveParams, shapingProxy, residual, resolveOriginal,
                                     g.packed ? (g.warpCache.Get() ? g.warpCache.Get() : g.warp.Get()) : motionIn,
@@ -6860,39 +6905,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
         else
         {
-            // The skin controls' mask (t6): the model's, when [DlssNr] SkinMaskSource has one for this frame, else none
-            // and the shader runs its colour test as it always did. Made before the resolve on this list.
-            if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default())
-            {
-                SkinMaskFrame skin;
-                skin.pass = this;
-                skin.cmd = cmdList;
-                skin.device = device;
-                skin.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
-                skin.width = width;
-                skin.height = height;
-                skin.modelW = modelWidth;
-                skin.modelH = modelHeight;
-                skin.picture = resolveOriginal;
-                skin.motion = motionIn;
-                skin.motionW = (unsigned int) motionWidth;
-                skin.motionH = (unsigned int) motionHeight;
-                skin.motionBaseX = (unsigned int) motionBaseX;
-                skin.motionBaseY = (unsigned int) motionBaseY;
-                skin.mvScaleX = g_nr.guideMvScaleX;
-                skin.mvScaleY = g_nr.guideMvScaleY;
-                skin.passthrough = !isHdrBuffer;
-                skin.whitePoint = resolveParams.WhitePoint;
-                skin.resolveTakes = !spatial;
-                skin.modelRan = !reused && !cached && effectivePasses > 0;
-                skin.evalBefore = skinEvalBefore;
-                skin.reset = superiorReset;
-                if (ID3D12Resource* mask = SkinMaskPrepare(skin))
-                {
-                    resolveParams.SkinMaskModel = 1u;
-                    SetSkinMask(mask);
-                }
-            }
+            prepareSkinMask();
             // The game's depth rides in the sixth slot (t5, the resolve's depth fade); the stand-in is the source.
             const bool dispatched = DispatchPass(
                 cmdList, resolveParams, resolveProxy, resolveAnswer, resolveOriginal, motionIn, exposureTex,
