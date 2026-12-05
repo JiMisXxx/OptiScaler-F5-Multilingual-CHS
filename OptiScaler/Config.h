@@ -427,6 +427,11 @@ class Config
     CustomOptional<float> DlssNrEnvironmentDetail { 1.0f };
     CustomOptional<float> DlssNrEnvironmentColour { 1.0f };
     CustomOptional<bool> DlssNrShowSkinMask { false };
+    // Where the skin controls' mask comes from: 0 auto (the model's mask when the model tap has a fresh one, else the
+    // colour test), 1 colour test, 2 the model's mask (colour test when there is none). Out of range reads as auto.
+    // The model's mask needs [DlssNr] ModelSkinMask=true (restart) and Direct3D 12. See
+    // shaders/dlssnr/DlssNr_SkinMask.h.
+    CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
     // Depth fade: the final resolve keeps less of NR's result on faraway surfaces, very near ones and sky, from the
     // game's depth (off by default, and a no-op on a frame without depth). Distances are 0..1 on a log scale from the
     // near plane (see shaders/dlssnr/precompile/dlssnr_depthfade.hlsli); strengths are the share of NR's result kept,

@@ -10,6 +10,8 @@
 #include "DlssNr_Profiles.h"
 #include "DlssNr_StreamlinePicture.h"
 #include "DlssNr_SuperiorScaling.h"
+#include "ModelTap.h"
+#include <shaders/dlssnr/DlssNr_SkinMask.h>
 #include "DlssNr_Weights.h"
 #include "PassProfiles.h"
 #include "DlssNrNative.h"
@@ -4947,9 +4949,11 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
 
         if (DlssNrInput::Any(styles))
         {
-            changed |= ImGui::Checkbox("Faces only (skin colours)##inputstyle", &styles.facesOnly);
-            HelpMarker("Apply the input styles only where the colour looks like skin (the same colour test as Skin "
-                       "protection; warm materials can match too, coloured light can hide skin).");
+            changed |= ImGui::Checkbox("Faces only (skin mask)##inputstyle", &styles.facesOnly);
+            HelpMarker("Apply the input styles only on skin, by the same mask as the skin controls (Colour: skin and "
+                       "environment, mask source). By colour, warm materials can match too and coloured light can hide "
+                       "skin; the model's mask (Direct3D 12, ModelSkinMask) follows faces, arms and hands. The model's "
+                       "mask here is the one made one frame earlier.");
         }
 
         if (changed)
@@ -5520,39 +5524,83 @@ static void RenderPassesPage(Config* config, float menuResScale)
     ImGui::TextWrapped(
         "Pass settings apply to SR and RR on DX12 and native Vulkan. The driver-proxy backend supports one pass.");
 
-    if (NrCard card("Colour: skin and environment (final edit)", menuResScale, false); card.IsOpen())
+    if (NrCard card("Colour: skin and non-skin (final edit)", menuResScale, false); card.IsOpen())
     {
-        ImGui::TextWrapped("Select skin by colour and adjust the final NR effect separately for skin and scenery. "
-                           "Selection can be inaccurate; check Preview.");
+        ImGui::TextWrapped("Adjust the final NR effect separately on skin and on everything else, split by a mask. "
+                           "Check the preview: no mask is perfect.");
         bool filter = config->DlssNrSkinProtection.value_or_default();
-        if (ImGui::Checkbox("Separate skin / environment controls", &filter))
+        if (ImGui::Checkbox("Separate skin / non-skin controls", &filter))
             config->DlssNrSkinProtection = filter;
+
+        static const char* sourceNames[] = { "Auto", "Colour test", "Model's skin mask" };
+        int source = (int) DlssNrSkinMask::ClampSource(config->DlssNrSkinMaskSource.value_or_default());
+        if (ImGui::Combo("Mask source", &source, sourceNames, IM_ARRAYSIZE(sourceNames)))
+            config->DlssNrSkinMaskSource = (uint32_t) source;
+        HelpMarker("Where the skin / non-skin split comes from, for these controls and the input styles' Faces only. "
+                   "Colour test: a guess from the colour (warm floors and walls match, dark skin can miss). Model's "
+                   "skin mask: read from inside NVIDIA's Neural Rendering model, follows faces, arms and hands. It "
+                   "is Direct3D 12 only and needs ModelSkinMask=true in OptiScaler.ini (a restart); without it the "
+                   "colour test is used, said below. Auto: the model's mask when it is running, else the colour test.");
+
+        // Which one is really in use, so a choice never silently differs from what runs
+        const auto why = (DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load();
+        const bool vulkan = State::Instance().api == API::Vulkan; // the Vulkan paths never run the model's mask
+        const bool seen = DlssNrSkinMask::gStatusSeen.load() || vulkan;
+        const bool inUse = !vulkan && seen && why == DlssNrSkinMask::Why::None;
+        if (vulkan)
+            ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
+        else if (seen)
+            ImGui::TextDisabled("Mask in use: %s", DlssNrSkinMask::WhyText(why));
+        else
+            ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
+        if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                               "The model's mask is not available: the colour test is used.");
+        ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status());
+
         ImGui::BeginDisabled(!filter);
-        bool tone = config->DlssNrSkinToneEnabled.value_or_default();
-        if (ImGui::Checkbox("Allow skin tone / colour changes", &tone))
-            config->DlssNrSkinToneEnabled = tone;
-        HelpMarker("Allow NR colour changes in the selected skin region. Turn off to preserve its colour; detail can "
-                   "still change.");
-        const auto slider = [](const char* label, auto& option)
+        if (ImGui::BeginTabBar("##skintabs"))
         {
-            float v = option.value_or_default();
-            if (ImGui::SliderFloat(label, &v, 0.0f, 1.0f, "%.2f"))
-                option = v;
-            ImGui::SameLine();
-            const std::string resetId = std::string("Reset##") + label;
-            if (ImGui::SmallButton(resetId.c_str()))
-                option = 1.0f;
-            HelpMarker("NR strength in this region. Higher: more effect. 0: none. Default: 1 (full).");
-        };
-        slider("Skin detail / lighting", config->DlssNrSkinDetail);
-        ImGui::BeginDisabled(!tone);
-        slider("Skin colour", config->DlssNrSkinColour);
-        ImGui::EndDisabled();
-        slider("Environment detail / lighting", config->DlssNrEnvironmentDetail);
-        slider("Environment colour", config->DlssNrEnvironmentColour);
+            const auto slider = [](const char* label, auto& option)
+            {
+                float v = option.value_or_default();
+                if (ImGui::SliderFloat(label, &v, 0.0f, 1.0f, "%.2f"))
+                    option = v;
+                ImGui::SameLine();
+                const std::string resetId = std::string("Reset##") + label;
+                if (ImGui::SmallButton(resetId.c_str()))
+                    option = 1.0f;
+                HelpMarker("NR strength in this region. Higher: more effect. 0: none. Default: 1 (full).");
+            };
+
+            if (ImGui::BeginTabItem("Skin"))
+            {
+                bool tone = config->DlssNrSkinToneEnabled.value_or_default();
+                if (ImGui::Checkbox("Allow skin tone / colour changes", &tone))
+                    config->DlssNrSkinToneEnabled = tone;
+                HelpMarker("Allow NR colour changes on skin. Turn off to preserve its colour; detail can still "
+                           "change.");
+                slider("Skin detail / lighting", config->DlssNrSkinDetail);
+                ImGui::BeginDisabled(!tone);
+                slider("Skin colour", config->DlssNrSkinColour);
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Non-skin"))
+            {
+                slider("Non-skin detail / lighting", config->DlssNrEnvironmentDetail);
+                slider("Non-skin colour", config->DlssNrEnvironmentColour);
+                ImGui::EndTabItem();
+            }
+
+            ImGui::EndTabBar();
+        }
+        const std::string previewLabel = std::string("Preview ") + (inUse ? "model" : "colour-based") + " mask";
         bool preview = config->DlssNrShowSkinMask.value_or_default();
-        if (ImGui::Checkbox("Preview colour-based mask", &preview))
+        if (ImGui::Checkbox(previewLabel.c_str(), &preview))
             config->DlssNrShowSkinMask = preview;
+        HelpMarker("Paints the mask the controls use: white is skin. The label names the mask in use.");
         ImGui::EndDisabled();
     }
 

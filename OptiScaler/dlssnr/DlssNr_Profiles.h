@@ -97,6 +97,7 @@ inline constexpr std::string_view kKeptKeys[] = {
     "Pass3SkinStructure",
     "Pass3AutoMask",
     "SkinProtection",
+    "SkinMaskSource",
     "SkinToneEnabled",
     "SkinDetail",
     "SkinColour",

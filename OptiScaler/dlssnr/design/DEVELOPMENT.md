@@ -50,6 +50,10 @@ review for its change type below, against the specs here.**
    motion pack; DXIL `.cso`/`.h` and SPIR-V `_Vk.spv`/`_Vk.h`, arrays `dlssnr_spatial_cso`, `dlssnr_spatial_guides_cso`,
    `dlssnr_spatial_spv`, `dlssnr_spatial_guides_spv`) all come from `precompile/build_spatial.bat` (dxc 1.9; the guides
    variant is `-D SPATIAL_GUIDES`, the SPIR-V ones `-D VK_MODE`), and share `dlssnr_spatial_warp.hlsli`.
+   `dlssnr_skinmask_tokens_Shader.*` / `dlssnr_skinmask_up_Shader.*` (the model's skin mask, `DlssNr_SkinMask.h`): dxc `cs_6_0`
+   DXIL, both from `dlssnr_skinmask.hlsl` by `precompile/build_skinmask.bat` (entries `TokenMain`, `UpMain`; arrays
+   `dlssnr_skinmask_tokens_cso`, `dlssnr_skinmask_up_cso`). Direct3D 12 only. `dlssnr.hlsl` reads the mask at t6 only in the
+   D3D12 build (`gSkinMaskModel`, guarded out of the Vulkan build and of Superior's host resolves).
    `dlssnr_detail_stats_Shader.cso` / `.h` (Tune's statistics) are dxc `-T cs_6_0 -E CSMain -O3 -Qstrip_reflect` DXIL (the
    header with `-Fh -Vn dlssnr_detail_stats_cso`), which reproduces the committed binary byte-identically; its SPIR-V
    uses the dlssnr recipe (`dlssnr_detail_stats_spv`).
