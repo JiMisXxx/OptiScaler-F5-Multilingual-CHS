@@ -588,7 +588,8 @@ class Config
     // time splits between kernel groups. 3 evaluations out of every 240 are timestamped; off by default.
     CustomOptional<bool> DlssNrKernelProfile { false };
 
-    // Direct3D 12 only: read a skin score per token from inside NVIDIA's Neural Rendering model while it runs
+    // Direct3D 12, and Direct3D 11 games whose Neural Rendering runs on the paired Direct3D 12 device (DLSS on 12, not
+    // run there yet): read a skin score per token from inside NVIDIA's Neural Rendering model while it runs
     // (dlssnr/ModelTap.h). Read once at start. Nothing uses the scores yet; off by default.
     CustomOptional<bool> DlssNrModelSkinMask { false };
 

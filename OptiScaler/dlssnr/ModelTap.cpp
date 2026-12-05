@@ -5,6 +5,8 @@
 #include "ModelTapData.h"
 #include "ModelTapKernel.h"
 
+#include <State.h>
+
 #include <d3d12.h>
 #include <detours/detours.h>
 #include <psapi.h>
@@ -12,12 +14,20 @@
 
 #include <atomic>
 #include <cwctype>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+// How this file keeps the tap from ever hurting the game:
+//  - Every entry point returns at once when the tap is off, and when nothing of the model has been seen yet.
+//  - What the tap does with game memory (reading kernel names, parameter blocks, the structs the model hands to
+//    NvAPI) and with its own tables runs in a guarded call (CallGuarded: structured exception handling). A fault there
+//    switches the tap off for the rest of the run, and whatever lock the faulting thread held is handed back (the
+//    project builds with /EHsc, so no destructor runs on the way out of a fault).
+//  - Driver calls (the original launch, the barrier, resource and module creation, the view hook install) are never
+//    inside a guarded call and never inside the tap's lock.
+//  - A C++ exception is caught at every entry point as well.
 namespace ModelTap
 {
 namespace
@@ -45,6 +55,8 @@ using CreateModuleFn = int(__cdecl*)(ID3D12Device*, const void*, unsigned, Handl
 using CreateFunctionFn = int(__cdecl*)(ID3D12Device*, Handle, const char*, Handle*);
 using LaunchFn = int(__cdecl*)(ID3D12GraphicsCommandList*, const LaunchParams*, unsigned);
 using CaptureFn = int(__cdecl*)(ID3D12Device*, UavInfo*);
+using CreateUavFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, ID3D12Resource*,
+                                             const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 
 // our readout kernel's parameter block (ModelTapKernel.h)
 #pragma pack(push, 1)
@@ -57,14 +69,129 @@ struct ReadParams
 };
 #pragma pack(pop)
 static_assert(sizeof(ReadParams) == 1056, "readout kernel parameter block");
+static_assert(Tracker::kPasses == kPasses, "pass count");
 
 constexpr int kMaxMods = Tracker::kMaxMods;
 constexpr int kMaxOwn = 4;
+constexpr int kPass = Tracker::kPasses;
 constexpr unsigned long long kBigBuffer = 32ull << 20; // a buffer this size is the model's arena
+constexpr unsigned kPendingMs = 2000;                  // how long a capture waits for the view that fills it
+constexpr size_t kPendingMax = 16;
 
 std::atomic<int> g_state { 0 }; // 0 config not read, 1 off, 2 on
 std::atomic<bool> g_dead { false };
+std::atomic<long long> g_modelLaunches { 0 }; // launches of the model's kernels seen (for the idle line)
 HMODULE g_self = nullptr;
+#ifdef MODEL_TAP_TESTING
+std::atomic<bool> g_testFault { false };
+#endif
+
+// ---- a lock that can be handed back after a fault ----
+class TapLock
+{
+  public:
+    TapLock() { InitializeCriticalSection(&cs_); }
+    void Lock()
+    {
+        EnterCriticalSection(&cs_);
+        owner_.store(GetCurrentThreadId());
+        ++depth_;
+    }
+    void Unlock()
+    {
+        if (depth_ <= 0)
+            return;
+        if (--depth_ == 0)
+            owner_.store(0);
+        LeaveCriticalSection(&cs_);
+    }
+#ifdef MODEL_TAP_TESTING
+    bool TryLock()
+    {
+        if (!TryEnterCriticalSection(&cs_))
+            return false;
+        LeaveCriticalSection(&cs_);
+        return true;
+    }
+#endif
+    // After a fault: leave every level this thread still holds (no destructor ran on the way out)
+    void ReleaseHeld()
+    {
+        if (owner_.load() != GetCurrentThreadId())
+            return;
+        int d = depth_;
+        depth_ = 0;
+        owner_.store(0);
+        while (d-- > 0)
+            LeaveCriticalSection(&cs_);
+    }
+
+  private:
+    CRITICAL_SECTION cs_;
+    std::atomic<DWORD> owner_ { 0 };
+    int depth_ = 0;
+};
+struct LockGuard
+{
+    TapLock& l;
+    explicit LockGuard(TapLock& x) : l(x) { l.Lock(); }
+    ~LockGuard() { l.Unlock(); }
+};
+
+// ---- guarded reads of the game's memory (no C++ objects in these functions) ----
+bool SafeCopy(void* dst, const void* src, size_t n)
+{
+    __try
+    {
+        memcpy(dst, src, n);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+// Copies a NUL-terminated string of the game's (false when it cannot be read or does not fit)
+bool SafeCString(char* dst, size_t cap, const char* src)
+{
+    __try
+    {
+        for (size_t i = 0; i < cap; i++)
+        {
+            dst[i] = src[i];
+            if (!src[i])
+                return true;
+        }
+        return false;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+// Runs one step of the tap's own logic. False when it faulted (the caller then calls Fault()).
+bool CallGuarded(void (*f)(void*), void* ctx)
+{
+    __try
+    {
+        f(ctx);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+bool IsModelName(const wchar_t* path)
+{
+    const wchar_t* b = wcsrchr(path, L'\\');
+    b = b ? b + 1 : path;
+    wchar_t low[32] = {};
+    for (int i = 0; i < 31 && b[i]; i++)
+        low[i] = (wchar_t) towlower(b[i]);
+    return !wcsncmp(low, L"nvngx_dlssnr", 12);
+}
 
 struct ModInfo
 {
@@ -78,37 +205,41 @@ struct ModInfo
 struct Own
 {
     Microsoft::WRL::ComPtr<ID3D12Device> dev;
-    Microsoft::WRL::ComPtr<ID3D12Resource> scores;
-    unsigned long long va = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> scores[kPass];
+    unsigned long long va[kPass] = {};
     Handle module = nullptr, fn = nullptr;
-    int state = 0; // 0 not made, 1 ready, -1 failed
-    unsigned cols = 0, rows = 0;
-    unsigned long long evaluation = 0;
+    int state = 0; // 0 free, 1 ready, 2 being made, -1 failed
+    unsigned cols[kPass] = {}, rows[kPass] = {};
+    unsigned long long evaluation[kPass] = {};
 };
 
-bool IsModelName(const wchar_t* path)
+struct FnRec
 {
-    const wchar_t* b = wcsrchr(path, L'\\');
-    b = b ? b + 1 : path;
-    wchar_t low[32] = {};
-    for (int i = 0; i < 31 && b[i]; i++)
-        low[i] = (wchar_t) towlower(b[i]);
-    return !wcsncmp(low, L"nvngx_dlssnr", 12);
-}
+    FnInfo fi;
+    Handle module = nullptr;
+};
 
-// Scans a mapped model file for the readout's weight records. Raw pointers only: a read error in a mapped file is an
-// exception.
-int ScanGuarded(const unsigned char* base, unsigned long long size, const RecEntry* recs, int n)
+// what the analysis of one launch call decided; the driver calls it asks for happen after, outside every guard
+struct Plan
 {
-    __try
-    {
-        return RecScan(base, size, recs, n);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return -2;
-    }
-}
+    int setup = -1; // index of an Own to make
+    bool read = false;
+    int ownIndex = -1;
+    Action act;
+    Handle fn = nullptr;
+    unsigned long long dst = 0;
+};
+
+class Impl;
+Impl& Get();
+void Fault();
+void Dead(const char* why);
+
+void STDMETHODCALLTYPE HkCreateUav(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* c,
+                                   const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, D3D12_CPU_DESCRIPTOR_HANDLE h);
+int __cdecl HkCaptureUav(ID3D12Device* dev, UavInfo* p);
+
+thread_local bool tl_inCreateUav = false;
 
 class Impl final : public Host
 {
@@ -126,15 +257,7 @@ class Impl final : public Host
     }
 
     // ---- Host (called by the tracker, lock held) ----
-    bool Readable(const void* p, size_t n) override
-    {
-        MEMORY_BASIC_INFORMATION mi;
-        if (!p || !VirtualQuery(p, &mi, sizeof mi))
-            return false;
-        if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-            return false;
-        return (const char*) p + n <= (const char*) mi.BaseAddress + mi.RegionSize;
-    }
+    bool Copy(void* dst, const void* src, size_t n) override { return src && SafeCopy(dst, src, n); }
     bool InKnownRange(unsigned long long p, unsigned long long size) override
     {
         for (auto& r : ranges_)
@@ -143,12 +266,12 @@ class Impl final : public Host
         return false;
     }
     int Weights(int mod) override { return mods_[mod].weights.load(); }
-    bool OwnReady() override { return OwnFor(curList_) != nullptr; }
+    bool OwnReady() override { return FindOwn(curDev_) >= 0; }
     unsigned long long NowMs() override { return GetTickCount64(); }
     void Log(const char* line) override { LOG_INFO("[ModelTap] {}", line); }
     const char* ModId(int mod) override { return mods_[mod].id.c_str(); }
 
-    std::recursive_mutex lock;
+    TapLock lock;
 
     // ---- model files ----
     int ModIndex(HMODULE m, const wchar_t* path, const char* how)
@@ -224,16 +347,19 @@ class Impl final : public Host
     {
         const std::wstring path = mods_[idx].path;
         const std::string id = mods_[idx].id;
+        const std::vector<RecEntry> recs = records_;
         try
         {
             std::thread(
-                [this, idx, path, id]()
+                [this, idx, path, id, recs]()
                 {
-                    const int r = Resolve(path);
+                    const int r = Resolve(path, recs);
                     mods_[idx].weights.store(r == 1 ? 1 : -1);
+                    if (State::Instance().isShuttingDown)
+                        return; // the log may already be gone
                     if (r == 1)
                         LOG_INFO("[ModelTap] model file {}: the readout belongs to it (all {} weight records found)",
-                                 id, records_.size());
+                                 id, recs.size());
                     else
                         LOG_INFO("[ModelTap] model file {}: no readout for it ({}): its evaluations are skipped", id,
                                  r == 0 ? "weight records not all found" : "file could not be read");
@@ -246,153 +372,275 @@ class Impl final : public Host
             LOG_INFO("[ModelTap] model file {}: could not start the file check: the tap stays off for it", id);
         }
     }
-    // 1 = every listed record found, 0 = not all, -1 = file not readable
-    int Resolve(const std::wstring& path)
+    // 1 = every listed record found, 0 = not all, -1 = file not readable. Plain ReadFile in pieces: a read error is a
+    // return value, not a fault in a mapped view.
+    static int Resolve(const std::wstring& path, const std::vector<RecEntry>& recs)
     {
         HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h == INVALID_HANDLE_VALUE)
             return -1;
-        LARGE_INTEGER sz = {};
-        GetFileSizeEx(h, &sz);
-        HANDLE m = sz.QuadPart ? CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
-        const unsigned char* base = m ? (const unsigned char*) MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : nullptr;
-        int got = -1;
-        if (base)
+        RecScanner sc(recs.data(), (int) recs.size());
+        std::vector<unsigned char> buf(4u << 20);
+        unsigned long long total = 0;
+        bool readOk = true;
+        while (!sc.Done())
         {
-            got = ScanGuarded(base, (unsigned long long) sz.QuadPart, records_.data(), (int) records_.size());
-            UnmapViewOfFile(base);
+            DWORD got = 0;
+            if (!ReadFile(h, buf.data(), (DWORD) buf.size(), &got, nullptr))
+            {
+                readOk = false;
+                break;
+            }
+            if (!got)
+                break;
+            total += got;
+            sc.Feed(buf.data(), got);
         }
-        if (m)
-            CloseHandle(m);
         CloseHandle(h);
-        if (got < 0)
+        if (!sc.Done() && (!readOk || total < 64))
             return -1;
-        return got == (int) records_.size() ? 1 : 0;
+        return sc.Done() ? 1 : 0;
     }
 
     // ---- kernels ----
-    void CreateFunctionDone(void* device, const char* name, Handle h)
+    void CreateFunctionDone(const char* name, Handle module, Handle h)
     {
-        (void) device;
-        if (!name || !Readable(name, 4))
+        char nm[256];
+        if (!name || !SafeCString(nm, sizeof nm, name))
             return;
-        FnInfo fi = Classify(name);
+        FnInfo fi = Classify(nm);
         if (!fi.cc)
             return;
         fi.mod = (unsigned char) IdentifyCaller();
         const bool known = fn_.count(h) != 0;
-        fn_[h] = fi;
+        fn_[h] = { fi, module };
         if (fn_.size() > 4096)
             fn_.clear();
+        nFns_.store((int) fn_.size());
         if (fi.kind == Kind::Writer && !known)
         {
             ++epoch_;
-            LOG_INFO("[ModelTap] model file {} made its kernels ({})", mods_[fi.mod].id, name);
+            LOG_INFO("[ModelTap] model file {} made its kernels ({})", mods_[fi.mod].id, nm);
         }
         if (fi.kind == Kind::Writer && !fi.mod)
             tracker_.Note(R_UNKNOWNMOD);
     }
-    void DestroyFunction(Handle h) { fn_.erase(h); }
+    void DestroyFunction(Handle h)
+    {
+        fn_.erase(h);
+        nFns_.store((int) fn_.size());
+    }
+    void DestroyModule(Handle m)
+    {
+        for (auto i = fn_.begin(); i != fn_.end();)
+            if (i->second.module == m)
+                i = fn_.erase(i);
+            else
+                ++i;
+        nFns_.store((int) fn_.size());
+    }
 
     // ---- buffer ranges (what the model asked CaptureUAVInfo for) ----
-    void CaptureDone(ID3D12Device* dev, UavInfo* p, int r)
+    // Once, after the first capture: patch ID3D12Device::CreateUnorderedAccessView (slot 19), because the driver fills
+    // the caller's struct when the next view is made. Outside every guard and lock: it is a code patch.
+    void InstallUavHook(ID3D12Device* dev)
     {
-        if (r != 0 || !p || !dev || !Readable(dev, sizeof(void*)))
+        if (uavTried_.exchange(true))
             return;
-        if (!uavHookTried_)
+        void* vt = nullptr;
+        void* target = nullptr;
+        if (dev && SafeCopy(&vt, dev, sizeof vt) && vt && SafeCopy(&target, (void**) vt + 19, sizeof target) && target)
         {
-            uavHookTried_ = true;
-            void** vt = *(void***) dev;
-            if (Readable(vt, 20 * sizeof(void*)))
-            { // ID3D12Device::CreateUnorderedAccessView is slot 19; the driver fills the caller's struct when the next
-              // view is made
-                PVOID target = vt[19];
-                DetourTransactionBegin();
-                DetourUpdateThread(GetCurrentThread());
-                const LONG a = DetourAttach(&target, (PVOID) HkCreateUav);
-                if (a == NO_ERROR && DetourTransactionCommit() == NO_ERROR)
-                {
-                    origCreateUav_ = (CreateUavFn) target;
-                    uavHooked_ = true;
-                    LOG_INFO("[ModelTap] watching unordered access view creation (for the model's buffer ranges)");
-                }
-                else
-                    DetourTransactionAbort();
+            // The original is stored BEFORE the patch is live and Detours updates it in place at the commit, as
+            // ResTrack does for the same slot: the hook never meets a null original. If another module has already
+            // detoured the slot, Detours follows its jump and this hook chains behind it.
+            origCreateUav_ = (CreateUavFn) target;
+            DetourTransactionBegin();
+            DetourUpdateThread(GetCurrentThread());
+            const LONG a = DetourAttach(&(PVOID&) origCreateUav_, (PVOID) &HkCreateUav);
+            if (a == NO_ERROR && DetourTransactionCommit() == NO_ERROR)
+            {
+                uavHooked_.store(true);
+                LOG_INFO("[ModelTap] watching unordered access view creation (for the model's buffer ranges)");
             }
-            if (!uavHooked_)
-                LOG_WARN("[ModelTap] could not watch view creation: the model's buffer ranges stay unknown, so the "
-                         "reader will not run");
+            else
+            {
+                DetourTransactionAbort();
+                origCreateUav_ = nullptr;
+            }
         }
-        if (!uavHooked_ || pending_.size() >= 16)
-            return;
-        pending_.push_back({ p, GetCurrentThreadId() });
+        if (!uavHooked_.load())
+            LOG_WARN("[ModelTap] could not watch view creation: the model's buffer ranges stay unknown, so the reader "
+                     "will not run");
     }
-    void UavCreated()
+    // the model asked for a range: its struct is filled by the next view this thread makes
+    void CaptureNoteLocked(UavInfo* p)
     {
+        LockGuard g(lock);
+        const unsigned long long now = GetTickCount64();
         const DWORD tid = GetCurrentThreadId();
-        UavInfo* p = nullptr;
+        PurgePending(now);
         for (size_t i = 0; i < pending_.size(); i++)
-            if (pending_[i].second == tid)
-            { // the call that asked is on this thread, and its struct is filled by the view that follows it
-                p = pending_[i].first;
+            if (pending_[i].tid == tid)
+            { // only the next view of this thread can fill a struct: an older entry of it is dead
                 pending_.erase(pending_.begin() + i);
                 break;
             }
-        if (!p || !Readable(p, 24) || !p->va || !p->size || p->size > (64ull << 30))
+        if (pending_.size() >= kPendingMax)
+            pending_.erase(pending_.begin()); // the oldest
+        pending_.push_back({ p, tid, now });
+        pendingCount_.store((int) pending_.size());
+    }
+    void PurgePending(unsigned long long now)
+    {
+        for (size_t i = 0; i < pending_.size();)
+            if (now - pending_[i].ms > kPendingMs)
+                pending_.erase(pending_.begin() + i);
+            else
+                ++i;
+        pendingCount_.store((int) pending_.size());
+    }
+    void UavCreatedLocked()
+    {
+        LockGuard g(lock);
+        const unsigned long long now = GetTickCount64();
+        const DWORD tid = GetCurrentThreadId();
+        PurgePending(now);
+        UavInfo* p = nullptr;
+        for (size_t i = 0; i < pending_.size(); i++)
+            if (pending_[i].tid == tid)
+            {
+                p = pending_[i].p;
+                pending_.erase(pending_.begin() + i);
+                break;
+            }
+        pendingCount_.store((int) pending_.size());
+        UavInfo u = {};
+        if (!p || !SafeCopy(&u, p, sizeof u) || !u.va || !u.size || u.size > (64ull << 30))
             return;
         bool have = false;
         for (auto& r : ranges_)
-            if (r.first == p->va)
+            if (r.first == u.va)
             {
-                r.second = p->size;
+                r.second = u.size;
                 have = true;
             }
         if (!have)
         {
             if (ranges_.size() >= 512)
                 ranges_.erase(ranges_.begin());
-            ranges_.push_back({ p->va, p->size });
+            ranges_.push_back({ u.va, u.size });
         }
-        if (!have && p->size >= kBigBuffer)
+        if (!have && u.size >= kBigBuffer)
             ++epoch_; // a new big buffer = the model was (re)created or resized
     }
 
-    // ---- our own objects, one set per device, made between evaluations ----
-    Own* OwnFor(ID3D12GraphicsCommandList* list)
+    // ---- passes ----
+    // One pass is about to be recorded on `list`: the pass is the feature's place in the order the features appeared
+    void NoteBeginLocked(const void* feature, ID3D12GraphicsCommandList* list)
     {
-        if (!list || !Readable(list, sizeof(void*)))
-            return nullptr;
-        Microsoft::WRL::ComPtr<ID3D12Device> dev;
-        if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev))) || !dev)
-            return nullptr;
-        for (auto& o : own_)
-            if (o.dev.Get() == dev.Get())
-                return o.state == 1 ? &o : nullptr;
-        return nullptr;
+        LockGuard g(lock);
+        int idx = -1;
+        for (int i = 0; i < passN_; i++)
+            if (features_[i] == feature)
+                idx = i;
+        if (idx < 0)
+        { // a feature the tap has not met. More than the passes there can be means the old ones are gone (the model was
+          // made again): start the numbering over
+            if (passN_ >= kPass)
+            {
+                passN_ = 0;
+                for (auto& f : features_)
+                    f = nullptr;
+            }
+            idx = passN_;
+            features_[passN_++] = feature;
+        }
+        passList_ = list;
+        passIdx_ = idx;
     }
-    void SetupOwn(ID3D12GraphicsCommandList* list, const NvApi& api)
+    int PassOf(ID3D12GraphicsCommandList* list) const { return list == passList_ ? passIdx_ : 0; }
+
+    // ---- our own objects, one set per device, made between evaluations ----
+    int FindOwn(const ID3D12Device* dev) const
     {
-        Microsoft::WRL::ComPtr<ID3D12Device> dev;
-        if (!Readable(list, sizeof(void*)) || FAILED(list->GetDevice(IID_PPV_ARGS(&dev))) || !dev)
+        if (!dev)
+            return -1;
+        for (int i = 0; i < kMaxOwn; i++)
+            if (own_[i].dev.Get() == dev)
+                return own_[i].state == 1 ? i : -1;
+        return -1;
+    }
+    // Under the lock: claims a slot for a device that has none (-1: it has one, or the tap serves no more devices)
+    int ReserveOwn(ID3D12Device* dev)
+    {
+        if (!dev)
         {
             tracker_.Note(R_NODEVICE);
+            return -1;
+        }
+        for (auto& x : own_)
+            if (x.dev.Get() == dev)
+                return -1; // made (or failed, or being made) before
+        for (int i = 0; i < kMaxOwn; i++)
+            if (!own_[i].dev)
+            {
+                own_[i].dev = dev; // kept (and never released) until process exit
+                own_[i].state = 2;
+                return i;
+            }
+        return -1;
+    }
+    struct PublishCtx
+    {
+        Impl* self;
+        int idx;
+        Microsoft::WRL::ComPtr<ID3D12Resource>* scores;
+        unsigned long long* va;
+        Handle module, fn;
+        Reason fail;
+        char detail[64];
+        double ms;
+    };
+    static void PublishThunk(void* p)
+    {
+        PublishCtx& c = *(PublishCtx*) p;
+        LockGuard g(c.self->lock);
+        Own& o = c.self->own_[c.idx];
+        if (c.fail != R_NONE)
+        {
+            o.state = -1;
+            c.self->tracker_.Note(c.fail, c.detail);
             return;
         }
-        Own* o = nullptr;
-        for (auto& x : own_)
-            if (x.dev.Get() == dev.Get())
-                return; // made (or failed) before
-        for (auto& x : own_)
-            if (!x.dev)
-            {
-                o = &x;
-                break;
-            }
-        if (!o)
-            return;   // more devices than the tap serves: nothing to do for this one
-        o->dev = dev; // kept (and never released) until process exit
-        o->state = -1;
+        for (int i = 0; i < kPass; i++)
+        {
+            o.scores[i] = c.scores[i];
+            o.va[i] = c.va[i];
+        }
+        o.module = c.module;
+        o.fn = c.fn;
+        o.state = 1;
+        LOG_INFO("[ModelTap] ready: our kernel and {} score buffers exist (first at 0x{:X}); set up in {:.1f} ms",
+                 kPass, o.va[0], c.ms);
+    }
+    // One-off, between evaluations, on the first post block: creates the score buffers and our kernel. Driver calls, so
+    // outside the lock and every guard; the slot is ours until it is published.
+    void MakeOwn(int idx, const NvApi& api)
+    {
+        ID3D12Device* dev = own_[idx].dev.Get();
+        LARGE_INTEGER f, t0, t1;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        PublishCtx c = {};
+        c.self = this;
+        c.idx = idx;
+        Microsoft::WRL::ComPtr<ID3D12Resource> scores[kPass];
+        unsigned long long va[kPass] = {};
+        c.scores = scores;
+        c.va = va;
+        c.fail = R_NONE;
         D3D12_RESOURCE_DESC d = {};
         d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         d.Width = (UINT64) Tracker::kMaxTokens * 4;
@@ -404,84 +652,142 @@ class Impl final : public Host
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        const HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
-                                                        nullptr, IID_PPV_ARGS(&o->scores));
-        if (FAILED(hr) || !o->scores)
+        for (int i = 0; i < kPass && c.fail == R_NONE; i++)
         {
-            char t[32];
-            snprintf(t, sizeof t, "0x%08x", (unsigned) hr);
-            tracker_.Note(R_BUFFERS, t);
-            return;
+            const HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
+                                                            nullptr, IID_PPV_ARGS(&scores[i]));
+            if (FAILED(hr) || !scores[i])
+            {
+                c.fail = R_BUFFERS;
+                snprintf(c.detail, sizeof c.detail, "0x%08x", (unsigned) hr);
+            }
+            else if (!(va[i] = scores[i]->GetGPUVirtualAddress()))
+            {
+                c.fail = R_BUFFERS;
+                snprintf(c.detail, sizeof c.detail, "no address");
+            }
         }
-        o->va = o->scores->GetGPUVirtualAddress();
-        if (!o->va)
-        {
-            tracker_.Note(R_BUFFERS, "no address");
-            return;
+        if (c.fail == R_NONE)
+        { // our kernel: PTX text, assembled by the driver for whatever GPU this is
+            std::string ptx;
+            for (unsigned i = 0; i < ModelTapKernel::kPtxPieceCount; i++)
+                ptx += ModelTapKernel::kPtxPieces[i];
+            auto createModule = (CreateModuleFn) api.createModule;
+            auto createFunction = (CreateFunctionFn) api.createFunction;
+            const int r1 = createModule ? createModule(dev, ptx.data(), (unsigned) ptx.size(), &c.module) : -999;
+            const int r2 = (r1 == 0 && createFunction) ? createFunction(dev, c.module, "model_tap_read", &c.fn) : -999;
+            if (r1 != 0 || r2 != 0 || !c.fn)
+            {
+                c.fail = R_MODULE;
+                snprintf(c.detail, sizeof c.detail, "module %d, function %d", r1, r2);
+            }
         }
-        // our kernel: PTX text, assembled by the driver for whatever GPU this is
-        std::string ptx;
-        for (unsigned i = 0; i < ModelTapKernel::kPtxPieceCount; i++)
-            ptx += ModelTapKernel::kPtxPieces[i];
-        auto createModule = (CreateModuleFn) api.createModule;
-        auto createFunction = (CreateFunctionFn) api.createFunction;
-        const int r1 = createModule ? createModule(dev.Get(), ptx.data(), (unsigned) ptx.size(), &o->module) : -999;
-        const int r2 =
-            (r1 == 0 && createFunction) ? createFunction(dev.Get(), o->module, "model_tap_read", &o->fn) : -999;
-        if (r1 != 0 || r2 != 0 || !o->fn)
-        {
-            char t[64];
-            snprintf(t, sizeof t, "module %d, function %d", r1, r2);
-            tracker_.Note(R_MODULE, t);
-            return;
-        }
-        o->state = 1;
-        LOG_INFO("[ModelTap] ready: our kernel and score buffer exist (scores at 0x{:X})", o->va);
+        QueryPerformanceCounter(&t1);
+        c.ms = (double) (t1.QuadPart - t0.QuadPart) * 1000.0 / (double) f.QuadPart;
+        if (!CallGuarded(&PublishThunk, &c))
+            Fault();
     }
 
     // ---- one launch call of the model ----
-    void Launched(const NvApi& api, ID3D12GraphicsCommandList* list, const LaunchParams* k, unsigned n)
+    struct AnalyseCtx
     {
-        std::lock_guard<std::recursive_mutex> g(lock);
-        if (!k || !n)
-            return;
-        auto it = fn_.find(k[0].fn);
-        if (it == fn_.end() || !it->second.cc)
+        Impl* self;
+        ID3D12GraphicsCommandList* list;
+        ID3D12Device* dev;
+        const LaunchParams* k;
+        unsigned n;
+        Plan* plan;
+    };
+    static void AnalyseThunk(void* p)
+    {
+        AnalyseCtx& c = *(AnalyseCtx*) p;
+        c.self->AnalyseLocked(c);
+    }
+    void AnalyseLocked(AnalyseCtx& c)
+    {
+        LockGuard g(lock);
+#ifdef MODEL_TAP_TESTING
+        if (g_testFault.exchange(false))
+            *(volatile int*) nullptr = 1;
+#endif
+        auto it = fn_.find(c.k[0].fn);
+        if (it == fn_.end() || !it->second.fi.cc)
             return; // not one of the model's kernels
-        const FnInfo fi = it->second;
-        if (n != 1)
+        const FnInfo fi = it->second.fi;
+        g_modelLaunches.fetch_add(1, std::memory_order_relaxed);
+        if (c.n != 1)
         {
             tracker_.NoteMulti(fi.mod);
             return;
         }
-        curList_ = list;
+        curDev_ = c.dev;
         Launch l;
-        l.fn = (unsigned long long) (uintptr_t) k[0].fn;
-        l.gx = k[0].grid.x;
-        l.gy = k[0].grid.y;
-        l.gz = k[0].grid.z;
-        l.params = k[0].params;
-        l.paramSize = k[0].paramSize;
+        l.fn = (unsigned long long) (uintptr_t) c.k[0].fn;
+        l.gx = c.k[0].grid.x;
+        l.gy = c.k[0].grid.y;
+        l.gz = c.k[0].grid.z;
+        l.params = c.k[0].params;
+        l.paramSize = c.k[0].paramSize;
+        l.pass = PassOf(c.list);
         Action act;
-        tracker_.OnLaunch(list, l, fi, epoch_, act);
+        tracker_.OnLaunch(c.list, l, fi, epoch_, act);
         if (fi.kind == Kind::Post && mods_[fi.mod].weights.load() == 1 && !tracker_.Disabled(fi.mod))
-            SetupOwn(list, api); // one-off, between evaluations
+            c.plan->setup = ReserveOwn(c.dev);
         if (act.read)
-            Read(api, list, act);
-    }
-    void Read(const NvApi& api, ID3D12GraphicsCommandList* list, const Action& act)
-    {
-        Own* o = OwnFor(list);
-        if (!o)
         {
-            tracker_.ReadRefused(list, act, R_DEVICE);
+            const int oi = FindOwn(c.dev);
+            if (oi < 0)
+                tracker_.ReadRefused(c.list, act, R_DEVICE);
+            else
+            {
+                c.plan->read = true;
+                c.plan->ownIndex = oi;
+                c.plan->act = act;
+                c.plan->fn = own_[oi].fn;
+                c.plan->dst = own_[oi].va[act.pass];
+            }
+        }
+        curDev_ = nullptr;
+    }
+    struct SettleCtx
+    {
+        Impl* self;
+        ID3D12GraphicsCommandList* list;
+        const Plan* plan;
+        int status;
+        Reason refused;
+    };
+    static void SettleThunk(void* p)
+    {
+        SettleCtx& c = *(SettleCtx*) p;
+        LockGuard g(c.self->lock);
+        if (c.refused != R_NONE)
+        {
+            c.self->tracker_.ReadRefused(c.list, c.plan->act, c.refused);
             return;
         }
-        auto launch = (LaunchFn) api.launch;
-        void** vt = *(void***) list;
-        if (!launch || !Readable(vt, 64 * sizeof(void*)))
+        c.self->tracker_.ReadResult(c.list, c.plan->act, c.status);
+        if (c.status == 0)
         {
-            tracker_.ReadRefused(list, act, R_BARRIER);
+            Own& o = c.self->own_[c.plan->ownIndex];
+            const int ps = c.plan->act.pass;
+            o.cols[ps] = c.plan->act.cols;
+            o.rows[ps] = c.plan->act.rows;
+            ++o.evaluation[ps];
+        }
+    }
+    // The read itself: a UAV barrier, then our kernel through the original launch call. Driver calls, outside every
+    // guard and lock.
+    void DoRead(const NvApi& api, ID3D12GraphicsCommandList* list, const Plan& pl)
+    {
+        auto launch = (LaunchFn) api.launch;
+        void* vt = nullptr;
+        SettleCtx sc = { this, list, &pl, 0, R_NONE };
+        if (!launch || !SafeCopy(&vt, list, sizeof vt) || !vt)
+        {
+            sc.refused = R_BARRIER;
+            if (!CallGuarded(&SettleThunk, &sc))
+                Fault();
             return;
         }
         // The model's kernels hand work to each other through flags of their own, not through D3D12 barriers, so a
@@ -491,94 +797,232 @@ class Impl final : public Host
         bar.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         list->ResourceBarrier(1, &bar);
         ReadParams p = {};
-        p.src = act.src;
-        p.dst = o->va;
-        p.ntok = act.ntok;
-        p.nfrag = act.ntok / 32;
+        p.src = pl.act.src;
+        p.dst = pl.dst;
+        p.ntok = pl.act.ntok;
+        p.nfrag = pl.act.ntok / 32;
         p.bias = ModelTapData::kBias;
         p.gain = ModelTapData::kGain;
         memcpy(p.w, weightsBuffer_, sizeof p.w);
-        LaunchParams k = { o->fn, { (act.ntok + 127) / 128, 1, 1 }, { 128, 1, 1 }, 0, &p, (unsigned) sizeof p };
-        const int r = launch(list, &k, 1); // the original call: our own hook never sees it
-        tracker_.ReadResult(list, act, r);
-        if (r == 0)
+        LaunchParams k = { pl.fn, { (pl.act.ntok + 127) / 128, 1, 1 }, { 128, 1, 1 }, 0, &p, (unsigned) sizeof p };
+        sc.status = launch(list, &k, 1); // the original call: our own hook never sees it
+        if (!CallGuarded(&SettleThunk, &sc))
+            Fault();
+    }
+    void LaunchEntry(const NvApi& api, ID3D12GraphicsCommandList* list, const LaunchParams* k, unsigned n)
+    {
+        try
         {
-            o->cols = act.cols;
-            o->rows = act.rows;
-            ++o->evaluation;
+            if (!k || !n || !list || nFns_.load(std::memory_order_relaxed) == 0)
+                return; // no kernel of the model known yet: nothing to look at
+            // the list's device: a plain COM call, outside every guard and lock
+            Microsoft::WRL::ComPtr<ID3D12Device> dev;
+            if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev))))
+                dev.Reset();
+            Plan plan;
+            AnalyseCtx c = { this, list, dev.Get(), k, n, &plan };
+            if (!CallGuarded(&AnalyseThunk, &c))
+            {
+                Fault();
+                return;
+            }
+            if (plan.setup >= 0)
+                MakeOwn(plan.setup, api);
+            if (plan.read)
+                DoRead(api, list, plan);
+        }
+        catch (...)
+        {
+            Dead("an exception inside the tap's own code");
         }
     }
 
-    bool GetOut(ModelTap::Output& out)
+    // ---- entry points that only touch the tap's tables (guarded, lock inside) ----
+    struct CreateCtx
     {
-        std::lock_guard<std::recursive_mutex> g(lock);
+        Impl* self;
+        const char* name;
+        Handle module, fn;
+    };
+    static void CreateThunk(void* p)
+    {
+        CreateCtx& c = *(CreateCtx*) p;
+        LockGuard g(c.self->lock);
+        c.self->CreateFunctionDone(c.name, c.module, c.fn);
+    }
+    static void DestroyFnThunk(void* p)
+    {
+        LockGuard g(((CreateCtx*) p)->self->lock);
+        ((CreateCtx*) p)->self->DestroyFunction(((CreateCtx*) p)->fn);
+    }
+    static void DestroyModThunk(void* p)
+    {
+        LockGuard g(((CreateCtx*) p)->self->lock);
+        ((CreateCtx*) p)->self->DestroyModule(((CreateCtx*) p)->module);
+    }
+    struct PassCtx
+    {
+        Impl* self;
+        const void* feature;
+        ID3D12GraphicsCommandList* list;
+    };
+    static void PassThunk(void* p)
+    {
+        PassCtx& c = *(PassCtx*) p;
+        c.self->NoteBeginLocked(c.feature, c.list);
+    }
+    struct CaptureCtx
+    {
+        Impl* self;
+        UavInfo* p;
+    };
+    static void CaptureThunk(void* p) { ((CaptureCtx*) p)->self->CaptureNoteLocked(((CaptureCtx*) p)->p); }
+    static void UavThunk(void* p) { ((Impl*) p)->UavCreatedLocked(); }
+
+    void CaptureEntry(ID3D12Device* dev, UavInfo* p)
+    {
+        try
+        {
+            InstallUavHook(dev);
+            if (!uavHooked_.load())
+                return;
+            CaptureCtx c = { this, p };
+            if (!CallGuarded(&CaptureThunk, &c))
+                Fault();
+        }
+        catch (...)
+        {
+            Dead("an exception inside the tap's own code");
+        }
+    }
+    void UavEntry()
+    {
+        try
+        {
+            if (!CallGuarded(&UavThunk, this))
+                Fault();
+        }
+        catch (...)
+        {
+            Dead("an exception inside the tap's own code");
+        }
+    }
+    bool Simple(void (*thunk)(void*), void* ctx)
+    {
+        try
+        {
+            if (!CallGuarded(thunk, ctx))
+            {
+                Fault();
+                return false;
+            }
+            return true;
+        }
+        catch (...)
+        {
+            Dead("an exception inside the tap's own code");
+            return false;
+        }
+    }
+
+    // ---- what the rest of the program asks ----
+    bool GetOut(Output& out, int pass)
+    {
+        LockGuard g(lock);
+        if (pass < 0 || pass >= kPass)
+            return false;
         const Own* best = nullptr;
         for (auto& o : own_)
-            if (o.state == 1 && o.evaluation && (!best || o.evaluation > best->evaluation))
+            if (o.state == 1 && o.evaluation[pass] && (!best || o.evaluation[pass] > best->evaluation[pass]))
                 best = &o;
         if (!best)
             return false;
         out.device = best->dev.Get();
-        out.scores = best->scores.Get();
-        out.gpuAddress = best->va;
-        out.cols = best->cols;
-        out.rows = best->rows;
-        out.evaluation = best->evaluation;
+        out.scores = best->scores[pass].Get();
+        out.gpuAddress = best->va[pass];
+        out.cols = best->cols[pass];
+        out.rows = best->rows[pass];
+        out.evaluation = best->evaluation[pass];
+        out.pass = pass;
         return true;
     }
     const char* StatusText()
     {
-        std::lock_guard<std::recursive_mutex> g(lock);
-        if (g_dead.load())
-            return "off after a fault (see log)";
+        LockGuard g(lock);
         bool reading = false, any = false;
         for (auto& o : own_)
         {
             any |= o.state != 0;
-            reading |= o.state == 1 && o.evaluation != 0;
+            for (int i = 0; i < kPass; i++)
+                reading |= o.state == 1 && o.evaluation[i] != 0;
         }
         if (reading)
             return "reading";
         return any ? "ready, not reading yet (see log)" : "waiting for the model";
     }
+    bool AnyFunctions() const { return nFns_.load(std::memory_order_relaxed) != 0; }
 
-    // hooks ---------------------------------------------------------------
-    using CreateUavFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*,
-                                                 const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
-    static void STDMETHODCALLTYPE HkCreateUav(ID3D12Device* d, ID3D12Resource* r,
-                                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, D3D12_CPU_DESCRIPTOR_HANDLE h);
+    std::atomic<CaptureFn> origCapture_ { nullptr };
     CreateUavFn origCreateUav_ = nullptr;
-    CaptureFn origCapture = nullptr;
-    unsigned epoch_ = 1;
-    void UavCreatedLocked()
+    std::atomic<int> pendingCount_ { 0 };
+
+#ifdef MODEL_TAP_TESTING
+    void SetRecords(const RecEntry* r, int n)
     {
-        std::lock_guard<std::recursive_mutex> g(lock);
-        if (!pending_.empty())
-            UavCreated();
+        LockGuard g(lock);
+        records_.assign(r, r + n);
     }
-    void CaptureLocked(ID3D12Device* dev, UavInfo* p, int r)
+    void AllowKernelSet(unsigned long long h)
     {
-        std::lock_guard<std::recursive_mutex> g(lock);
-        CaptureDone(dev, p, r);
+        LockGuard g(lock);
+        tracker_.AllowKernelSet(h);
     }
-    void CreateFunctionLocked(void* device, const char* name, Handle h)
+    unsigned long long LastSet()
     {
-        std::lock_guard<std::recursive_mutex> g(lock);
-        CreateFunctionDone(device, name, h);
+        LockGuard g(lock);
+        return tracker_.LastKernelSet();
     }
+    bool WaitWeights(int ms)
+    {
+        for (int t = 0; t <= ms; t += 5)
+        {
+            bool all = true;
+            {
+                LockGuard g(lock);
+                for (int i = 1; i < modN_; i++)
+                    all &= mods_[i].weights.load() != 0;
+            }
+            if (all)
+                return true;
+            Sleep(5);
+        }
+        return false;
+    }
+#endif
 
   private:
+    struct Pending
+    {
+        UavInfo* p;
+        DWORD tid;
+        unsigned long long ms;
+    };
     Tracker tracker_;
     ModInfo mods_[kMaxMods];
     int modN_ = 1; // index 0 = unknown model file, never has a readout
-    std::unordered_map<Handle, FnInfo> fn_;
+    std::unordered_map<Handle, FnRec> fn_;
+    std::atomic<int> nFns_ { 0 };
     std::vector<std::pair<unsigned long long, unsigned long long>> ranges_;
-    std::vector<std::pair<UavInfo*, DWORD>> pending_;
-    bool uavHookTried_ = false, uavHooked_ = false;
+    std::vector<Pending> pending_;
+    std::atomic<bool> uavTried_ { false }, uavHooked_ { false };
     Own own_[kMaxOwn];
     std::vector<RecEntry> records_;
     float weightsBuffer_[256] = {};
-    ID3D12GraphicsCommandList* curList_ = nullptr;
+    ID3D12Device* curDev_ = nullptr; // the device of the launch being analysed (lock held)
+    const void* features_[kPass] = {};
+    int passN_ = 0, passIdx_ = 0;
+    ID3D12GraphicsCommandList* passList_ = nullptr;
+    unsigned epoch_ = 1;
 
   public:
     Tracker& tracker() { return tracker_; }
@@ -590,63 +1034,70 @@ Impl& Get()
     return *impl;
 }
 
-void STDMETHODCALLTYPE Impl::HkCreateUav(ID3D12Device* d, ID3D12Resource* r, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v,
-                                         D3D12_CPU_DESCRIPTOR_HANDLE h)
+void Dead(const char* why)
+{
+    if (!g_dead.exchange(true))
+        LOG_ERROR("[ModelTap] {}: it is off for the rest of this run", why);
+}
+// A guarded step faulted: hand back the lock this thread held and switch the tap off
+void Fault()
+{
+    Get().lock.ReleaseHeld();
+    Dead("a fault inside the tap's own code");
+}
+
+// The view hook. The driver fills the struct of a CaptureUAVInfo call when the next view is made on that thread.
+void STDMETHODCALLTYPE HkCreateUav(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* c,
+                                   const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
     Impl& s = Get();
-    s.origCreateUav_(d, r, v, h);
-    if (!Enabled())
-        return;
-    __try
-    {
-        s.UavCreatedLocked();
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        g_dead = true;
-    }
+    CreateUavFn orig = s.origCreateUav_;
+    if (!orig || tl_inCreateUav)
+        return; // null: cannot be once the patch is live. Re-entered: the instant while Detours swaps its pointer
+    tl_inCreateUav = true;
+    orig(d, r, c, v, h);
+    tl_inCreateUav = false;
+    if (!Enabled() || s.pendingCount_.load(std::memory_order_relaxed) == 0)
+        return; // nearly every view of the game ends here without a lock
+    s.UavEntry();
 }
 
 int __cdecl HkCaptureUav(ID3D12Device* dev, UavInfo* p)
 {
     Impl& s = Get();
-    const int r = s.origCapture(dev, p);
-    if (Enabled())
-    {
-        __try
-        {
-            s.CaptureLocked(dev, p, r);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            g_dead = true;
-        }
-    }
+    CaptureFn orig = s.origCapture_.load();
+    if (!orig)
+        return -1;
+    const int r = orig(dev, p);
+    if (r == 0 && Enabled())
+        s.CaptureEntry(dev, p);
     return r;
 }
 
-void CreateFunctionGuarded(Impl& s, void* device, const char* name, void* function)
+void IdleWatch()
 {
-    __try
+    static std::atomic<bool> started { false };
+    if (started.exchange(true))
+        return;
+    try
     {
-        s.CreateFunctionLocked(device, name, function);
+        std::thread(
+            []()
+            {
+                for (int i = 0; i < 180; i++)
+                {
+                    Sleep(1000);
+                    if (State::Instance().isShuttingDown || g_modelLaunches.load() > 0)
+                        return;
+                }
+                if (!State::Instance().isShuttingDown && !g_modelLaunches.load())
+                    LOG_INFO("[ModelTap] no evaluation of the model seen in 3 minutes (Neural Rendering off, another "
+                             "model DLL, or the model does not run on Direct3D 12): nothing to do");
+            })
+            .detach();
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
+    catch (...)
     {
-        g_dead = true;
-    }
-}
-
-void LaunchGuarded(Impl& s, const NvApi& api, ID3D12GraphicsCommandList* list, const LaunchParams* k, unsigned n)
-{
-    __try
-    {
-        s.Launched(api, list, k, n);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    { // a fault in the tap ends its activity for this process; the model was not touched
-        g_dead = true;
-        LOG_ERROR("[ModelTap] a fault inside the tap's own code: it is off for the rest of this run");
     }
 }
 } // namespace
@@ -659,7 +1110,11 @@ bool Enabled()
         s = Config::Instance()->DlssNrModelSkinMask.value_or_default() ? 2 : 1;
         g_state.store(s);
         if (s == 2)
-            LOG_INFO("[ModelTap] ModelSkinMask is on (Direct3D 12 only): the tap watches the model's launches");
+        {
+            LOG_INFO("[ModelTap] ModelSkinMask is on (Direct3D 12, and Direct3D 11 games whose Neural Rendering runs "
+                     "on the paired Direct3D 12 device): the tap watches the model's launches");
+            IdleWatch();
+        }
     }
     return s == 2 && !g_dead.load(std::memory_order_relaxed);
 }
@@ -668,17 +1123,21 @@ void* WrapCaptureUav(void* original)
 {
     if (!original || !Enabled())
         return original;
-    Impl& s = Get();
-    s.origCapture = (CaptureFn) original;
+    if (original == (void*) &HkCaptureUav)
+        return original; // asked again for what we already gave out: never wrap our own hook
+    Get().origCapture_.store((CaptureFn) original);
     return (void*) &HkCaptureUav;
 }
 
-void OnCreateFunction(const NvApi& api, void* device, const char* name, void* function)
+void OnCreateFunction(const NvApi& api, void* device, void* module, const char* name, void* function)
 {
     (void) api;
+    (void) device;
     if (!Enabled() || !function)
         return;
-    CreateFunctionGuarded(Get(), device, name, function);
+    Impl& s = Get();
+    Impl::CreateCtx c = { &s, name, module, function };
+    s.Simple(&Impl::CreateThunk, &c);
 }
 
 void OnDestroyFunction(void* function)
@@ -686,30 +1145,54 @@ void OnDestroyFunction(void* function)
     if (!Enabled())
         return;
     Impl& s = Get();
-    std::lock_guard<std::recursive_mutex> g(s.lock);
-    s.DestroyFunction(function);
+    if (!s.AnyFunctions())
+        return; // nothing of the model known: nothing to forget, no lock
+    Impl::CreateCtx c = { &s, nullptr, nullptr, function };
+    s.Simple(&Impl::DestroyFnThunk, &c);
+}
+
+void OnDestroyModule(void* module)
+{
+    if (!Enabled())
+        return;
+    Impl& s = Get();
+    if (!s.AnyFunctions())
+        return;
+    Impl::CreateCtx c = { &s, nullptr, module, nullptr };
+    s.Simple(&Impl::DestroyModThunk, &c);
+}
+
+void OnBeginEvaluate(const void* feature, ID3D12GraphicsCommandList* list)
+{
+    if (!list || !Enabled())
+        return;
+    Impl& s = Get();
+    Impl::PassCtx c = { &s, feature, list };
+    s.Simple(&Impl::PassThunk, &c);
 }
 
 void OnLaunch(const NvApi& api, ID3D12GraphicsCommandList* list, const void* launches, unsigned count)
 {
     if (!Enabled())
         return;
-    LaunchGuarded(Get(), api, list, (const LaunchParams*) launches, count);
+    Get().LaunchEntry(api, list, (const LaunchParams*) launches, count);
 }
 
 void NoteUnsupportedApi(const char* api)
 {
     static std::atomic<bool> said { false };
     if (Enabled() && !said.exchange(true))
-        LOG_INFO("[ModelTap] ModelSkinMask is on, but the tap works on Direct3D 12 only ({} is running): nothing to do",
-                 api);
+        LOG_INFO(
+            "[ModelTap] ModelSkinMask is on, but the tap serves Direct3D 12 (and Direct3D 11 on the paired Direct3D 12 "
+            "device) only, {} is running: nothing to do",
+            api);
 }
 
-bool GetOutput(Output& out)
+bool GetOutput(Output& out, int pass)
 {
     if (!Enabled())
         return false;
-    return Get().GetOut(out);
+    return Get().GetOut(out, pass);
 }
 
 const char* Status()
@@ -718,4 +1201,16 @@ const char* Status()
         return g_state.load() == 2 ? "off after a fault (see log)" : "off";
     return Get().StatusText();
 }
+
+#ifdef MODEL_TAP_TESTING
+namespace Testing
+{
+void SetRecords(const void* recEntries, int n) { Get().SetRecords((const RecEntry*) recEntries, n); }
+void AllowKernelSet(unsigned long long hash) { Get().AllowKernelSet(hash); }
+unsigned long long LastKernelSet() { return Get().LastSet(); }
+void FaultNextAnalysis() { g_testFault.store(true); }
+bool WaitWeights(int ms) { return Get().WaitWeights(ms); }
+bool LockIsFree() { return Get().lock.TryLock(); }
+} // namespace Testing
+#endif
 } // namespace ModelTap

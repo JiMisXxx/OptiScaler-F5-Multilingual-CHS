@@ -12,10 +12,20 @@
 // The rule that shapes everything here: anything unexpected means "do nothing this time", one log line per reason, and
 // a run of failures switches the reader off for that model file. A launch is acted on only after its evaluation shape
 // has been seen LearnCount times with the expected follower, because the follower is only known afterwards.
+//
+// Tested kernel sets: the reader puts a barrier between kernels that hand work to each other through flags of their
+// own, and that is proven only on the kernels listed in kTestedKernelSets. An evaluation shape whose kernel set
+// (KernelSetHash below) is not in that list is learned but never read; the log gives its hash so it can be added after
+// a test run.
+//
+// Passes: with several Neural Rendering passes in one frame (Pass2Preset / Pass3Preset) every pass is a feature of its
+// own with its own tensor address, so the address alternates A, B, A, B on the same model file. The glue names the pass
+// of every launch; the address, the slot check and the score buffer are kept per pass.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace ModelTap
 {
@@ -34,10 +44,22 @@ enum class Kind : unsigned char
 struct FnInfo
 {
     Kind kind = Kind::Other;
-    unsigned char elem = 1; // bytes per value: 1 = the fp8 kernels, 2 = the plain fp16 ones
-    bool cc = false;        // one of the model's kernels at all
-    unsigned char mod = 0;  // index of the model file that made it (0 = unknown)
+    unsigned char elem = 1;          // bytes per value: 1 = the fp8 kernels, 2 = the plain fp16 ones
+    bool cc = false;                 // one of the model's kernels at all
+    unsigned char mod = 0;           // index of the model file that made it (0 = unknown)
+    unsigned long long nameHash = 0; // FNV-1a of the kernel's name (stable across runs, unlike the function handle)
 };
+
+inline unsigned long long NameHash(const char* s)
+{
+    unsigned long long h = 1469598103934665603ull;
+    for (; *s; ++s)
+    {
+        h ^= (unsigned char) *s;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
 
 inline bool EndsWith(const char* s, const char* e)
 {
@@ -52,6 +74,7 @@ inline FnInfo Classify(const char* n)
     if (!n || std::strncmp(n, "cc_", 3))
         return f;
     f.cc = true;
+    f.nameHash = NameHash(n);
     f.elem = EndsWith(n, "_fp8") ? 1 : 2;
     if (!std::strcmp(n, "cc_cb_clear"))
     {
@@ -161,6 +184,8 @@ enum Reason : unsigned char
     R_UNKNOWNMOD,
     R_BARRIER,
     R_DEVICE,
+    R_ALIGN,
+    R_PASSES,
     R_COUNT
 };
 inline const char* ReasonText(Reason r)
@@ -179,7 +204,9 @@ inline const char* ReasonText(Reason r)
         "the launch after the writer is not the 128-channel upsample reading the same pointer",
         "more than one writer-like launch in one evaluation",
         "the 1/16 decoder stage does not have the main network's block count (small network?): no readout for it",
-        "two different tensor addresses in turn (second evaluation slot): one output buffer cannot serve both",
+        "two different tensor addresses in turn within one pass (second evaluation slot): one score buffer cannot "
+        "serve "
+        "both",
         "a fault inside the tap's own code",
         "an evaluation ended without the writer launch",
         "no D3D12 device from the command list",
@@ -190,6 +217,8 @@ inline const char* ReasonText(Reason r)
         "one such file loaded)",
         "a barrier could not be recorded on the command list",
         "the command list belongs to another device than our buffers",
+        "the tensor address is not 16-byte aligned: our kernel's loads would fault",
+        "more passes than the tap serves",
     };
     return r < R_COUNT ? t[r] : "";
 }
@@ -201,13 +230,16 @@ struct Launch
     unsigned gx = 1, gy = 1, gz = 1;
     const void* params = nullptr;
     unsigned paramSize = 0;
+    int pass =
+        0; // Neural Rendering pass of the evaluation this launch belongs to (0..kPasses-1; -1 = more than served)
 };
 
 // What the tracker needs to know from outside. All calls come from the launching thread.
 struct Host
 {
     virtual ~Host() = default;
-    virtual bool Readable(const void* p, size_t n) = 0;
+    // Copies n bytes of the game's memory (a guarded read: false when it cannot be read)
+    virtual bool Copy(void* dst, const void* src, size_t n) = 0;
     virtual bool InKnownRange(unsigned long long p, unsigned long long bytes) = 0;
     virtual int Weights(int mod) = 0; // 0 not looked up yet, 1 ready, -1 none for this model file
     virtual bool OwnReady() = 0;      // our module and buffers exist
@@ -219,15 +251,54 @@ struct Host
 struct Action
 {
     bool read = false; // launch our kernel now
-    int mod = 0;
+    int mod = 0, pass = 0;
     unsigned long long src = 0;
     unsigned ntok = 0, rows = 0, cols = 0;
+};
+
+// The kernel set of an evaluation shape, as a number: FNV-1a over the distinct names of the kernels launched from the
+// counter clear up to the follower (each name as the 8 bytes of its own FNV-1a hash, in ascending order), then the
+// writer's and the follower's parameter sizes. Distinct names, not launch order or count, so the evaluation with the
+// bottleneck reused (fewer launches) and the full one give the same number when they use the same kernels. 0 means "too
+// many names to tell", never allowed.
+inline unsigned long long KernelSetHash(const unsigned long long* names, int n, bool overflow, unsigned writerParams,
+                                        unsigned followerParams)
+{
+    if (overflow || n <= 0)
+        return 0;
+    std::vector<unsigned long long> v(names, names + n);
+    std::sort(v.begin(), v.end());
+    unsigned long long h = 1469598103934665603ull;
+    auto mix = [&h](const void* d, size_t len)
+    {
+        const unsigned char* p = (const unsigned char*) d;
+        for (size_t i = 0; i < len; i++)
+        {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+    };
+    for (unsigned long long x : v)
+        mix(&x, 8);
+    mix(&writerParams, 4);
+    mix(&followerParams, 4);
+    return h ? h : 1;
+}
+
+// The kernel sets the reader's barrier has been tested with. Add a number here after a test run on a model that logged
+// "kernel set not tested yet". Both are the main network of the 310.9.16 model (tested in game): the full evaluation
+// (155 launches, the writer is launch 139) and the one with the bottleneck reused (113 launches, the writer is launch
+// 97).
+inline constexpr unsigned long long kTestedKernelSets[] = {
+    0x73489de9ca4ba309ull,
+    0x4beb29b5778793cbull,
 };
 
 class Tracker
 {
   public:
     static constexpr int kMaxMods = 8;
+    static constexpr int kPasses = 3;
     static constexpr int kMaxTokens = 512 * 512;
 
     Tracker(Host* host, unsigned stageBlocks, int failLimit = 5, int learnCount = 2)
@@ -249,8 +320,6 @@ class Tracker
     void Note(Reason r, const char* detail = "");
     bool Disabled(int mod) const { return mods_[mod].disabled; }
     long long Reads() const { return reads_; }
-    long long Evaluations() const { return evals_; }
-    long long ReasonCount(Reason r) const { return reasonCount_[r]; }
     bool Learned(int mod) const
     {
         for (int i = 0; i < mods_[mod].shapeN; i++)
@@ -258,27 +327,35 @@ class Tracker
                 return true;
         return false;
     }
+    // Kernel sets: the one of the latest learned shape, and tests' ways to widen the tested list
+    unsigned long long LastKernelSet() const { return lastSet_; }
+    void AllowKernelSet(unsigned long long h) { extraAllowed_.push_back(h); }
+    void AllowAnyKernelSet(bool on) { allowAny_ = on; }
 
   private:
     struct Shape
     {
         unsigned long long hash = 0;
+        unsigned long long setHash = 0;
         int good = 0; // how often the follower was right (-1 = never use)
     };
     struct Mod
     {
         Shape shape[16];
-        int shapeN = 0, failRun = 0, ptrSwitches = 0;
-        bool disabled = false, noWeightsSaid = false;
-        unsigned long long lastPtr = 0, switchWindow = 0;
+        int shapeN = 0, failRun = 0, ptrSwitches[kPasses] = {};
+        bool disabled = false, noWeightsSaid = false, multipassSaid = false;
+        unsigned passMask = 0;
+        unsigned long long lastPtr[kPasses] = {}, switchWindow[kPasses] = {};
     };
+    static constexpr int kNames = 256;
     struct Eval
     {
         void* cl = nullptr;
-        bool active = false, writerSeen = false, awaitFollower = false, acted = false;
-        unsigned ordinal = 0, epoch = 0;
-        int mod = 0, chained256 = -1;
+        bool active = false, writerSeen = false, awaitFollower = false, acted = false, namesOverflow = false;
+        unsigned ordinal = 0, epoch = 0, writerParams = 0;
+        int mod = 0, pass = 0, chained256 = -1, nameN = 0;
         unsigned long long hash = 0, writerPtr = 0, writerHash = 0, lastTick = 0;
+        unsigned long long names[kNames] = {};
     };
 
     static unsigned long long Fnv(unsigned long long h, const void* d, size_t n)
@@ -298,9 +375,33 @@ class Tracker
                 return &m.shape[i];
         if (!add || m.shapeN >= 16)
             return nullptr;
+        m.shape[m.shapeN] = Shape();
         m.shape[m.shapeN].hash = h;
-        m.shape[m.shapeN].good = 0;
         return &m.shape[m.shapeN++];
+    }
+    static void AddName(Eval* e, unsigned long long h)
+    {
+        for (int i = 0; i < e->nameN; i++)
+            if (e->names[i] == h)
+                return;
+        if (e->nameN >= kNames)
+            e->namesOverflow = true;
+        else
+            e->names[e->nameN++] = h;
+    }
+    bool SetAllowed(unsigned long long h) const
+    {
+        if (allowAny_)
+            return true;
+        if (!h)
+            return false;
+        for (unsigned long long a : kTestedKernelSets)
+            if (a == h)
+                return true;
+        for (unsigned long long a : extraAllowed_)
+            if (a == h)
+                return true;
+        return false;
     }
     void Say(const char* text);
     void Fail(int mod, Reason r, const char* detail = "");
@@ -313,15 +414,18 @@ class Tracker
     Mod mods_[kMaxMods];
     Eval eval_[8];
     unsigned shapeEpoch_ = 0;
-    long long reads_ = 0, evals_ = 0, reasonCount_[R_COUNT] = {};
+    long long reads_ = 0;
     unsigned reasonLogged_ = 0;
+    unsigned long long lastSet_ = 0, setSaid_[8] = {};
+    int setSaidN_ = 0;
+    bool allowAny_ = false;
+    std::vector<unsigned long long> extraAllowed_;
 };
 
 inline void Tracker::Say(const char* text) { host_->Log(text); }
 
 inline void Tracker::Note(Reason r, const char* detail)
 {
-    ++reasonCount_[r];
     const unsigned bit = 1u << r;
     if (reasonLogged_ & bit)
         return;
@@ -368,7 +472,15 @@ inline Tracker::Eval* Tracker::EvalFor(void* cl, bool start)
     for (auto& e : eval_)
     {
         if (e.cl == cl && e.active)
+        {
+            if (start)
+            { // a clear on a list that still has an evaluation open (its post block never came): begin afresh
+                e = Eval();
+                e.cl = cl;
+                e.active = true;
+            }
             return &e;
+        }
         if (!e.active && !freeSlot)
             freeSlot = &e;
         if (e.lastTick < oldest->lastTick)
@@ -419,8 +531,11 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         for (auto& m : mods_)
         {
             m.shapeN = 0;
-            m.ptrSwitches = 0;
-            m.lastPtr = 0;
+            for (int p = 0; p < kPasses; p++)
+            {
+                m.ptrSwitches[p] = 0;
+                m.lastPtr[p] = 0;
+            }
             if (m.disabled)
             {
                 m.disabled = false;
@@ -436,10 +551,26 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         Eval* e = EvalFor(cl, true);
         e->epoch = epoch;
         e->mod = fi.mod;
+        e->pass = k.pass;
         e->hash = Fnv(1469598103934665603ull, "clear", 5);
         e->hash = Fnv(e->hash, &fi.mod, 1);
         e->lastTick = host_->NowMs();
-        ++evals_;
+        AddName(e, fi.nameHash);
+        if (k.pass > 0 && k.pass < kPasses)
+        {
+            Mod& m = mods_[fi.mod];
+            m.passMask |= 1u << k.pass;
+            if (!m.multipassSaid)
+            {
+                m.multipassSaid = true;
+                char line[320];
+                std::snprintf(line, sizeof line,
+                              "model file %s runs several Neural Rendering passes in one frame (multipass): the "
+                              "tensor address is followed and the scores kept per pass",
+                              host_->ModId(fi.mod));
+                host_->Log(line);
+            }
+        }
         return;
     }
     Eval* e = EvalFor(cl, false);
@@ -454,13 +585,13 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
     Mod& m = mods_[mi];
     e->ordinal++;
     e->lastTick = host_->NowMs();
+    AddName(e, fi.nameHash); // every launch up to and including the follower makes the kernel set
     if (e->awaitFollower)
     { // the launch right after the writer decides whether that was really the stage output
         e->awaitFollower = false;
         unsigned long long q0 = 0;
-        if (k.params && k.paramSize >= 8 && host_->Readable(k.params, 8))
-            std::memcpy(&q0, k.params, 8);
-        const bool right = fi.kind == Kind::Reader && q0 == e->writerPtr;
+        const bool have = k.params && k.paramSize >= 8 && host_->Copy(&q0, k.params, 8);
+        const bool right = have && fi.kind == Kind::Reader && q0 == e->writerPtr;
         Shape* s = FindShape(m, e->writerHash, true);
         if (s)
         {
@@ -468,15 +599,38 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             {
                 if (s->good >= 0 && s->good < 1000)
                 {
+                    if (s->good == 0)
+                        s->setHash = KernelSetHash(e->names, e->nameN, e->namesOverflow, e->writerParams, k.paramSize);
                     s->good++;
                     if (s->good == learnCount_)
                     {
-                        char line[256];
-                        std::snprintf(line, sizeof line,
-                                      "evaluation shape learned for model file %s (writer is launch %u of the "
-                                      "evaluation): reading starts",
-                                      host_->ModId(mi), e->ordinal - 1);
-                        host_->Log(line);
+                        lastSet_ = s->setHash;
+                        char line[320];
+                        if (!SetAllowed(s->setHash))
+                        { // learned, but never read: the barrier has not been tested with these kernels
+                            s->good = -1;
+                            bool said = false;
+                            for (int i = 0; i < setSaidN_; i++)
+                                said |= setSaid_[i] == s->setHash;
+                            if (!said)
+                            {
+                                if (setSaidN_ < 8)
+                                    setSaid_[setSaidN_++] = s->setHash;
+                                std::snprintf(line, sizeof line,
+                                              "kernel set not tested yet: %016llx (model file %s): the reader stays "
+                                              "off for it",
+                                              s->setHash, host_->ModId(mi));
+                                host_->Log(line);
+                            }
+                        }
+                        else
+                        {
+                            std::snprintf(line, sizeof line,
+                                          "evaluation shape learned for model file %s (writer is launch %u of the "
+                                          "evaluation, kernel set %016llx): reading starts",
+                                          host_->ModId(mi), e->ordinal - 1, s->setHash);
+                            host_->Log(line);
+                        }
                     }
                 }
             }
@@ -545,17 +699,19 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             break;
         }
         char t[160];
-        if (k.paramSize != 88 || !k.params || !host_->Readable(k.params, 88))
+        unsigned char pb[88];
+        if (k.paramSize != 88 || !k.params || !host_->Copy(pb, k.params, 88))
         {
             std::snprintf(t, sizeof t, "%u bytes", k.paramSize);
             Fail(mi, R_PARAMSIZE, t);
             break;
         }
+        e->writerParams = k.paramSize;
         unsigned long long ptr;
         unsigned rows, cols;
-        std::memcpy(&ptr, (const char*) k.params + 8, 8);
-        std::memcpy(&rows, (const char*) k.params + 0x20, 4);
-        std::memcpy(&cols, (const char*) k.params + 0x24, 4);
+        std::memcpy(&ptr, pb + 8, 8);
+        std::memcpy(&rows, pb + 0x20, 4);
+        std::memcpy(&cols, pb + 0x24, 4);
         std::snprintf(t, sizeof t, "%u x %u", cols, rows);
         if (rows < 8 || cols < 8 || rows > 512 || cols > 512 || (rows & 3) || (cols & 3))
         {
@@ -589,6 +745,17 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             break; // not learned yet: only watch
         if (m.disabled || !host_->OwnReady())
             break; // their own one-line reasons were logged where they arose
+        if (e->pass < 0 || e->pass >= kPasses)
+        {
+            Note(R_PASSES);
+            break;
+        }
+        if (ptr & 15)
+        { // our kernel loads 8 bytes at a time: a misaligned address would be a device fault
+            std::snprintf(t, sizeof t, "0x%llx", ptr);
+            Fail(mi, R_ALIGN, t);
+            break;
+        }
         const unsigned long long bytes = (unsigned long long) ntok * 256;
         if (!host_->InKnownRange(ptr, bytes))
         {
@@ -596,23 +763,26 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             Fail(mi, R_RANGE, t);
             break;
         }
-        if (ptr != m.lastPtr)
-        { // the address may change when the model is resized; it must not flip back and forth within one model file
+        const int ps = e->pass;
+        if (ptr != m.lastPtr[ps])
+        { // the address may change when the model is resized; it must not flip back and forth within one pass of one
+          // model file
             const unsigned long long now = host_->NowMs();
-            if (now - m.switchWindow > 2000)
+            if (now - m.switchWindow[ps] > 2000)
             {
-                m.switchWindow = now;
-                m.ptrSwitches = 0;
+                m.switchWindow[ps] = now;
+                m.ptrSwitches[ps] = 0;
             }
-            if (m.lastPtr && ++m.ptrSwitches >= 3)
+            if (m.lastPtr[ps] && ++m.ptrSwitches[ps] >= 3)
             {
                 SwitchOff(mi, R_SLOT);
                 break;
             }
-            m.lastPtr = ptr;
+            m.lastPtr[ps] = ptr;
         }
         act.read = true;
         act.mod = mi;
+        act.pass = ps;
         act.src = ptr;
         act.ntok = ntok;
         act.rows = rows;

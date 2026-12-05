@@ -30,9 +30,15 @@ struct FakeHost : Host
 {
     std::vector<std::string> lines;
     int weights = 1;
-    bool own = true, inRange = true;
+    bool own = true, inRange = true, copyOk = true;
     unsigned long long now = 1000;
-    bool Readable(const void* p, size_t) override { return p != nullptr; }
+    bool Copy(void* dst, const void* src, size_t n) override
+    {
+        if (!src || !copyOk)
+            return false;
+        std::memcpy(dst, src, n);
+        return true;
+    }
     bool InKnownRange(unsigned long long, unsigned long long) override { return inRange; }
     int Weights(int) override { return weights; }
     bool OwnReady() override { return own; }
@@ -84,7 +90,7 @@ static std::vector<unsigned char> PtrParams(unsigned long long ptr)
 struct Shape
 {
     int chained = 6;          // 256-channel blocks between the upsample and the writer (the main network has 6)
-    int extra = 0;            // extra kernels, making a different evaluation shape (the 113-launch one)
+    int extra = 4;            // kernels before the upsample: the full evaluation has more than the one with the bottleneck reused
     bool fp8 = true;
     unsigned rows = 72, cols = 128;
     unsigned long long ptr = 0x7000000000ull;
@@ -95,6 +101,7 @@ struct Shape
     bool unknownNames = false;
     unsigned gridX = 0, gridY = 0; // 0 = right for the token grid
     int mod = 1;
+    int pass = 0;
 };
 static std::vector<Step> Evaluation(const Shape& s)
 {
@@ -134,13 +141,21 @@ struct Rig
     int reads = 0, readsRefused = 0;
     int launchStatus = 0;
     Action last;
-    Rig(unsigned stage = ModelTapData::kStageBlocks, int failLimit = 5, int learn = 2) : t(&host, stage, failLimit, learn) {}
+    Rig(bool allowAny = true, unsigned stage = ModelTapData::kStageBlocks, int failLimit = 5, int learn = 2)
+        : t(&host, stage, failLimit, learn)
+    {
+        t.AllowAnyKernelSet(allowAny);
+    }
     // plays one evaluation on command list `cl`; returns whether our read was asked for
-    bool Play(const Shape& s, void* cl = (void*) 0x10)
+    bool Play(const Shape& s, void* cl = (void*) 0x10) { return PlayWithFollowerSize(s, 16, cl); }
+    bool PlayWithFollowerSize(const Shape& s, size_t followerSize, void* cl = (void*) 0x10)
     {
         bool any = false;
-        for (auto& st : Evaluation(s))
+        auto steps = Evaluation(s);
+        for (auto& st : steps)
         {
+            if (st.name.find("4h_128_0_upsample") != std::string::npos)
+                st.params.resize(followerSize);
             FnInfo fi = Classify(st.name.c_str());
             fi.mod = (unsigned char) s.mod;
             Launch l;
@@ -150,6 +165,7 @@ struct Rig
             l.gz = st.gz;
             l.params = st.params.empty() ? nullptr : st.params.data();
             l.paramSize = (unsigned) st.params.size();
+            l.pass = s.pass;
             Action a;
             t.OnLaunch(cl, l, fi, epoch, a);
             if (a.read)
@@ -306,10 +322,14 @@ static void Positives()
     Shape reused;
     reused.extra = 0; // the 113-launch evaluation has fewer kernels before the writer: a different shape
     Positive("113-launch shape", reused);
+    {   // it really is the shorter evaluation, with its own kernel set
+        size_t full = Evaluation(Shape{}).size(), shorter = Evaluation(reused).size();
+        Check(shorter + 4 == full, "the reused shape has fewer launches than the full one");
+    }
     // 155 and 113 in turn: each shape is learned on its own, both end up read
     Rig r;
     Shape a, b;
-    b.extra = 3;
+    b.extra = 0;
     for (int i = 0; i < 14; i++)
         r.Play(i & 1 ? b : a);
     Check(r.reads == 10, "two shapes in turn: both learned (2 evaluations each lost), reads " + std::to_string(r.reads));
@@ -426,14 +446,19 @@ static void Negatives()
         Rig r;
         for (int i = 0; i < 2; i++)
             r.Play(s);
+        Check(r.t.Learned(1), "shape learned after two evaluations");
         FnInfo fi = Classify("cc_cb_clear");
         fi.mod = 1;
+        bool anyRead = false;
         for (int i = 0; i < 6; i++)
-        {
+        { // clears on their own: evaluations that never get to a writer
             Action a;
             Launch l;
             r.t.OnLaunch((void*) 0x10, l, fi, r.epoch, a);
+            anyRead |= a.read;
         }
+        Check(!anyRead && r.host.Count("skipped") == 0 && !r.t.Disabled(1), "bare clears read nothing and complain about nothing");
+        Check(r.Play(s), "an evaluation after them is read as before");
         Rig q;
         for (int i = 0; i < 2; i++)
             q.Play(s);
@@ -487,8 +512,179 @@ static void Negatives()
     }
 }
 
+// A clear that finds the evaluation of its list still open (the post block never came) begins afresh: the earlier writer must
+// not make the next one a "second writer"
+static void ClearResets()
+{
+    Rig r;
+    Shape s;
+    s.post = false;
+    int reads = 0;
+    for (int i = 0; i < 8; i++)
+        reads += r.Play(s) ? 1 : 0;
+    Check(r.host.Count("more than one writer-like launch") == 0, "evaluations without a post block do not count as two writers");
+    Check(reads == 6 && !r.t.Disabled(1), "evaluations without a post block are read all the same");
+}
+
+// The kernel set: a number over the distinct kernel names of the evaluation up to the follower plus the writer's and the follower's
+// parameter sizes. Only listed sets are read.
+static void KernelSets()
+{
+    // known answers: the number must not drift (the tested list is made of such numbers)
+    const unsigned long long a[3] = { NameHash("cc_alpha"), NameHash("cc_beta"), NameHash("cc_gamma") };
+    const unsigned long long b[3] = { a[2], a[0], a[1] };
+    const unsigned long long ha = KernelSetHash(a, 3, false, 88, 16);
+    Check(ha == KernelSetHash(b, 3, false, 88, 16), "the kernel set does not depend on launch order");
+    Check(ha != KernelSetHash(a, 2, false, 88, 16), "a missing name changes it");
+    Check(ha != KernelSetHash(a, 3, false, 96, 16) && ha != KernelSetHash(a, 3, false, 88, 24), "parameter sizes are part of it");
+    Check(KernelSetHash(a, 3, true, 88, 16) == 0 && KernelSetHash(a, 0, false, 88, 16) == 0, "too many names / none: 0, never allowed");
+    Check(ha == 0x94fe36718f9b850cull, "known answer for three made-up names (algorithm changed? then every tested hash is stale): " + std::to_string(ha));
+    Check(sizeof(kTestedKernelSets) / sizeof(kTestedKernelSets[0]) == 2 && kTestedKernelSets[0] && kTestedKernelSets[1], "the tested list holds the two main-network sets");
+
+    // an evaluation whose set is not listed is learned but never read; one line gives its hash
+    Rig r(false);
+    Shape s;
+    for (int i = 0; i < 12; i++)
+        r.Play(s);
+    Check(r.reads == 0, "unlisted kernel set: no read");
+    Check(r.host.Count("kernel set not tested yet") == 1, "unlisted kernel set: one log line");
+    Check(r.host.Count("evaluation shape learned") == 0 && !r.t.Disabled(1), "unlisted kernel set: not 'learned', the file is not switched off");
+    Check(r.t.LastKernelSet() != 0, "the set number is known");
+    char want[32];
+    std::snprintf(want, sizeof want, "%016llx", r.t.LastKernelSet());
+    Check(r.host.Count(want) == 1, "the log line names the set");
+    // the same evaluations with that set added to the list are read
+    Rig w(false);
+    w.t.AllowKernelSet(r.t.LastKernelSet());
+    for (int i = 0; i < 6; i++)
+        w.Play(s);
+    Check(w.reads == 4 && w.host.Count("kernel set not tested yet") == 0, "a listed set is read");
+    // another shape with other kernels is another set: not read, one more line
+    Shape other = s;
+    other.extra = 0;
+    for (int i = 0; i < 6; i++)
+        w.Play(other);
+    Check(w.reads == 4 && w.host.Count("kernel set not tested yet") == 1, "a different kernel set stays off, with its own line");
+    // sizes: the same names but another follower parameter size is another set
+    Rig u(false);
+    u.t.AllowKernelSet(r.t.LastKernelSet());
+    for (int i = 0; i < 6; i++)
+        u.PlayWithFollowerSize(s, 24);
+    Check(u.reads == 0 && u.host.Count("kernel set not tested yet") == 1, "another follower parameter size is another set");
+}
+
+static void Passes()
+{
+    // two passes in one frame, each with its own tensor address: A B A B on the same model file
+    Rig r;
+    Shape a, b;
+    a.pass = 0;
+    b.pass = 1;
+    b.ptr += 0x1000000;
+    int reads[2] = {}, lastPass = -1;
+    for (int i = 0; i < 24; i++)
+    {
+        if (r.Play(i & 1 ? b : a))
+        {
+            ++reads[i & 1];
+            lastPass = r.last.pass;
+        }
+    }
+    Check(!r.t.Disabled(1), "alternating addresses across passes: the reader stays on");
+    Check(reads[0] == 11 && reads[1] == 11, "alternating addresses across passes: both passes read (" + std::to_string(reads[0]) + "/" + std::to_string(reads[1]) + ")");
+    Check(lastPass == 1, "the action names the pass");
+    Check(r.host.Count("second evaluation slot") == 0, "no wrong 'second slot' reason");
+    Check(r.host.Count("multipass") == 1, "multipass is said once, as multipass");
+    // within one pass two addresses really are a second slot
+    Rig z;
+    Shape c = a, d = a;
+    d.ptr += 0x1000000;
+    for (int i = 0; i < 24; i++)
+        z.Play(i & 1 ? d : c);
+    Check(z.t.Disabled(1) && z.host.Count("within one pass") >= 1, "two addresses in one pass: off, as a second slot");
+    // three passes
+    Rig y;
+    Shape p[3];
+    for (int i = 0; i < 3; i++)
+    {
+        p[i].pass = i;
+        p[i].ptr += (unsigned long long) i * 0x1000000;
+    }
+    int n = 0;
+    for (int i = 0; i < 30; i++)
+        n += y.Play(p[i % 3]) ? 1 : 0;
+    Check(!y.t.Disabled(1) && n == 28, "three passes: all read (" + std::to_string(n) + ")");
+    // a pass the glue could not number
+    Rig x;
+    Shape m = a;
+    m.pass = -1;
+    for (int i = 0; i < 8; i++)
+        x.Play(m);
+    Check(x.reads == 0 && x.host.Count("more passes than the tap serves") == 1, "an unnumbered pass is not read, one line");
+}
+
+static void Misc()
+{
+    {   // a misaligned address would fault our kernel: refused
+        Shape s;
+        s.ptr += 8;
+        Negative("misaligned tensor address", s, "16-byte aligned");
+    }
+    {   // parameters that cannot be read
+        Rig r;
+        r.host.copyOk = false;
+        Shape s;
+        for (int i = 0; i < 8; i++)
+            r.Play(s);
+        Check(r.reads == 0 && r.host.Count("unexpected parameter size") >= 1, "unreadable writer parameters: no read, says why");
+    }
+}
+
+static void Scanner()
+{
+    // the streaming scan finds a record whatever the pieces: one byte at a time, odd sizes, a record that straddles pieces
+    auto noise = [](size_t n, unsigned seed)
+    {
+        std::vector<unsigned char> v(n);
+        unsigned x = seed;
+        for (auto& b : v)
+        {
+            x = x * 1664525u + 1013904223u;
+            b = (unsigned char) (x >> 24);
+        }
+        return v;
+    };
+    auto r1 = noise(300, 21), r2 = noise(64, 22), r3 = noise(4000, 23);
+    std::vector<unsigned char> f = noise(500, 1);
+    f.insert(f.end(), r1.begin(), r1.end());
+    auto g = noise(777, 2);
+    f.insert(f.end(), g.begin(), g.end());
+    f.insert(f.end(), r2.begin(), r2.end());
+    f.insert(f.end(), r3.begin(), r3.end());
+    auto tail = noise(50, 3);
+    f.insert(f.end(), tail.begin(), tail.end());
+    std::vector<RecEntry> list = { RecMake(r1.data(), r1.size()), RecMake(r2.data(), r2.size()), RecMake(r3.data(), r3.size()) };
+    for (size_t piece : { (size_t) 1, (size_t) 7, (size_t) 63, (size_t) 64, (size_t) 100, (size_t) 4096, f.size() })
+    {
+        RecScanner sc(list.data(), 3);
+        for (size_t o = 0; o < f.size(); o += piece)
+            sc.Feed(f.data() + o, (std::min) (piece, f.size() - o));
+        Check(sc.Found() == 3 && sc.Done(), "streaming scan finds all three records in pieces of " + std::to_string(piece));
+    }
+    auto cut = f;
+    cut[500 + 299] ^= 1; // the last byte of the first record
+    RecScanner sc(list.data(), 3);
+    sc.Feed(cut.data(), cut.size());
+    Check(sc.Found() == 2, "a record with its last byte changed is not found");
+}
+
 int main()
 {
+    ClearResets();
+    KernelSets();
+    Passes();
+    Misc();
+    Scanner();
     Names();
     Layout();
     Data();

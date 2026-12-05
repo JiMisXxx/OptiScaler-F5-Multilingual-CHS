@@ -79,9 +79,12 @@ State&S(){static State*s=new State;return*s;}
 // Every real launch goes through here so the kernel profiler sees it; the caller holds S().mutex.
 NvAPI_Status RealLaunch(State&s,ID3D12GraphicsCommandList*c,const NVAPI_CU_KERNEL_LAUNCH_PARAMS*k,NvU32 count){
  auto rc=s.launch(c,k,count);
+ if(rc==NVAPI_OK&&k&&count&&s.prof.Recording(c)){std::vector<DlssNrKernelProfile::Info>infos;infos.reserve(count);for(NvU32 i=0;i<count;++i){auto it=s.fnInfo.find(k[i].hFunction);infos.push_back(it!=s.fnInfo.end()?it->second:DlssNrKernelProfile::Classify(""));}s.prof.Launched(c,infos);}
+ // The model tap records its barrier and readout kernel behind the launch that was just made. It comes after the
+ // profiler's timestamp for that launch, so the writer's bucket does not count it; its cost lands in the bucket of the
+ // next launch (the 128-channel upsample), and only while the tap is on.
  if (rc == NVAPI_OK && k && count)
      ModelTap::OnLaunch({ (void*) s.createModule, (void*) s.createFunction, (void*) s.launch }, c, k, count);
- if(rc==NVAPI_OK&&k&&count&&s.prof.Recording(c)){std::vector<DlssNrKernelProfile::Info>infos;infos.reserve(count);for(NvU32 i=0;i<count;++i){auto it=s.fnInfo.find(k[i].hFunction);infos.push_back(it!=s.fnInfo.end()?it->second:DlssNrKernelProfile::Classify(""));}s.prof.Launched(c,infos);}
  return rc;}
 void Barrier(ID3D12GraphicsCommandList*c){D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;c->ResourceBarrier(1,&b);}
 unsigned SyncMask(uint64_t tokens){return S().candidate?(tokens==960?7:tokens==2160?5:0):0;}
@@ -152,7 +155,8 @@ NvAPI_Status __cdecl CreateFunction(ID3D12Device* d, NVDX_ObjectHandle m, const 
     std::lock_guard<std::recursive_mutex> apiGuard(s.mutex);
     auto rc = s.createFunction(d, m, n, out);
     if (rc == 0 && n && out)
-        ModelTap::OnCreateFunction({ (void*) s.createModule, (void*) s.createFunction, (void*) s.launch }, d, n, *out);
+        ModelTap::OnCreateFunction({ (void*) s.createModule, (void*) s.createFunction, (void*) s.launch }, d, (void*) m,
+                                   n, *out);
     if (rc == 0 && n)
     {
         {
@@ -272,8 +276,22 @@ NvAPI_Status __cdecl DestroyFunction(ID3D12Device* d, NVDX_ObjectHandle f)
     ModelTap::OnDestroyFunction(f);
     return s.destroyFunction(d, f);
 }
-NvAPI_Status __cdecl DestroyModule(ID3D12Device*d,NVDX_ObjectHandle m){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);s.modules.erase(m);s.active=false;s.vit.Clear();for(auto i=s.targets.begin();i!=s.targets.end();)if(i->second.module==m)i=s.targets.erase(i);else++i;return s.destroyModule(d,m);}
+NvAPI_Status __cdecl DestroyModule(ID3D12Device* d, NVDX_ObjectHandle m)
+{
+    auto& s = S();
+    std::lock_guard<std::recursive_mutex> g(s.mutex);
+    s.modules.erase(m);
+    s.active = false;
+    s.vit.Clear();
+    for (auto i = s.targets.begin(); i != s.targets.end();)
+        if (i->second.module == m)
+            i = s.targets.erase(i);
+        else
+            ++i;
+    ModelTap::OnDestroyModule(m);
+    return s.destroyModule(d, m);
 }
+} // namespace
 void* WrapNvapi(unsigned id, void* raw)
 {
     if (!raw)
@@ -318,7 +336,15 @@ void SetPrecision(unsigned precision){auto&s=S();std::lock_guard<std::recursive_
 }
 void SetEnabled(bool on){SetPrecision(on?4u:0u);}
 bool IsActive(){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);return s.enabled&&s.active&&!s.restartRequired;}
-void BeginEvaluate(const void*feature,bool reset,unsigned every,unsigned everyPlain,long long slot,ID3D12GraphicsCommandList*cmd,bool profile,unsigned copySets){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);s.vit.Begin(feature,reset,every,slot,everyPlain,copySets);s.prof.Begin(cmd,profile);}
+void BeginEvaluate(const void* feature, bool reset, unsigned every, unsigned everyPlain, long long slot,
+                   ID3D12GraphicsCommandList* cmd, bool profile, unsigned copySets)
+{
+    auto& s = S();
+    std::lock_guard<std::recursive_mutex> g(s.mutex);
+    s.vit.Begin(feature, reset, every, slot, everyPlain, copySets);
+    s.prof.Begin(cmd, profile);
+    ModelTap::OnBeginEvaluate(feature, cmd);
+}
 bool EndEvaluate(ID3D12GraphicsCommandList*cmd){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);s.prof.End(cmd);const bool wasOff=s.vit.Disabled();const bool wellFormed=s.vit.End();return (!wellFormed||s.vit.Disabled())&&!wasOff;}
 std::vector<std::string> TakeProfileReports(){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);return s.prof.TakeReports();}
 std::string VitStatus(){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);return s.vit.Status();}
