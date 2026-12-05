@@ -30,7 +30,7 @@ struct FakeHost : Host
 {
     std::vector<std::string> lines;
     int weights = 1;
-    bool own = true, inRange = true, copyOk = true;
+    bool own = true, inRange = true, copyOk = true, hookUp = true;
     unsigned long long now = 1000;
     bool Copy(void* dst, const void* src, size_t n) override
     {
@@ -40,6 +40,7 @@ struct FakeHost : Host
         return true;
     }
     bool InKnownRange(unsigned long long, unsigned long long) override { return inRange; }
+    bool ViewHookUp() override { return hookUp; }
     int Weights(int) override { return weights; }
     bool OwnReady() override { return own; }
     unsigned long long NowMs() override { return now; }
@@ -757,6 +758,59 @@ static void SkipsAndRearm()
         for (int i = 0; i < 6; i++)
             r.Play(big);
         Check(r.t.Disabled(1) && r.t.Snapshot().lastFailure == R_RANGE, "addresses outside the known buffers switch the reader off");
+    }
+    {   // the view hook is not in place yet: the ranges are unknown, which is waiting (one note), never a failure; once the
+        // hook is up the same unknown range counts as a failure again
+        Rig r;
+        for (int i = 0; i < 3; i++)
+            r.Play(big);
+        r.host.inRange = false;
+        r.host.hookUp = false;
+        for (int i = 0; i < 20; i++)
+            r.Play(big);
+        Check(!r.t.Disabled(1) && r.t.Snapshot().failures == 0 && r.host.Count("view-creation hook is not in place") == 1,
+              "no view hook yet: waiting, one note, no failure counted");
+        r.host.hookUp = true;
+        for (int i = 0; i < 6; i++)
+            r.Play(big);
+        Check(r.t.Disabled(1) && r.t.Snapshot().lastFailure == R_RANGE, "the hook is up: an unknown range counts and switches off");
+    }
+    {   // the texts of the status line
+        using S = Tracker::Summary;
+        S none;
+        Check(Tracker::StatusLine(none, false, false) == "waiting for the model", "text: waiting");
+        Check(Tracker::StatusLine(none, false, true) == "ready, not reading yet (see log)", "text: ready, not reading");
+        Check(Tracker::StatusLine(none, false, true, true).find("could not be made") != std::string::npos &&
+                  Tracker::StatusLine(none, false, true, true).find("ready") == std::string::npos,
+              "text: our kernel or buffers could not be made, not 'ready'");
+        S direct;
+        direct.off = true;
+        direct.offCount = 1;
+        direct.direct = true;
+        direct.lastFailure = R_MULTI;
+        const std::string d = Tracker::StatusLine(direct, false, true);
+        Check(d.find("off: several kernels") == 0 && d.find("after 0 failures") == std::string::npos,
+              "text: a direct switch-off gives its reason, never 'after 0 failures': " + d);
+        S run = direct;
+        run.direct = false;
+        run.failures = 5;
+        run.lastFailure = R_ALIGN;
+        Check(Tracker::StatusLine(run, false, true).find("off after 5 failures in a row: ") == 0, "text: a run of failures");
+        const std::string rd = Tracker::StatusLine(run, true, true);
+        Check(rd.find("reading") == 0 && rd.find("1 model file off (off after 5 failures") != std::string::npos,
+              "text: reading comes first, then the model files that are off: " + rd);
+        S slot = direct;
+        slot.lastFailure = R_SLOT;
+        Check(Tracker::StatusLine(slot, false, true).find("off: two different tensor addresses") == 0, "text: second slot");
+    }
+    {   // a direct switch-off (two kernels in one call) shows in the summary as direct, with its reason; a caller that is no
+        // model file (module 0) is not reported as a model file that is off
+        Rig r;
+        r.t.NoteMulti(1);
+        Check(r.t.Snapshot().off && r.t.Snapshot().direct && r.t.Snapshot().lastFailure == R_MULTI, "NoteMulti: direct, with its reason");
+        Rig r0;
+        r0.t.NoteMulti(0);
+        Check(!r0.t.Snapshot().off, "module 0 switched off is not a model file that is off");
     }
     {   // two model files off: the line names the first one and counts the rest
         Rig r;

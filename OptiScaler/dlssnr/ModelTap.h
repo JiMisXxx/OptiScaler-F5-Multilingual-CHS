@@ -103,6 +103,7 @@ bool LockIsFree();                            // the tap's lock can be taken by 
 void SetInstallProbe(
     void (*fn)(void* trampoline)); // runs after the view hook's trampoline is built, before the patch is live
 bool ViewTrampolineSet();          // the view hook's trampoline is stored
+void FailViewInstalls(int n);      // the next n tries to install the view hook are refused (as if Detours were busy)
 } // namespace Testing
 #endif
 } // namespace ModelTap

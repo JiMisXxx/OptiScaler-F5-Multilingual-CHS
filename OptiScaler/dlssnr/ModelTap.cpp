@@ -242,6 +242,7 @@ int __cdecl HkCaptureUav(ID3D12Device* dev, UavInfo* p);
 thread_local bool tl_inCreateUav = false;
 #ifdef MODEL_TAP_TESTING
 void (*g_installProbe)(void*) = nullptr;
+std::atomic<int> g_failInstalls { 0 };
 #endif
 
 class Impl final : public Host
@@ -261,6 +262,7 @@ class Impl final : public Host
 
     // ---- Host (called by the tracker, lock held) ----
     bool Copy(void* dst, const void* src, size_t n) override { return src && SafeCopy(dst, src, n); }
+    bool ViewHookUp() override { return uavHooked_.load(); }
     bool InKnownRange(unsigned long long p, unsigned long long size) override
     {
         for (auto& r : ranges_)
@@ -322,7 +324,11 @@ class Impl final : public Host
             if (GetModuleFileNameW(m, p, MAX_PATH) && IsModelName(p))
                 return ModIndex(m, p, "the call stack");
         }
-        // no frame of a model file on the stack: if exactly one is loaded, it is that one
+        // No frame of a model file on the stack: another module's kernels (DLSS SR, ray reconstruction, ...) are not
+        // the model's, so the caller is unknown (module 0, nothing of ours runs for it). Only when the stack walk
+        // itself gave nothing (n == 0) is the one model file loaded, if there is exactly one, taken as the caller.
+        if (n != 0)
+            return 0;
         HMODULE mods[1024];
         DWORD need = 0;
         HMODULE only = nullptr;
@@ -421,8 +427,8 @@ class Impl final : public Host
         if (fn_.size() > 4096)
             fn_.clear();
         nFns_.store((int) fn_.size());
-        if (fi.kind == Kind::Writer && !known)
-        {
+        if (fi.kind == Kind::Writer && !known && fi.mod)
+        { // (kernels of a caller that is no model file are none of ours: they do not restart the shape learning)
             ++epoch_;
             LOG_INFO("[ModelTap] model file {} made its kernels ({})", mods_[fi.mod].id, nm);
         }
@@ -449,11 +455,29 @@ class Impl final : public Host
     // the caller's struct when the next view is made. Outside every guard and lock: it is a code patch.
     void InstallUavHook(ID3D12Device* dev)
     {
-        if (uavTried_.exchange(true))
+        if (uavHooked_.load() || uavTries_.load() >= kInstallTries)
             return;
+        // One try at a time, and spaced: another thread may hold a Detours transaction right now, so a try that fails
+        // is repeated on a later capture (a few times, then given up with the warning below)
+        const unsigned long long nowMs = GetTickCount64();
+        if (nowMs < uavNextMs_.load())
+            return;
+        if (uavBusy_.exchange(true))
+            return;
+        uavNextMs_.store(nowMs + kInstallSpacingMs);
+        const int tries = uavTries_.fetch_add(1) + 1;
         void* vt = nullptr;
         void* target = nullptr;
-        if (dev && SafeCopy(&vt, dev, sizeof vt) && vt && SafeCopy(&target, (void**) vt + 19, sizeof target) && target)
+#ifdef MODEL_TAP_TESTING
+        if (g_failInstalls.load() > 0)
+        {
+            g_failInstalls.fetch_sub(1);
+            target = nullptr; // a test's refused try
+        }
+        else
+#endif
+            if (dev && SafeCopy(&vt, dev, sizeof vt) && vt && SafeCopy(&target, (void**) vt + 19, sizeof target) &&
+                target)
         {
             // Detours builds the trampoline inside DetourAttachEx, before anything is patched; it is stored here,
             // BEFORE the commit makes the hook live, so the hook always has an original to call and never calls the
@@ -462,10 +486,17 @@ class Impl final : public Host
             PVOID pointer = target;
             PDETOUR_TRAMPOLINE tramp = nullptr;
             PVOID realTarget = nullptr;
-            DetourTransactionBegin();
-            DetourUpdateThread(GetCurrentThread());
-            const LONG a = DetourAttachEx(&pointer, (PVOID) &HkCreateUav, &tramp, &realTarget, nullptr);
-            if (a == NO_ERROR && tramp)
+            const LONG begun = DetourTransactionBegin();
+            LONG a = begun;
+            if (begun == NO_ERROR)
+            {
+                DetourUpdateThread(GetCurrentThread());
+                a = DetourAttachEx(&pointer, (PVOID) &HkCreateUav, &tramp, &realTarget, nullptr);
+            }
+            if (begun != NO_ERROR)
+            { // nothing was started, nothing to abort
+            }
+            else if (a == NO_ERROR && tramp)
             {
                 trampoline_.store((CreateUavFn) tramp, std::memory_order_release);
 #ifdef MODEL_TAP_TESTING
@@ -480,13 +511,22 @@ class Impl final : public Host
             }
             else
             {
-                DetourTransactionAbort();
+                if (begun == NO_ERROR)
+                    DetourTransactionAbort();
                 trampoline_.store(nullptr);
             }
         }
         if (!uavHooked_.load())
-            LOG_WARN("[ModelTap] could not watch view creation: the model's buffer ranges stay unknown, so the reader "
-                     "will not run");
+        {
+            if (tries >= kInstallTries)
+                LOG_WARN("[ModelTap] could not watch view creation after {} tries: the model's buffer ranges stay "
+                         "unknown, so the reader will not run",
+                         tries);
+            else
+                LOG_INFO("[ModelTap] could not watch view creation (try {} of {}): trying again later", tries,
+                         kInstallTries);
+        }
+        uavBusy_.store(false);
     }
     // the model asked for a range: its struct is filled by the next view this thread makes
     void CaptureNoteLocked(UavInfo* p)
@@ -610,6 +650,12 @@ class Impl final : public Host
                 own_[i].state = 2;
                 return i;
             }
+        if (!ownFullSaid_)
+        {
+            ownFullSaid_ = true;
+            LOG_INFO("[ModelTap] the tap serves {} devices and a further one is running the model: no reader for it",
+                     kMaxOwn);
+        }
         return -1;
     }
     struct PublishCtx
@@ -970,15 +1016,16 @@ class Impl final : public Host
     std::string StatusText()
     {
         LockGuard g(lock);
-        bool reading = false, any = false;
+        bool reading = false, any = false, madeFailed = false;
         for (auto& o : own_)
         {
             any |= o.state != 0;
+            madeFailed |= o.state == -1;
             for (int i = 0; i < kPass; i++)
                 reading |= o.state == 1 && o.evaluation[i] != 0;
         }
         // The truth, not the last good moment: a reader that gave up is off whatever it read before
-        return Tracker::StatusLine(tracker_.Snapshot(), reading, any);
+        return Tracker::StatusLine(tracker_.Snapshot(), reading, any, madeFailed && !reading);
     }
     bool AnyFunctions() const { return nFns_.load(std::memory_order_relaxed) != 0; }
 
@@ -1034,10 +1081,15 @@ class Impl final : public Host
     std::atomic<int> nFns_ { 0 };
     std::vector<std::pair<unsigned long long, unsigned long long>> ranges_;
     std::vector<Pending> pending_;
-    std::atomic<bool> uavTried_ { false }, uavHooked_ { false };
+    static constexpr int kInstallTries = 5;
+    static constexpr unsigned long long kInstallSpacingMs = 2000;
+    std::atomic<bool> uavHooked_ { false }, uavBusy_ { false };
+    std::atomic<int> uavTries_ { 0 };
+    std::atomic<unsigned long long> uavNextMs_ { 0 };
     Own own_[kMaxOwn];
     std::vector<RecEntry> records_;
     float weightsBuffer_[256] = {};
+    bool ownFullSaid_ = false;
     ID3D12Device* curDev_ = nullptr; // the device of the launch being analysed (lock held)
     const void* features_[kPass] = {};
     int passN_ = 0, passIdx_ = 0;
@@ -1239,6 +1291,7 @@ void FaultNextAnalysis() { g_testFault.store(true); }
 bool WaitWeights(int ms) { return Get().WaitWeights(ms); }
 bool LockIsFree() { return Get().lock.TryLock(); }
 void SetInstallProbe(void (*fn)(void*)) { g_installProbe = fn; }
+void FailViewInstalls(int n) { g_failInstalls.store(n); }
 bool ViewTrampolineSet() { return Get().trampoline_.load() != nullptr; }
 } // namespace Testing
 #endif

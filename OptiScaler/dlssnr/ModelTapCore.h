@@ -187,6 +187,7 @@ enum Reason : unsigned char
     R_DEVICE,
     R_ALIGN,
     R_PASSES,
+    R_NOVIEWHOOK,
     R_COUNT
 };
 inline const char* ReasonText(Reason r)
@@ -214,12 +215,14 @@ inline const char* ReasonText(Reason r)
         "the model launches through the Ex chain call: not handled",
         "launching our kernel failed",
         "token count is not a multiple of 32: layout unknown",
-        "the model file that made these kernels could not be told (no model DLL frame on the call stack, and more than "
-        "one such file loaded)",
+        "the model file that made these kernels could not be told (no model DLL frame on the call stack: they are not "
+        "a "
+        "model file's)",
         "a barrier could not be recorded on the command list",
         "the command list belongs to another device than our buffers",
         "the tensor address is not 16-byte aligned: our kernel's loads would fault",
         "more passes than the tap serves",
+        "the view-creation hook is not in place yet (the model's buffer ranges are unknown): waiting, not a failure",
     };
     return r < R_COUNT ? t[r] : "";
 }
@@ -242,8 +245,9 @@ struct Host
     // Copies n bytes of the game's memory (a guarded read: false when it cannot be read)
     virtual bool Copy(void* dst, const void* src, size_t n) = 0;
     virtual bool InKnownRange(unsigned long long p, unsigned long long bytes) = 0;
-    virtual int Weights(int mod) = 0; // 0 not looked up yet, 1 ready, -1 none for this model file
-    virtual bool OwnReady() = 0;      // our module and buffers exist
+    virtual bool ViewHookUp() { return true; } // the buffer ranges can be learned at all
+    virtual int Weights(int mod) = 0;          // 0 not looked up yet, 1 ready, -1 none for this model file
+    virtual bool OwnReady() = 0;               // our module and buffers exist
     virtual unsigned long long NowMs() = 0;
     virtual void Log(const char* line) = 0;
     virtual const char* ModId(int mod) = 0;
@@ -316,7 +320,12 @@ class Tracker
     // The glue could not do what the action needs (no barrier, wrong device): counts as a failure of this model file
     void ReadRefused(void* cl, const Action& act, Reason why);
     // A call with several kernels from a model's function
-    void NoteMulti(int mod) { SwitchOff(mod, R_MULTI); }
+    // (module 0 = a caller that is no model file: its launches are none of ours, nothing to switch off)
+    void NoteMulti(int mod)
+    {
+        if (mod != 0)
+            SwitchOff(mod, R_MULTI);
+    }
     // One line per reason for the life of the process
     void Note(Reason r, const char* detail = "");
     bool Disabled(int mod) const { return mods_[mod].disabled; }
@@ -328,19 +337,22 @@ class Tracker
         bool off = false;
         int failures = 0;
         Reason lastFailure = R_BLOCKS;
-        int offCount = 0; // model files switched off (the failures and reason are the first one's)
+        int offCount = 0;    // model files switched off (the failures and reason are the first one's)
+        bool direct = false; // the first one was switched off outright (a reason), not by a run of failures
         long long networksSkipped = 0;
     };
     Summary Snapshot() const
     {
         Summary s;
-        for (const auto& m : mods_)
-            if (m.disabled)
+        for (int i = 1; i < kMaxMods; i++) // 0 = a caller that is no model file: nothing of ours runs for it
+            if (mods_[i].disabled)
             {
+                const Mod& m = mods_[i];
                 if (!s.off)
                 {
                     s.failures = m.failRun;
                     s.lastFailure = m.lastFail;
+                    s.direct = m.direct;
                 }
                 s.off = true;
                 ++s.offCount;
@@ -349,21 +361,20 @@ class Tracker
         return s;
     }
     static const char* TextOf(Reason r) { return ReasonText(r); }
-    // The menu's one line. `reading`: a score buffer has been read; `any`: our own objects exist
-    static std::string StatusLine(const Summary& sum, bool reading, bool any)
+    // The menu's one line. `reading`: a score buffer has been read; `any`: our own objects exist; `madeFailed`: our
+    // kernel or buffers could not be made on some device
+    static std::string StatusLine(const Summary& sum, bool reading, bool any, bool madeFailed = false)
     {
         char text[320];
+        std::string off;
         if (sum.off)
         {
-            std::snprintf(text, sizeof text,
-                          "off after %d failures in a row: %s (starts again when a model is created again or a shape "
-                          "is learned)",
-                          sum.failures, TextOf(sum.lastFailure));
-            std::string s = text;
-            if (sum.offCount > 1)
-                s += " (and " + std::to_string(sum.offCount - 1) + " more model file" + (sum.offCount > 2 ? "s" : "") +
-                     " off)";
-            return s;
+            if (sum.direct)
+                std::snprintf(text, sizeof text, "off: %s", TextOf(sum.lastFailure));
+            else
+                std::snprintf(text, sizeof text, "off after %d failures in a row: %s", sum.failures,
+                              TextOf(sum.lastFailure));
+            off = text;
         }
         if (reading)
         {
@@ -373,8 +384,22 @@ class Tracker
                               sum.networksSkipped);
             else
                 std::snprintf(text, sizeof text, "reading");
-            return text;
+            std::string s = text;
+            if (sum.off)
+                s += "; " + std::to_string(sum.offCount) + " model file" + (sum.offCount > 1 ? "s" : "") + " off (" +
+                     off + ")";
+            return s;
         }
+        if (sum.off)
+        {
+            std::string s = off + " (starts again when a model is created again or a shape is learned)";
+            if (sum.offCount > 1)
+                s += " (and " + std::to_string(sum.offCount - 1) + " more model file" + (sum.offCount > 2 ? "s" : "") +
+                     " off)";
+            return s;
+        }
+        if (madeFailed)
+            return "our kernel or buffers could not be made on this GPU (see log)";
         if (sum.networksSkipped > 0)
             return "no reading yet: the networks seen so far have no readout (small network skipped)";
         return any ? "ready, not reading yet (see log)" : "waiting for the model";
@@ -404,6 +429,7 @@ class Tracker
         int shapeN = 0, failRun = 0, ptrSwitches[kPasses] = {};
         bool disabled = false, noWeightsSaid = false, multipassSaid = false;
         Reason lastFail = R_BLOCKS;
+        bool direct = false; // switched off outright (SwitchOff), not by a run of failures
         unsigned passMask = 0;
         unsigned long long lastPtr[kPasses] = {}, switchWindow[kPasses] = {};
     };
@@ -508,6 +534,7 @@ inline void Tracker::Fail(int mod, Reason r, const char* detail)
     Note(r, detail);
     Mod& m = mods_[mod];
     m.lastFail = r;
+    m.direct = false;
     if (++m.failRun >= failLimit_ && !m.disabled)
     {
         m.disabled = true;
@@ -527,6 +554,8 @@ inline void Tracker::SwitchOff(int mod, Reason r)
     if (!m.disabled)
     {
         m.disabled = true;
+        m.lastFail = r;
+        m.direct = true;
         char line[512];
         std::snprintf(line, sizeof line, "reader switched off for model file %s: %s", host_->ModId(mod), ReasonText(r));
         host_->Log(line);
@@ -837,6 +866,11 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         const unsigned long long bytes = (unsigned long long) ntok * 256;
         if (!host_->InKnownRange(ptr, bytes))
         {
+            if (!host_->ViewHookUp())
+            { // the ranges cannot be known yet: wait, this is no failure
+                Note(R_NOVIEWHOOK);
+                break;
+            }
             std::snprintf(t, sizeof t, "0x%llx + %llu", ptr, bytes);
             FailE(e, mi, R_RANGE, t);
             break;

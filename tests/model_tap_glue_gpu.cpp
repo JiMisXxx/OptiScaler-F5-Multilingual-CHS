@@ -1161,7 +1161,7 @@ static bool CaseModuleRefused()
     Shape s;
     Negative(s, true, 12);
     Check(LogHas("our kernel module could not be created"), "module refusal is logged");
-    Check(std::string(ModelTap::Status()).find("not reading") != std::string::npos, "status says ready but not reading");
+    Check(std::string(ModelTap::Status()).find("could not be made") != std::string::npos, "status says our kernel could not be made");
     return true;
 }
 static bool CaseSecondSlot()
@@ -1282,7 +1282,7 @@ static bool CaseSmallNetInTurn()
         Flush();
     }
     const std::string off = ModelTap::Status();
-    Check(LogHas("switched off after 5 failures") && off.find("off after") == 0, "real failures switch it off, the status names it: " + off);
+    Check(LogHas("switched off after 5 failures") && off.find("reading") == 0 && off.find("1 model file off (off after") != std::string::npos, "real failures switch it off, the status names it: " + off);
     return true;
 }
 static bool CaseFault()
@@ -1443,7 +1443,8 @@ static bool CaseNoModelFile()
     return true;
 }
 static bool CaseOnlyModelFile()
-{ // kernels made from outside the model file, but exactly one is loaded: it is taken
+{ // kernels made from outside the model file, even with exactly one loaded: not credited to it (they may be another
+  // NVIDIA module's, DLSS SR or ray reconstruction)
     Prepare();
     Inst in;
     in.dll = nullptr;
@@ -1453,9 +1454,63 @@ static bool CaseOnlyModelFile()
     auto ten = RandomTensor(s.ntok(), 5);
     PutTensor(a, s.tensorOffset, ten);
     Play(in, s, a, 8);
-    const double mx = CompareScores(0, ten, s.ntok(), s.cols, s.rows);
-    Check(mx >= 0 && mx < 1e-4, "read, exact");
-    Check(LogHas("being the only model file loaded"), "told by being the only model file loaded");
+    Output o;
+    Check(!GetOutput(o, 0), "nothing read for kernels of an unknown caller");
+    Check(!LogHas("being the only model file loaded") && LogHas("could not be told"), "not told by being the only model file loaded; says why");
+    return true;
+}
+static bool CaseOtherModuleKernels()
+{ // the model file reads; another module's kernels (no model file frame on the stack) come in a two-kernel call: the
+  // model's reader stays on
+    Prepare();
+    Inst in, other;
+    in.dll = &g_modA;
+    other.dll = nullptr;
+    Shape s, p;
+    p.pair = true;
+    Allow(s);
+    Arena a = MakeArena();
+    auto ten = RandomTensor(s.ntok(), 5);
+    PutTensor(a, s.tensorOffset, ten);
+    Play(in, s, a, 6);
+    Output o;
+    Check(GetOutput(o, 0), "the model file's reader works");
+    const unsigned long long before = o.evaluation;
+    Play(other, p, a, 6);
+    Play(in, s, a, 6);
+    Check(GetOutput(o, 0) && o.evaluation >= before + 5, "and keeps reading after the other module's launches (" + std::to_string(before) + " -> " + std::to_string(o.evaluation) + ")");
+    Check(!LogHas("switched off") && !LogHas("several kernels"), "nothing switched off, no multi-kernel complaint");
+    Check(std::string(ModelTap::Status()).find("reading") == 0, "status says reading: " + ModelTap::Status());
+    return true;
+}
+static bool CaseViewHookRetry()
+{ // the first try to hook view creation is refused (another thread's Detours transaction): no failure is counted while the
+  // ranges cannot be known, a later capture installs it and reads resume; with the hook up an unknown range counts again
+    Prepare();
+    ModelTap::Testing::FailViewInstalls(1);
+    Inst in;
+    in.dll = &g_modA;
+    Shape s;
+    Allow(s);
+    Arena a1 = MakeArena(); // the first capture: the try is refused
+    Check(!ModelTap::Testing::ViewTrampolineSet(), "the first try did not hook");
+    auto t1 = RandomTensor(s.ntok(), 5);
+    PutTensor(a1, s.tensorOffset, t1);
+    Play(in, s, a1, 12);
+    Output o;
+    Check(!GetOutput(o, 0), "no read without the ranges");
+    Check(!LogHas("switched off") && !LogHas("does not lie inside"), "waiting is not a failure (no R_RANGE count, no switch-off)");
+    Check(LogHas("trying again later"), "the log says it tries again");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2300)); // the spacing between tries
+    Arena a2 = MakeArena();                                       // a later capture: the hook goes in
+    Check(ModelTap::Testing::ViewTrampolineSet(), "a later capture hooks");
+    auto t2 = RandomTensor(s.ntok(), 6);
+    PutTensor(a2, s.tensorOffset, t2);
+    Play(in, s, a2, 6);
+    Check(GetOutput(o, 0) && CompareScores(0, t2, s.ntok(), s.cols, s.rows) < 1e-4, "reads resume, exact, from the second arena");
+    // the first arena's range was never learned: with the hook up that is a failure again, five in a row switch off
+    Play(in, s, a1, 8);
+    Check(LogHas("switched off after 5 failures"), "with the hook up an unknown range counts and switches the reader off");
     return true;
 }
 static bool CaseCannotTell()
@@ -1566,7 +1621,9 @@ static const Case kCases[] = {
     { "second_model_file_alone", CaseSecondFileAlone },
     { "two_model_files_one_without_readout", CaseTwoModelsOneUnweighted },
     { "no_model_file", CaseNoModelFile },
-    { "only_model_file_taken", CaseOnlyModelFile },
+    { "unknown_caller_not_credited", CaseOnlyModelFile },
+    { "other_module_kernels", CaseOtherModuleKernels },
+    { "view_hook_retry", CaseViewHookRetry },
     { "two_files_cannot_tell", CaseCannotTell },
     { "destroy_module", CaseDestroyModule },
     { "wrap_twice", CaseWrapTwice },
