@@ -141,8 +141,8 @@ inline const char* WhyText(Why why)
     case Why::ChosenColour:
         return "colour (chosen)";
     case Why::TapOff:
-        return "colour (the model mask is not running: needs ModelSkinMask=true in the ini, a restart, and a model it "
-               "knows)";
+        return "colour (the model mask has no reading: needs ModelSkinMask=true in the ini and a restart; the reader "
+               "line below says more)";
     case Why::UnsupportedApi:
         return "colour (the model mask is Direct3D 12 only)";
     case Why::RouteSkipped:
