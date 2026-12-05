@@ -1246,6 +1246,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\dlssnr\DlssNr_Views.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Contexts.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Retire.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinMask.h" />
     <ClCompile Include="shaders\dlssnr\DlssNr_Vk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNr_LutVk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNrDetailReuse_Vk.cpp" />

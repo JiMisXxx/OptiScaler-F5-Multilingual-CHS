@@ -1,0 +1,340 @@
+// The model's skin mask on Direct3D 12: what the resolve and the input styles read in place of the colour test (the
+// maths and the reasons are in DlssNr_SkinMask.h, the kernels in precompile/dlssnr_skinmask.hlsl). Included by
+// DlssNr_Dx12.cpp after the helpers it uses (Barrier, CreateScratch, ParkNrResource, g_nr).
+//
+// Per Neural Rendering call:
+//  - before the model runs, the tap's evaluation counter is noted; after it, a map is fresh when the counter moved;
+//  - at the resolve, SkinMaskPrepare decides (DlssNrSkinMask::Decide), makes the mask if there is a fresh map, and
+//    hands the resolve the texture (or nothing: the colour test, said once in the log and in the menu);
+//  - the input styles' "faces only" read the mask of the call before (they run before the model, so this call's map
+//    does not exist yet), and the colour test when there is none.
+// The tap's score buffer is written by the model's own kernels on the game's list and overwritten by the next call, and
+// nothing orders that against our read, so a global UAV barrier goes in front of the first kernel. It stays in the
+// common state: the compute shader reads it through an SRV (implicit promotion), the tap never transitions it.
+
+namespace
+{
+struct SkinMaskFrame
+{
+    DlssNr_Dx12* pass = nullptr;
+    ID3D12GraphicsCommandList* cmd = nullptr;
+    ID3D12Device* device = nullptr;
+    unsigned int source = 0; // [DlssNr] SkinMaskSource, clamped
+    unsigned int width = 0, height = 0;    // the resolve's size = the mask's
+    unsigned int modelW = 0, modelH = 0;   // the model's picture
+    ID3D12Resource* picture = nullptr;     // the frame as the resolve sees it (shader resource state)
+    ID3D12Resource* motion = nullptr;      // the game's vectors (shader resource state), may be null
+    unsigned int motionW = 0, motionH = 0, motionBaseX = 0, motionBaseY = 0;
+    float mvScaleX = 1.0f, mvScaleY = 1.0f;
+    bool passthrough = true;
+    float whitePoint = 1.0f;
+    bool resolveTakes = true; // false: Superior's resolve, Compress screen edges
+    bool modelRan = false;    // the model ran in this call
+    unsigned long long evalBefore = 0;
+    bool reset = false;
+};
+
+void SkinMaskLogWhy(DlssNrSkinMask::Why why, unsigned int source)
+{
+    DlssNrSkinMask::gStatusWhy = (uint32_t) why;
+    DlssNrSkinMask::gStatusSeen = true;
+    static int lastWhy = -1;
+    if ((int) why == lastWhy)
+        return;
+    const bool quiet = source == DlssNrSkinMask::kAuto && why == DlssNrSkinMask::Why::TapOff && lastWhy < 0;
+    lastWhy = (int) why;
+    if (!quiet)
+        LOG_INFO("DLSS-NR skin mask source: {}", DlssNrSkinMask::WhyText(why));
+}
+
+// The masks (made again when the size changes), the guide, and where each one rests
+bool SkinMaskEnsureTextures(ID3D12Device* device, unsigned int width, unsigned int height, unsigned int cols,
+                            unsigned int rows)
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        if (g_nr.skinMask[i] != nullptr && (g_nr.skinMask[i]->GetDesc().Width != width || g_nr.skinMask[i]->GetDesc().Height != height))
+        {
+            ParkNrResource(g_nr.skinMask[i]);
+            g_nr.skinMaskAge = 0;
+        }
+        if (g_nr.skinMask[i] == nullptr)
+        {
+            g_nr.skinMask[i] = CreateScratch(device, DXGI_FORMAT_R32_FLOAT, width, height);
+            g_nr.skinMaskState[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            g_nr.skinMaskAge = 0;
+        }
+        if (g_nr.skinMask[i] == nullptr)
+            return false;
+    }
+
+    if (g_nr.skinTokens != nullptr &&
+        (g_nr.skinTokens->GetDesc().Width != cols || g_nr.skinTokens->GetDesc().Height != rows))
+        ParkNrResource(g_nr.skinTokens);
+    if (g_nr.skinTokens == nullptr)
+    {
+        g_nr.skinTokens = CreateScratch(device, DXGI_FORMAT_R16G16B16A16_FLOAT, cols, rows);
+        g_nr.skinTokensState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+    return g_nr.skinTokens != nullptr;
+}
+
+constexpr D3D12_RESOURCE_STATES kSkinRest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+// The mask for this call's resolve: the made one (or one held over a call without the model), or null for the colour test
+ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
+{
+    using namespace DlssNrSkinMask;
+
+    if (g_nr.skinMaskAge > 0 && g_nr.skinMaskAge < 1000)
+        ++g_nr.skinMaskAge;
+
+    ModelTap::Output tap {};
+    const bool tapRunning = ClampSource(f.source) != kColour && ModelTap::GetOutput(tap, 0) && tap.scores != nullptr;
+
+    Facts facts;
+    facts.source = f.source;
+    facts.d3d12 = State::Instance().api != Vulkan;
+    facts.resolveTakes = f.resolveTakes;
+    facts.tapRunning = tapRunning;
+    facts.freshMap = tapRunning && f.modelRan && tap.evaluation > f.evalBefore;
+    facts.gridFits = tapRunning && GridFits(tap.cols, tap.rows, f.modelW, f.modelH);
+    facts.pass = f.pass != nullptr && f.picture != nullptr && f.width != 0 && f.height != 0;
+    facts.heldAge = g_nr.skinMaskAge > 0 ? g_nr.skinMaskAge : 0xFFFFFFFFu;
+    facts.heldSize = g_nr.skinMask[g_nr.skinMaskCurrent] != nullptr &&
+                     g_nr.skinMask[g_nr.skinMaskCurrent]->GetDesc().Width == f.width &&
+                     g_nr.skinMask[g_nr.skinMaskCurrent]->GetDesc().Height == f.height;
+    Decision decision = Decide(facts);
+
+    if (decision.produce)
+    {
+        try
+        {
+            const int next = 1 - g_nr.skinMaskCurrent;
+            bool ok = f.pass->SkinMaskReady() && SkinMaskEnsureTextures(f.device, f.width, f.height, tap.cols, tap.rows);
+            // Old mask: only the one made by the call before, and never across a reset or a size change
+            const bool history = ok && g_nr.skinMaskAge >= 2 && g_nr.skinMaskAge <= kMaxHeldEvaluations && !f.reset &&
+                                 g_nr.skinMask[g_nr.skinMaskCurrent] != nullptr;
+            if (ok)
+            {
+                Constants c {};
+                c.Width = f.width;
+                c.Height = f.height;
+                c.Cols = tap.cols;
+                c.Rows = tap.rows;
+                c.ModelW = (float) f.modelW;
+                c.ModelH = (float) f.modelH;
+                c.RampCentre = kRampCentre;
+                c.RampWidth = kRampWidth;
+                c.WhiteInv = f.passthrough || !(f.whitePoint > 0.0f) ? 0.0f : 1.0f / f.whitePoint;
+                c.RangeSigma = kRangeSigma;
+                c.HasHistory = history ? 1u : 0u;
+                c.HistoryWeight = kHistoryWeight;
+                c.HistoryClamp = kHistoryClamp;
+                c.HasMotion = (f.motion != nullptr && f.motionW != 0 && f.motionH != 0) ? 1u : 0u;
+                c.MotionW = f.motionW;
+                c.MotionH = f.motionH;
+                c.MotionBaseX = f.motionBaseX;
+                c.MotionBaseY = f.motionBaseY;
+                c.MvToUvX = f.motionW != 0 ? f.mvScaleX / (float) f.motionW : 0.0f;
+                c.MvToUvY = f.motionH != 0 ? f.mvScaleY / (float) f.motionH : 0.0f;
+
+                ID3D12Resource* const out = g_nr.skinMask[next];
+                ID3D12Resource* const old = g_nr.skinMask[g_nr.skinMaskCurrent];
+                // The model's kernels wrote the scores on this list: order our read after them
+                D3D12_RESOURCE_BARRIER uav {};
+                uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                f.cmd->ResourceBarrier(1, &uav);
+
+                Barrier(f.cmd, g_nr.skinTokens, g_nr.skinTokensState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                g_nr.skinTokensState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                Barrier(f.cmd, old, g_nr.skinMaskState[g_nr.skinMaskCurrent], kSkinRest);
+                g_nr.skinMaskState[g_nr.skinMaskCurrent] = kSkinRest;
+                Barrier(f.cmd, out, g_nr.skinMaskState[next], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                g_nr.skinMaskState[next] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+                ok = f.pass->DispatchSkinMask(f.cmd, c, tap.scores, f.picture, f.motion, old, g_nr.skinTokens, out,
+                                              [&]
+                                              {
+                                                  D3D12_RESOURCE_BARRIER guideDone {};
+                                                  guideDone.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                                                  guideDone.UAV.pResource = g_nr.skinTokens;
+                                                  f.cmd->ResourceBarrier(1, &guideDone);
+                                                  Barrier(f.cmd, g_nr.skinTokens, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                          kSkinRest);
+                                                  g_nr.skinTokensState = kSkinRest;
+                                              });
+                // Back to rest whatever happened: the textures must never be left in a state the next call does not expect
+                Barrier(f.cmd, g_nr.skinTokens, g_nr.skinTokensState, kSkinRest);
+                g_nr.skinTokensState = kSkinRest;
+                Barrier(f.cmd, out, g_nr.skinMaskState[next], kSkinRest);
+                g_nr.skinMaskState[next] = kSkinRest;
+                if (ok)
+                {
+                    g_nr.skinMaskCurrent = next;
+                    g_nr.skinMaskAge = 1;
+                }
+            }
+            if (!ok)
+            {
+                decision = Decision {};
+                decision.why = Why::PassFailed;
+            }
+        }
+        catch (...)
+        {
+            decision = Decision {};
+            decision.why = Why::PassFailed;
+        }
+    }
+
+    SkinMaskLogWhy(decision.why, f.source);
+    if (!decision.model)
+        return nullptr;
+
+    ID3D12Resource* const mask = g_nr.skinMask[g_nr.skinMaskCurrent];
+    if (mask == nullptr)
+        return nullptr;
+    Barrier(f.cmd, mask, g_nr.skinMaskState[g_nr.skinMaskCurrent], kSkinRest);
+    g_nr.skinMaskState[g_nr.skinMaskCurrent] = kSkinRest;
+    return mask;
+}
+
+// The mask the input styles read: the one the call before made, when the source asks for the model's
+ID3D12Resource* SkinMaskForStyle(unsigned int source)
+{
+    using namespace DlssNrSkinMask;
+    if (ClampSource(source) == kColour || g_nr.skinMaskAge == 0 || g_nr.skinMaskAge > kMaxHeldEvaluations)
+        return nullptr;
+    ID3D12Resource* const mask = g_nr.skinMask[g_nr.skinMaskCurrent];
+    return mask != nullptr && g_nr.skinMaskState[g_nr.skinMaskCurrent] == kSkinRest ? mask : nullptr;
+}
+} // namespace
+
+bool DlssNr_Dx12::SkinMaskPipelineReady()
+{
+    if (_skinPipelineFailed || !_init || _device == nullptr)
+        return false;
+    if (_skinUpPipeline != nullptr)
+        return true;
+
+    D3D12_STATIC_SAMPLER_DESC sampler {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    CD3DX12_DESCRIPTOR_RANGE1 ranges[3] = {
+        CD3DX12_DESCRIPTOR_RANGE1(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0),
+        CD3DX12_DESCRIPTOR_RANGE1(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0),
+        CD3DX12_DESCRIPTOR_RANGE1(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0),
+    };
+    CD3DX12_ROOT_PARAMETER1 parameter {};
+    parameter.InitAsDescriptorTable(_countof(ranges), ranges);
+    CD3DX12_VERSIONED_ROOT_SIGNATURE_DESC rootDesc {};
+    rootDesc.Init_1_1(1, &parameter, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+
+    Microsoft::WRL::ComPtr<ID3DBlob> blob, error;
+    HRESULT hr = D3D12SerializeVersionedRootSignature(&rootDesc, &blob, &error);
+    if (SUCCEEDED(hr))
+        hr = _device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                          IID_PPV_ARGS(&_skinRootSignature));
+
+    ID3D12PipelineState* tokens = nullptr;
+    ID3D12PipelineState* up = nullptr;
+    if (SUCCEEDED(hr) && _skinRootSignature != nullptr)
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
+        psoDesc.pRootSignature = _skinRootSignature;
+        psoDesc.CS = CD3DX12_SHADER_BYTECODE(dlssnr_skinmask_tokens_cso, sizeof(dlssnr_skinmask_tokens_cso));
+        hr = _device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&tokens));
+        if (SUCCEEDED(hr))
+        {
+            psoDesc.CS = CD3DX12_SHADER_BYTECODE(dlssnr_skinmask_up_cso, sizeof(dlssnr_skinmask_up_cso));
+            hr = _device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&up));
+        }
+    }
+
+    bool heaps = SUCCEEDED(hr) && tokens != nullptr && up != nullptr;
+    for (uint32_t i = 0; heaps && i < kSkinHeapCount; ++i)
+    {
+        heaps = _skinHeaps[i].Initialize(_device, 5, 2, 1);
+        if (!heaps)
+            break;
+        const D3D12_RESOURCE_DESC cbDesc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(DlssNrSkinMask::Constants));
+        const auto props = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        heaps = SUCCEEDED(_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &cbDesc,
+                                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                           IID_PPV_ARGS(&_skinConstantBuffers[i])));
+    }
+
+    if (!heaps)
+    {
+        _skinPipelineFailed = true;
+        if (tokens)
+            tokens->Release();
+        if (up)
+            up->Release();
+        LOG_WARN("DLSS-NR: the skin mask pass could not be built; the colour test is used");
+        return false;
+    }
+
+    _skinTokensPipeline = tokens;
+    _skinUpPipeline = up;
+    return true;
+}
+
+bool DlssNr_Dx12::DispatchSkinMaskKernel(ID3D12GraphicsCommandList* cmd, bool tokens,
+                                         const DlssNrSkinMask::Constants& constants, ID3D12Resource* scores,
+                                         ID3D12Resource* picture, ID3D12Resource* motion, ID3D12Resource* oldMask,
+                                         ID3D12Resource* guide, ID3D12Resource* out, unsigned int groupsX,
+                                         unsigned int groupsY)
+{
+    const uint32_t slot = _skinHeapIndex;
+    _skinHeapIndex = (_skinHeapIndex + 1) % kSkinHeapCount;
+    FrameDescriptorHeap& heap = _skinHeaps[slot];
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC buffer {};
+    buffer.Format = DXGI_FORMAT_R32_FLOAT;
+    buffer.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    buffer.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    buffer.Buffer.NumElements = constants.Cols * constants.Rows;
+    _device->CreateShaderResourceView(scores, &buffer, heap.GetSrvCPU(0));
+
+    // Every slot gets a valid view of something the kernel is not about to write; unread ones are never touched
+    ID3D12Resource* const srvs[4] = { picture, tokens || motion == nullptr ? picture : motion,
+                                      tokens ? picture : oldMask, tokens ? picture : guide };
+    for (uint32_t i = 0; i < 4; ++i)
+        CreateShaderResourceView(_device, srvs[i], heap.GetSrvCPU(1 + i));
+    ID3D12Resource* const target = tokens ? guide : out;
+    CreateUnorderedAccessView(_device, target, heap.GetUavCPU(0), 0);
+    CreateUnorderedAccessView(_device, target, heap.GetUavCPU(1), 0);
+    if (!CreateConstantsBuffer(_device, _skinConstantBuffers[slot], constants, heap.GetCbvCPU(0)))
+        return false;
+
+    ID3D12DescriptorHeap* heaps[] = { heap.GetHeapCSU() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetComputeRootSignature(_skinRootSignature);
+    cmd->SetPipelineState(tokens ? _skinTokensPipeline : _skinUpPipeline);
+    cmd->SetComputeRootDescriptorTable(0, heap.GetTableGPUStart());
+    cmd->Dispatch(groupsX, groupsY, 1);
+    return true;
+}
+
+bool DlssNr_Dx12::DispatchSkinMask(ID3D12GraphicsCommandList* cmd, const DlssNrSkinMask::Constants& constants,
+                                   ID3D12Resource* scores, ID3D12Resource* picture, ID3D12Resource* motion,
+                                   ID3D12Resource* oldMask, ID3D12Resource* guide, ID3D12Resource* mask,
+                                   const std::function<void()>& betweenKernels)
+{
+    if (!SkinMaskPipelineReady() || cmd == nullptr || scores == nullptr || picture == nullptr || guide == nullptr ||
+        mask == nullptr || oldMask == nullptr || constants.Cols == 0 || constants.Rows == 0)
+        return false;
+
+    if (!DispatchSkinMaskKernel(cmd, true, constants, scores, picture, motion, oldMask, guide, mask, constants.Cols,
+                                constants.Rows))
+        return false;
+    if (betweenKernels)
+        betweenKernels();
+    return DispatchSkinMaskKernel(cmd, false, constants, scores, picture, motion, oldMask, guide, mask,
+                                  (constants.Width + 7) / 8, (constants.Height + 7) / 8);
+}

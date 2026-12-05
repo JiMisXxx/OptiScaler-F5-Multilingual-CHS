@@ -1,0 +1,189 @@
+#pragma once
+
+// The skin mask the model's own skin score can drive (the model tap, dlssnr/ModelTap.h). Pure rules and constants, no
+// D3D12 types, so tests/nr_skin_mask_smoke.cpp runs them and the WARP shader test compares the GPU pass against the
+// same maths.
+//
+// Where the mask is used: the final resolve's skin controls (SkinDetail / SkinColour / EnvironmentDetail /
+// EnvironmentColour, the mask preview) and the input styles' "faces only". Until now every one of them used a colour
+// test (SkinColourWeight in dlssnr.hlsl). [DlssNr] SkinMaskSource picks the model's mask instead, and the colour test
+// stays the fallback: with the tap off the picture is bit for bit what it was.
+//
+// The model's score is one number per token of 16 x 16 pixels of the model's input, skin about 0..1, coarse and
+// blocky. The pass (dlssnr_skinmask.hlsl) turns it into a full-resolution mask in three steps:
+//  1. a soft ramp from the score to 0..1: smoothstep over kRampCentre +- kRampWidth / 2. Checked on ten real frames
+//     of one game (faces, arms, hands high; dark jerseys, court and crowd low): 0.35 / 0.2 marks the skin and almost
+//     nothing else; 0.30 adds crowd speckle, 0.40 starts to lose lit hands, a wide soft ramp (0.25 / 0.3) lets the
+//     crowd and the court edges in.
+//  2. an edge-aware upsample guided by the full-resolution picture: the four tokens around a pixel are weighted by
+//     bilinear distance times how much the pixel's colour looks like that token's average colour (a joint bilateral
+//     upsample), so a face edge follows the picture and not the 16 pixel blocks.
+//  3. a temporal blend with the previous mask moved along the motion the Neural Rendering call already has. The old
+//     value is clamped to within kHistoryClamp of the new one first, so a face that moves is never smeared by more
+//     than that, and an area that has no motion vector or lies off screen takes the new value alone.
+// One mask history belongs to one view of Neural Rendering (the state that also owns its other textures), and a
+// resize, a format change or a view switch starts it again. With several model passes in one call the mask comes from
+// the first pass (the cleanest picture); the resolve runs once per call.
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+
+namespace DlssNrSkinMask
+{
+enum Source : uint32_t
+{
+    kAuto = 0,   // the model's mask when there is a fresh one, else the colour test
+    kColour = 1, // always the colour test (today's behaviour)
+    kModel = 2,  // the model's mask when there is one; the colour test, with a note in the menu, when there is not
+};
+
+// Out of range reads as auto (clamped at every reader)
+inline uint32_t ClampSource(uint32_t value) { return value <= kModel ? value : (uint32_t) kAuto; }
+
+constexpr float kRampCentre = 0.35f;
+constexpr float kRampWidth = 0.20f;
+constexpr float kRangeSigma = 0.12f;    // colour distance (perceptual 0..1) at which a token's weight falls to 0.6
+constexpr float kWeightFloor = 1e-3f;   // so a pixel unlike all four tokens still gets a bilinear answer
+constexpr float kHistoryWeight = 0.5f;  // share of the moved old mask in the result
+constexpr float kHistoryClamp = 0.25f;  // the old mask may differ from the new one by this much at most
+constexpr uint32_t kMaxHeldEvaluations = 3; // age (calls since made, +1) up to which a mask is held over calls that did not run the model
+
+inline float SmoothStep(float a, float b, float x)
+{
+    const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float Ramp(float score)
+{
+    if (!std::isfinite(score))
+        return 0.0f;
+    return SmoothStep(kRampCentre - 0.5f * kRampWidth, kRampCentre + 0.5f * kRampWidth, score);
+}
+
+// Weight of one of the four tokens for a pixel: bilinear share times the colour likeness
+inline float TokenWeight(float bilinear, float colourDistance)
+{
+    const float likeness = std::exp(-0.5f * colourDistance * colourDistance / (kRangeSigma * kRangeSigma));
+    return bilinear * std::max(likeness, kWeightFloor);
+}
+
+inline float BlendHistory(float current, float moved)
+{
+    const float old = std::clamp(moved, current - kHistoryClamp, current + kHistoryClamp);
+    return std::clamp(current + (old - current) * kHistoryWeight, 0.0f, 1.0f);
+}
+
+// Why the model's mask is not used for a frame (the menu and the log say it in words)
+enum class Why : uint32_t
+{
+    None = 0,      // the model's mask is in use
+    ChosenColour,  // SkinMaskSource = colour
+    TapOff,        // ModelSkinMask is off, or the tap has no reading (not warmed up, unknown model, small network)
+    UnsupportedApi, // not Direct3D 12 (Vulkan, the Vulkan bridge, dxvk)
+    NotComposed,   // this resolve does not take the mask (Superior Scaling's own resolve, Compress screen edges)
+    Stale,         // the model did not run this call and the last mask is too old
+    WrongGrid,     // the token grid does not fit the model's picture
+    PassFailed,    // the mask pass could not be built or recorded
+};
+
+struct Decision
+{
+    bool model = false; // use the model's mask for this frame
+    bool produce = false; // run the mask pass (a fresh map is there)
+    Why why = Why::None;
+};
+
+struct Facts
+{
+    uint32_t source = kAuto;
+    bool d3d12 = true;       // the model tap serves this API
+    bool tapRunning = false; // ModelTap::GetOutput has a reading
+    bool freshMap = false;   // the model ran in this call and the pass's counter moved
+    bool gridFits = false;   // the grid covers the model's picture
+    bool resolveTakes = true;
+    bool pass = true;        // the mask pass is available
+    uint32_t heldAge = 0xFFFFFFFFu; // calls since the last produced mask (0xFFFFFFFF: none)
+    bool heldSize = false;   // the held mask has the size this resolve needs
+};
+
+inline Decision Decide(const Facts& f)
+{
+    Decision d;
+    if (ClampSource(f.source) == kColour)
+        d.why = Why::ChosenColour;
+    else if (!f.d3d12)
+        d.why = Why::UnsupportedApi;
+    else if (!f.resolveTakes)
+        d.why = Why::NotComposed;
+    else if (!f.tapRunning)
+        d.why = Why::TapOff;
+    else if (!f.pass)
+        d.why = Why::PassFailed;
+    else if (f.freshMap && !f.gridFits)
+        d.why = Why::WrongGrid;
+    else if (f.freshMap)
+        d.model = d.produce = true;
+    else if (f.heldSize && f.heldAge <= kMaxHeldEvaluations)
+        d.model = true; // the model did not run in this call: the last mask stands
+    else
+        d.why = Why::Stale;
+    return d;
+}
+
+inline const char* WhyText(Why why)
+{
+    switch (why)
+    {
+    case Why::None:
+        return "model";
+    case Why::ChosenColour:
+        return "colour (chosen)";
+    case Why::TapOff:
+        return "colour (the model mask is not running: needs ModelSkinMask=true in the ini, a restart, and a model it knows)";
+    case Why::UnsupportedApi:
+        return "colour (the model mask is Direct3D 12 only)";
+    case Why::NotComposed:
+        return "colour (not available with Superior Scaling's resolve or Compress screen edges)";
+    case Why::Stale:
+        return "colour (no fresh model map this frame)";
+    case Why::WrongGrid:
+        return "colour (the model's token grid does not fit the picture)";
+    case Why::PassFailed:
+        return "colour (the mask pass failed)";
+    }
+    return "colour";
+}
+
+// Grid check: the tokens must cover the model's picture and not exceed it by more than a padding of two blocks of 8
+inline bool GridFits(unsigned cols, unsigned rows, unsigned modelW, unsigned modelH)
+{
+    if (cols == 0 || rows == 0 || modelW == 0 || modelH == 0 || cols > 4096 || rows > 4096)
+        return false;
+    const unsigned needCols = (modelW + 15) / 16, needRows = (modelH + 15) / 16;
+    return cols >= needCols && cols <= needCols + 16 && rows >= needRows && rows <= needRows + 16;
+}
+
+// What the latest resolve did, for the menu and the log (written by the renderer, read by the menu thread)
+inline std::atomic<uint32_t> gStatusWhy { (uint32_t) Why::ChosenColour };
+inline std::atomic<bool> gStatusSeen { false }; // a resolve has decided at least once
+
+// The mask pass's constants (dlssnr_skinmask.hlsl cbuffer, same order, flat 4-byte scalars)
+struct alignas(256) Constants
+{
+    uint32_t Width, Height;           // the mask (the resolve's output size)
+    uint32_t Cols, Rows;              // token grid
+    float ModelW, ModelH;             // the model's picture in pixels
+    float RampCentre, RampWidth;
+    float WhiteInv;                   // linear HDR: 1 / white point; 0 = the picture is already display encoded
+    float RangeSigma;
+    uint32_t HasHistory;
+    float HistoryWeight, HistoryClamp;
+    uint32_t HasMotion;
+    uint32_t MotionW, MotionH, MotionBaseX, MotionBaseY; // the motion texture's valid region
+    float MvToUvX, MvToUvY;           // vector units -> uv displacement (previous = current + mv * this)
+};
+static_assert(sizeof(Constants) == 256);
+} // namespace DlssNrSkinMask
