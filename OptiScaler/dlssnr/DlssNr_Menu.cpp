@@ -4953,7 +4953,8 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
             HelpMarker("Apply the input styles only on skin, by the same mask as the skin controls (Colour: skin and "
                        "environment, mask source). By colour, warm materials can match too and coloured light can hide "
                        "skin; the model's mask (Direct3D 12, ModelSkinMask) follows faces, arms and hands. The model's "
-                       "mask here is the one made one frame earlier.");
+                       "mask here is the one made one frame earlier; with Compress screen edges on, the styles use the "
+                       "colour test.");
         }
 
         if (changed)

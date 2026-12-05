@@ -99,9 +99,6 @@ int main()
         f.d3d12 = false;
         expect(Decide(f).why == Why::UnsupportedApi && !Decide(f).model, "not Direct3D 12");
         f = Good();
-        f.resolveTakes = false;
-        expect(Decide(f).why == Why::NotComposed && !Decide(f).model, "a resolve that does not take the mask");
-        f = Good();
         f.pass = false;
         expect(Decide(f).why == Why::PassFailed && !Decide(f).model, "pass unavailable");
         f = Good();
@@ -120,7 +117,7 @@ int main()
         f.heldSize = false; // the picture changed size
         expect(Decide(f).why == Why::Stale, "held mask of another size");
     }
-    for (Why w : { Why::None, Why::ChosenColour, Why::TapOff, Why::UnsupportedApi, Why::NotComposed, Why::RouteSkipped, Why::ControlsOff, Why::Stale,
+    for (Why w : { Why::None, Why::ChosenColour, Why::TapOff, Why::UnsupportedApi, Why::RouteSkipped, Why::ControlsOff, Why::Stale,
                    Why::WrongGrid, Why::PassFailed })
         expect(WhyText(w) != nullptr && WhyText(w)[0] != 0, "every reason has words");
     expect(std::string(WhyText(Why::UnsupportedApi)).find("Direct3D 12") != std::string::npos, "api text says Direct3D 12");

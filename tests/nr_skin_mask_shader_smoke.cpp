@@ -21,7 +21,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <stdexcept>
+#include <vector>
 #include <string>
 #include <string>
 #include <vector>
@@ -35,6 +37,42 @@ using Row = std::array<Pixel, N>;
 static void check(HRESULT hr) { if (FAILED(hr)) throw std::runtime_error("D3D call failed"); }
 static int fails = 0;
 static void expect(bool ok, const std::string& label) { if (!ok) { std::printf("FAIL: %s\n", label.c_str()); ++fails; } }
+
+// #include relative to the including file (the standard handler resolves nested includes against the main file only,
+// and the Superior resolve's include chain goes up and down the folders)
+struct DirInclude : ID3DInclude
+{
+    std::vector<std::wstring> dirs;
+    explicit DirInclude(const wchar_t* mainPath)
+    {
+        std::wstring p = mainPath;
+        const size_t cut = p.find_last_of(L"\\/");
+        dirs.push_back(cut == std::wstring::npos ? L"" : p.substr(0, cut + 1));
+    }
+    HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE, LPCSTR file, LPCVOID, LPCVOID* data, UINT* bytes) override
+    {
+        std::wstring full = dirs.back() + std::wstring(file, file + std::strlen(file));
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, full.c_str(), L"rb") != 0 || f == nullptr) return E_FAIL;
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        char* buffer = (char*) std::malloc((size_t) size + 1);
+        const size_t got = std::fread(buffer, 1, (size_t) size, f);
+        std::fclose(f);
+        *data = buffer;
+        *bytes = (UINT) got;
+        const size_t cut = full.find_last_of(L"\\/");
+        dirs.push_back(cut == std::wstring::npos ? L"" : full.substr(0, cut + 1));
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Close(LPCVOID data) override
+    {
+        std::free(const_cast<void*>(data));
+        dirs.pop_back();
+        return S_OK;
+    }
+};
 
 struct Gpu
 {
@@ -57,14 +95,18 @@ struct Gpu
         check(device->CreateSamplerState(&sampling, &sampler));
     }
 
-    ComPtr<ID3D11ComputeShader> Compile(const wchar_t* path, bool host = false)
+    // variant 0 = the ordinary build, 1 = Superior Scaling's resolve, 2 = its packed resolve (Compress screen edges)
+    ComPtr<ID3D11ComputeShader> Compile(const wchar_t* path, int variant = 0)
     {
         ComPtr<ID3DBlob> code, errors;
+        DirInclude include(path);
         const D3D_SHADER_MACRO noMeter[] = { { "DLSSNR_NO_PERCENTILE_METER", "1" }, { nullptr, nullptr } };
         // Superior Scaling's resolves are this file built with these (see tools/compile_nr_interpass.ps1)
         const D3D_SHADER_MACRO hostMacros[] = { { "DLSSNR_SUPERIOR_HOST_RESOLVE", "1" }, { "DLSSNR_SUPERIOR_HOST_SDR", "1" },
                                                 { nullptr, nullptr } };
-        HRESULT hr = D3DCompileFromFile(path, host ? hostMacros : noMeter, D3D_COMPILE_STANDARD_FILE_INCLUDE, "CSMain", "cs_5_0",
+        const D3D_SHADER_MACRO packedMacros[] = { { "DLSSNR_SUPERIOR_HOST_RESOLVE", "1" }, { "DLSSNR_SUPERIOR_HOST_SDR", "1" },
+                                                  { "DLSSNR_SUPERIOR_HOST_PACKED", "1" }, { nullptr, nullptr } };
+        HRESULT hr = D3DCompileFromFile(path, variant == 2 ? packedMacros : variant == 1 ? hostMacros : noMeter, &include, "CSMain", "cs_5_0",
                                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
         if (errors && FAILED(hr)) std::fprintf(stderr, "%s", (char*) errors->GetBufferPointer());
         check(hr);
@@ -170,13 +212,14 @@ int wmain(int argc, wchar_t** argv) try
     static_assert(sizeof(DlssNrConstants) == 512);
     Gpu gpu;
     // Every check runs on the ordinary build and, with "--host", again on Superior Scaling's resolve build
-    for (const bool host : { false, true })
+    for (const int variant : { 0, 1, 2 })
     {
-    if (host && !hostBuild) break;
-    std::printf(host ? "-- Superior Scaling resolve build\n" : "-- ordinary build\n");
-    auto shader = gpu.Compile(argv[1], host);
+    if (variant > 0 && !hostBuild) break;
+    std::printf(variant == 2 ? "-- Superior Scaling packed resolve build\n"
+                : variant == 1 ? "-- Superior Scaling resolve build\n" : "-- ordinary build\n");
+    auto shader = gpu.Compile(argv[1], variant);
     ComPtr<ID3D11ComputeShader> before;
-    if (argc == 3) before = gpu.Compile(argv[2], host);
+    if (argc == 3) before = gpu.Compile(argv[2], variant);
 
     Frames fr;
     fr.model = {{ {0.02f, 0.03f, 0.05f, 1}, {0.55f, 0.35f, 0.28f, 1}, {0.5f, 0.45f, 0.4f, 1},

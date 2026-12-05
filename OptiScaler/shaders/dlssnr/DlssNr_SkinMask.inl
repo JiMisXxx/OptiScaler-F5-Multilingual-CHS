@@ -25,10 +25,10 @@ struct SkinMaskFrame
     ID3D12Resource* picture = nullptr;     // the frame as the resolve sees it (shader resource state)
     ID3D12Resource* motion = nullptr;      // the game's vectors (shader resource state), may be null
     unsigned int motionW = 0, motionH = 0, motionBaseX = 0, motionBaseY = 0;
+    const DlssNr::Spatial::Layout* packed = nullptr; // Compress screen edges: the model's picture is the packed one
     float mvScaleX = 1.0f, mvScaleY = 1.0f;
     bool passthrough = true;
     float whitePoint = 1.0f;
-    bool resolveTakes = true; // false: Superior's resolve, Compress screen edges
     bool modelRan = false;    // the model ran in this call
     unsigned long long evalBefore = 0;
     bool reset = false;
@@ -117,7 +117,6 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
     Facts facts;
     facts.source = f.source;
     facts.d3d12 = State::Instance().api != Vulkan;
-    facts.resolveTakes = f.resolveTakes;
     facts.tapRunning = tapRunning;
     facts.freshMap = tapRunning && f.modelRan && tap.evaluation > f.evalBefore;
     facts.gridFits = tapRunning && GridFits(tap.cols, tap.rows, f.modelW, f.modelH);
@@ -160,6 +159,8 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
                 c.MotionBaseY = f.motionBaseY;
                 c.MvToUvX = f.motionW != 0 ? f.mvScaleX / (float) f.motionW : 0.0f;
                 c.MvToUvY = f.motionH != 0 ? f.mvScaleY / (float) f.motionH : 0.0f;
+                if (f.packed != nullptr)
+                    SetWarp(c, pw::MakeShaderConstants(f.packed->warp));
 
                 ID3D12Resource* const out = g_nr.skinMask[next];
                 ID3D12Resource* const old = g_nr.skinMask[g_nr.skinMaskCurrent];

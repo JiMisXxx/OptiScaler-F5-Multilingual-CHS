@@ -5566,8 +5566,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 paint.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
                 paint.TransferStrength = passes[k].strength;
                 paint.SkinProtection = styles.facesOnly ? 1u : 0u; // the style passes read it as "faces only"
-                // Faces only reads the mask the call before made (this call's does not exist yet), when asked to
-                if (styles.facesOnly)
+                // Faces only reads the mask the call before made (this call's does not exist yet), when asked to. Not
+                // under Compress screen edges: the style passes work on the packed picture, the mask is a native one.
+                if (styles.facesOnly && !spatial)
                     if (ID3D12Resource* mask = SkinMaskForStyle(cfg.DlssNrSkinMaskSource.value_or_default()))
                     {
                         paint.SkinMaskModel = 1u;
@@ -6822,7 +6823,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 skin.mvScaleY = g_nr.guideMvScaleY;
                 skin.passthrough = !isHdrBuffer;
                 skin.whitePoint = resolveParams.WhitePoint;
-                skin.resolveTakes = !spatial;
+                if (spatial)
+                    skin.packed = &EdgeCompression::Layout();
                 skin.modelRan = !reused && !cached && effectivePasses > 0;
                 skin.evalBefore = skinEvalBefore;
                 skin.reset = superiorReset;

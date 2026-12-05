@@ -84,7 +84,6 @@ enum class Why : uint32_t
     ChosenColour,   // SkinMaskSource = colour
     TapOff,         // ModelSkinMask is off, or the tap has no reading (not warmed up, unknown model, small network)
     UnsupportedApi, // not Direct3D 12 (Vulkan, the Vulkan bridge, dxvk)
-    NotComposed,    // this resolve does not take the mask (Compress screen edges' packed resolve)
     RouteSkipped,   // this route never calls the mask pass (a cached frame of the edit cache)
     ControlsOff,    // the skin controls and the preview are off: no mask is made
     Stale,          // the model did not run this call and the last mask is too old
@@ -102,11 +101,10 @@ struct Decision
 struct Facts
 {
     uint32_t source = kAuto;
-    bool d3d12 = true;       // the model tap serves this API
-    bool tapRunning = false; // ModelTap::GetOutput has a reading
-    bool freshMap = false;   // the model ran in this call and the pass's counter moved
-    bool gridFits = false;   // the grid covers the model's picture
-    bool resolveTakes = true;
+    bool d3d12 = true;              // the model tap serves this API
+    bool tapRunning = false;        // ModelTap::GetOutput has a reading
+    bool freshMap = false;          // the model ran in this call and the pass's counter moved
+    bool gridFits = false;          // the grid covers the model's picture
     bool pass = true;               // the mask pass is available
     uint32_t heldAge = 0xFFFFFFFFu; // calls since the last produced mask (0xFFFFFFFF: none)
     bool heldSize = false;          // the held mask has the size this resolve needs
@@ -119,8 +117,6 @@ inline Decision Decide(const Facts& f)
         d.why = Why::ChosenColour;
     else if (!f.d3d12)
         d.why = Why::UnsupportedApi;
-    else if (!f.resolveTakes)
-        d.why = Why::NotComposed;
     else if (!f.tapRunning)
         d.why = Why::TapOff;
     else if (!f.pass)
@@ -149,8 +145,6 @@ inline const char* WhyText(Why why)
                "knows)";
     case Why::UnsupportedApi:
         return "colour (the model mask is Direct3D 12 only)";
-    case Why::NotComposed:
-        return "colour (not available with Compress screen edges)";
     case Why::RouteSkipped:
         return "colour (this route does not use the model mask)";
     case Why::ControlsOff:
@@ -192,6 +186,35 @@ struct alignas(256) Constants
     uint32_t HasMotion;
     uint32_t MotionW, MotionH, MotionBaseX, MotionBaseY; // the motion texture's valid region
     float MvToUvX, MvToUvY; // vector units -> uv displacement (previous = current + mv * this)
+    // Compress screen edges: the model ran on the packed picture, the mask is made on the native one. Options[1] = 1
+    // turns the mapping on (Options[0] is the smooth curve flag the warp code reads); the rest is the layout's own
+    // constants (SetWarp copies them, the names are the spatial shader's).
+    uint32_t Options[4];
+    float NativeWorkSize[4], BandCenter[4], SideNeg[4], SidePos[4], SideWorkNeg[4], SideWorkPos[4], SideEdgeSlope[4],
+        WorkScale[4];
 };
 static_assert(sizeof(Constants) == 256);
+
+// The packed layout's mapping (a pw::ShaderConstants, DlssNr::Spatial::MakeConstants(layout, ...).warp)
+template <class WarpConstants> inline void SetWarp(Constants& c, const WarpConstants& w)
+{
+    c.Options[0] = w.mode; // 3 = smooth curve, 2 = the other
+    c.Options[1] = 1u;
+    c.Options[2] = c.Options[3] = 0u;
+    const auto put = [](float (&out)[4], float a, float b, float x, float y)
+    {
+        out[0] = a;
+        out[1] = b;
+        out[2] = x;
+        out[3] = y;
+    };
+    put(c.NativeWorkSize, w.nativeWidth, w.nativeHeight, w.workWidth, w.workHeight);
+    put(c.BandCenter, w.bandCenterX, w.bandCenterY, w.workCenterX, w.workCenterY);
+    put(c.SideNeg, w.halfSpanNegX, w.halfSpanNegY, w.sideCenterNegX, w.sideCenterNegY);
+    put(c.SidePos, w.halfSpanPosX, w.halfSpanPosY, w.sideCenterPosX, w.sideCenterPosY);
+    put(c.SideWorkNeg, w.sideWorkNegX, w.sideWorkNegY, w.sideCompressionNegX, w.sideCompressionNegY);
+    put(c.SideWorkPos, w.sideWorkPosX, w.sideWorkPosY, w.sideCompressionPosX, w.sideCompressionPosY);
+    put(c.SideEdgeSlope, w.sideEdgeSlopeNegX, w.sideEdgeSlopeNegY, w.sideEdgeSlopePosX, w.sideEdgeSlopePosY);
+    put(c.WorkScale, w.workScaleX, w.workScaleY, 0.0f, 0.0f);
+}
 } // namespace DlssNrSkinMask

@@ -24,6 +24,18 @@ cbuffer Params : register(b0)
     uint gMotionBaseY;
     float gMvToUvX;
     float gMvToUvY;
+    // Compress screen edges: the token grid lies on the packed picture and the mask on the native one. gOptions.x = 0
+    // is the plain case (the grid covers the picture), else the PeripheralWarp mapping below (the names are the spatial
+    // shader's own, so dlssnr_spatial_warp.hlsli is the same code).
+    uint4  gOptions;
+    float4 gNativeWorkSize;
+    float4 gBandCenter;
+    float4 gSideNeg;
+    float4 gSidePos;
+    float4 gSideWorkNeg;
+    float4 gSideWorkPos;
+    float4 gSideEdgeSlope;
+    float4 gWorkScale;
 };
 
 Buffer<float>       gScores  : register(t0);
@@ -34,6 +46,24 @@ Texture2D<float4>   gGuide   : register(t4);
 RWTexture2D<float>  gMask    : register(u0);
 RWTexture2D<float4> gGuideOut : register(u1);
 SamplerState        gLinear  : register(s0);
+
+#include "dlssnr_spatial_warp.hlsli"
+
+// Native uv <-> the model's picture in pixels. gOptions.y = 1 when the model ran on the packed picture; the Pw mapping
+// takes pixels of the native frame (gNativeWorkSize.xy) and gives pixels of the packed one (gNativeWorkSize.zw).
+float2 ModelPixelOf(float2 nativeUv)
+{
+    if (gOptions.y == 0u)
+        return nativeUv * float2(gModelW, gModelH);
+    return PwPack(nativeUv * gNativeWorkSize.xy);
+}
+
+float2 NativeUvOf(float2 modelPixel)
+{
+    if (gOptions.y == 0u)
+        return modelPixel / float2(gModelW, gModelH);
+    return PwUnpack(modelPixel) / gNativeWorkSize.xy;
+}
 
 float3 Perceptual(float3 c)
 {
@@ -56,11 +86,12 @@ groupshared float3 gsSum[64];
 void TokenMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 {
     const uint lane = tid.y * 8 + tid.x;
-    const float2 lo = float2(gid.xy) * 16.0 / float2(gModelW, gModelH);
-    const float2 hi = min((float2(gid.xy) * 16.0 + 16.0) / float2(gModelW, gModelH), 1.0);
-    const bool inside = lo.x < 1.0 && lo.y < 1.0;
-    const float2 uv = lo + (hi - lo) * ((float2(tid.xy) + 0.5) / 8.0);
-    gsSum[lane] = inside ? Perceptual(gPicture.SampleLevel(gLinear, uv, 0).rgb) : float3(0, 0, 0);
+    // The token's 16 x 16 pixels of the model's picture, sampled on an 8 x 8 lattice, in the frame's own uv
+    const float2 lo = float2(gid.xy) * 16.0;
+    const float2 hi = min(lo + 16.0, float2(gModelW, gModelH));
+    const bool inside = lo.x < gModelW && lo.y < gModelH;
+    const float2 uv = NativeUvOf(lo + (hi - lo) * ((float2(tid.xy) + 0.5) / 8.0));
+    gsSum[lane] = inside ? Perceptual(gPicture.SampleLevel(gLinear, saturate(uv), 0).rgb) : float3(0, 0, 0);
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (uint step = 32; step > 0; step >>= 1)
     {
@@ -80,7 +111,7 @@ void UpMain(uint3 id : SV_DispatchThreadID)
 
     const float2 uv = (float2(id.xy) + 0.5) / float2(gWidth, gHeight);
     const float3 here = Perceptual(gPicture.SampleLevel(gLinear, uv, 0).rgb);
-    const float2 t = uv * float2(gModelW, gModelH) / 16.0 - 0.5;
+    const float2 t = ModelPixelOf(uv) / 16.0 - 0.5;
     const int2 t0 = (int2) floor(t);
     const float2 f = t - float2(t0);
 

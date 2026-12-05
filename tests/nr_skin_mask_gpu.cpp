@@ -6,6 +6,9 @@
 //     edge and its neighbour scores low, and on the floor next to the edge it is low,
 //   - temporal: a full old mask with zero motion is blended in by BlendHistory; an old mask moved off screen, no motion
 //     texture, a bad vector and "no history" all give the new mask alone; the old value is clamped,
+//   - Compress screen edges: the model's grid lies on the packed picture (64 x 40 of a 96 x 64 frame, a layout built like
+//     the renderer's), the mask on the native one; the GPU matches a CPU version that packs and unpacks with the
+//     layout's own maths, and a disc in the compressed periphery gets its mask where the picture has it,
 //   - with the debug layer on (when installed) the runtime reports no error or warning.
 //
 // Build (vcvars64, from the repo root):
@@ -28,6 +31,7 @@
 #include <vector>
 
 #include "../OptiScaler/shaders/dlssnr/DlssNr_SkinMask.h"
+#include "../external/peripheral_warp/SpatialWarp.h"
 #include "../OptiScaler/shaders/dlssnr/precompile/dlssnr_skinmask_tokens_Shader.h"
 #include "../OptiScaler/shaders/dlssnr/precompile/dlssnr_skinmask_up_Shader.h"
 
@@ -265,6 +269,69 @@ float CpuMask(const Picture& pic, const std::vector<Guide>& guide, const std::ve
     pic.Sample(u, v, c);
     Perceptual(c, whiteInv, here);
     const float tx = u * W / 16.0f - 0.5f, ty = v * H / 16.0f - 0.5f;
+    const int x0 = (int) std::floor(tx), y0 = (int) std::floor(ty);
+    const float fx = tx - x0, fy = ty - y0;
+    float sum = 0, weights = 0;
+    for (int k = 0; k < 4; ++k)
+    {
+        const int px = std::clamp(x0 + (k & 1), 0, (int) COLS - 1), py = std::clamp(y0 + (k >> 1), 0, (int) ROWS - 1);
+        const Guide& g = guide[(size_t) py * COLS + px];
+        const float bil = ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fy : 1 - fy);
+        const float d = std::sqrt((here[0] - g.rgb[0]) * (here[0] - g.rgb[0]) + (here[1] - g.rgb[1]) * (here[1] - g.rgb[1]) +
+                                  (here[2] - g.rgb[2]) * (here[2] - g.rgb[2]));
+        const float w = g.valid > 0 ? TokenWeight(bil, d) : 0.0f;
+        sum += w * scores[(size_t) py * COLS + px];
+        weights += w;
+    }
+    return weights > 1e-8f ? Ramp(sum / weights) : 0.0f;
+}
+
+// Compress screen edges: the packed picture is 64 x 40 for the 96 x 64 frame; the mapping is the layout's own
+pw::Layout MakeLayout()
+{
+    pw::Layout l;
+    l.x = pw::BuildAxis(W, 64, 64, 0.5f, 0.0f, 0.0f, 2u);
+    l.y = pw::BuildAxis(H, 40, 40, 0.5f, 0.0f, 0.0f, 2u);
+    return l;
+}
+
+std::vector<Guide> CpuGuideWarp(const Picture& pic, const pw::Layout& l, float modelW, float modelH)
+{
+    std::vector<Guide> g((size_t) COLS * ROWS);
+    for (UINT ty = 0; ty < ROWS; ++ty)
+        for (UINT tx = 0; tx < COLS; ++tx)
+        {
+            const float lox = tx * 16.0f, loy = ty * 16.0f;
+            const float hix = std::min(lox + 16.0f, modelW), hiy = std::min(loy + 16.0f, modelH);
+            const bool inside = lox < modelW && loy < modelH;
+            float sum[3] = {};
+            if (inside)
+                for (int j = 0; j < 8; ++j)
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        const float mx = lox + (hix - lox) * ((i + 0.5f) / 8), my = loy + (hiy - loy) * ((j + 0.5f) / 8);
+                        const float u = std::clamp(pw::Unpack(mx, l.x) / W, 0.0f, 1.0f);
+                        const float v = std::clamp(pw::Unpack(my, l.y) / H, 0.0f, 1.0f);
+                        float c[3], p[3];
+                        pic.Sample(u, v, c);
+                        Perceptual(c, 0.0f, p);
+                        for (int k = 0; k < 3; ++k) sum[k] += p[k];
+                    }
+            Guide& out = g[(size_t) ty * COLS + tx];
+            for (int k = 0; k < 3; ++k) out.rgb[k] = sum[k] / 64.0f;
+            out.valid = inside ? 1.0f : 0.0f;
+        }
+    return g;
+}
+
+float CpuMaskWarp(const Picture& pic, const pw::Layout& l, const std::vector<Guide>& guide, const std::vector<float>& scores,
+                  UINT x, UINT y)
+{
+    const float u = (x + 0.5f) / W, v = (y + 0.5f) / H;
+    float c[3], here[3];
+    pic.Sample(u, v, c);
+    Perceptual(c, 0.0f, here);
+    const float tx = pw::Pack(u * W, l.x) / 16.0f - 0.5f, ty = pw::Pack(v * H, l.y) / 16.0f - 0.5f;
     const int x0 = (int) std::floor(tx), y0 = (int) std::floor(ty);
     const float fx = tx - x0, fy = ty - y0;
     float sum = 0, weights = 0;
@@ -523,6 +590,74 @@ int main()
         bool finite = true;
         for (float v : r.mask) finite &= std::isfinite(v) && v >= 0.0f && v <= 1.0f;
         Check(finite, "a token score that is not a number leaves a mask of numbers in 0..1");
+    }
+
+    // 5. Compress screen edges. A warm disc in the compressed periphery (centre (84, 32), radius 11) of a 96 x 64 frame; the
+    // model's picture is the packed 80 x 48 one, its tokens score high where their packed pixels are the disc.
+    {
+        const pw::Layout layout = MakeLayout();
+        Picture disc;
+        disc.rgba.resize((size_t) W * H * 4);
+        for (UINT y = 0; y < H; ++y)
+            for (UINT x = 0; x < W; ++x)
+            {
+                const float dx = x + 0.5f - 84.0f, dy = y + 0.5f - 32.0f;
+                const bool face = dx * dx + dy * dy < 11.0f * 11.0f;
+                float* p = &disc.rgba[((size_t) y * W + x) * 4];
+                p[0] = face ? 0.85f : 0.20f; p[1] = face ? 0.60f : 0.30f; p[2] = face ? 0.50f : 0.45f; p[3] = 1.0f;
+            }
+        std::vector<float> packedScores((size_t) COLS * ROWS, 0.05f);
+        for (UINT ty = 0; ty < 3; ++ty)
+            for (UINT tx = 0; tx < 4; ++tx)
+            {
+                const float nx = pw::Unpack(tx * 16 + 8.0f, layout.x), ny = pw::Unpack(ty * 16 + 8.0f, layout.y);
+                const float dx = nx - 84.0f, dy = ny - 32.0f;
+                if (dx * dx + dy * dy < 14.0f * 14.0f)
+                    packedScores[(size_t) ty * COLS + tx] = 0.8f;
+            }
+        Constants c = base;
+        c.ModelW = 64.0f; c.ModelH = 40.0f;
+        SetWarp(c, pw::MakeShaderConstants(layout));
+        const Run run = RunGpu(g, disc.rgba, packedScores, nullptr, nullptr, c);
+
+        const auto guideW = CpuGuideWarp(disc, layout, 64.0f, 40.0f);
+        float wg = 0;
+        for (size_t i = 0; i < guideW.size(); ++i)
+        {
+            for (int k = 0; k < 3; ++k)
+                wg = std::max(wg, std::fabs(run.guide[i * 4 + k] - guideW[i].rgb[k]));
+            wg = std::max(wg, std::fabs(run.guide[i * 4 + 3] - guideW[i].valid));
+        }
+        Check(wg < 0.02f, "packed: token guide matches the CPU average (worst " + std::to_string(wg) + ")");
+        float wm = 0;
+        for (UINT y = 0; y < H; ++y)
+            for (UINT x = 0; x < W; ++x)
+                wm = std::max(wm, std::fabs(run.mask[(size_t) y * W + x] - CpuMaskWarp(disc, layout, guideW, packedScores, x, y)));
+        Check(wm < 0.05f, "packed: mask matches the CPU maths (worst " + std::to_string(wm) + ")");
+
+        int inHigh = 0, inTotal = 0, outLow = 0, outTotal = 0;
+        for (UINT y = 0; y < H; ++y)
+            for (UINT x = 0; x < W; ++x)
+            {
+                const float dx = x + 0.5f - 84.0f, dy = y + 0.5f - 32.0f, r2 = dx * dx + dy * dy;
+                const float m = run.mask[(size_t) y * W + x];
+                if (r2 < 9.0f * 9.0f) { ++inTotal; inHigh += m > 0.5f; }
+                if (r2 > 14.0f * 14.0f) { ++outTotal; outLow += m < 0.5f; }
+            }
+        Check(inHigh >= inTotal * 0.95, "packed: inside the disc in the periphery the mask is high (" + std::to_string(inHigh) + "/" + std::to_string(inTotal) + ")");
+        Check(outLow >= outTotal * 0.95, "packed: outside it the mask is low (" + std::to_string(outLow) + "/" + std::to_string(outTotal) + ")");
+
+        // on a flat picture only the scores speak: read as if the grid covered the frame (no mapping), the disc lands
+        // somewhere else
+        Picture flat;
+        flat.rgba.assign((size_t) W * H * 4, 0.5f);
+        Constants plain = base;
+        plain.ModelW = 64.0f; plain.ModelH = 40.0f;
+        const Run mapped = RunGpu(g, flat.rgba, packedScores, nullptr, nullptr, c);
+        const Run unmapped = RunGpu(g, flat.rgba, packedScores, nullptr, nullptr, plain);
+        int differs = 0;
+        for (size_t i = 0; i < mapped.mask.size(); ++i) differs += std::fabs(mapped.mask[i] - unmapped.mask[i]) > 0.3f;
+        Check(differs > 300, "packed: without the mapping the mask is somewhere else (" + std::to_string(differs) + " pixels)");
     }
 
     if (g.info)
