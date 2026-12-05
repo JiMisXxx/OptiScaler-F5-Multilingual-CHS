@@ -21,6 +21,7 @@
 // Passes: with several Neural Rendering passes in one frame (Pass2Preset / Pass3Preset) every pass is a feature of its
 // own with its own tensor address, so the address alternates A, B, A, B on the same model file. The glue names the pass
 // of every launch; the address, the slot check and the score buffer are kept per pass.
+#include <string>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -327,6 +328,7 @@ class Tracker
         bool off = false;
         int failures = 0;
         Reason lastFailure = R_BLOCKS;
+        int offCount = 0; // model files switched off (the failures and reason are the first one's)
         long long networksSkipped = 0;
     };
     Summary Snapshot() const
@@ -335,14 +337,48 @@ class Tracker
         for (const auto& m : mods_)
             if (m.disabled)
             {
+                if (!s.off)
+                {
+                    s.failures = m.failRun;
+                    s.lastFailure = m.lastFail;
+                }
                 s.off = true;
-                s.failures = m.failRun;
-                s.lastFailure = m.lastFail;
+                ++s.offCount;
             }
         s.networksSkipped = networksSkipped_;
         return s;
     }
     static const char* TextOf(Reason r) { return ReasonText(r); }
+    // The menu's one line. `reading`: a score buffer has been read; `any`: our own objects exist
+    static std::string StatusLine(const Summary& sum, bool reading, bool any)
+    {
+        char text[320];
+        if (sum.off)
+        {
+            std::snprintf(text, sizeof text,
+                          "off after %d failures in a row: %s (starts again when a model is created again or a shape "
+                          "is learned)",
+                          sum.failures, TextOf(sum.lastFailure));
+            std::string s = text;
+            if (sum.offCount > 1)
+                s += " (and " + std::to_string(sum.offCount - 1) + " more model file" + (sum.offCount > 2 ? "s" : "") +
+                     " off)";
+            return s;
+        }
+        if (reading)
+        {
+            if (sum.networksSkipped > 0)
+                std::snprintf(text, sizeof text,
+                              "reading (%lld evaluations of a network with no readout, the small one, passed over)",
+                              sum.networksSkipped);
+            else
+                std::snprintf(text, sizeof text, "reading");
+            return text;
+        }
+        if (sum.networksSkipped > 0)
+            return "no reading yet: the networks seen so far have no readout (small network skipped)";
+        return any ? "ready, not reading yet (see log)" : "waiting for the model";
+    }
     bool Learned(int mod) const
     {
         for (int i = 0; i < mods_[mod].shapeN; i++)
@@ -376,7 +412,7 @@ class Tracker
     {
         void* cl = nullptr;
         bool active = false, writerSeen = false, awaitFollower = false, acted = false, namesOverflow = false,
-             readAsked = false;
+             readAsked = false, failed = false;
         unsigned ordinal = 0, epoch = 0, writerParams = 0;
         int mod = 0, pass = 0, chained256 = -1, nameN = 0;
         unsigned long long hash = 0, writerPtr = 0, writerHash = 0, lastTick = 0;
@@ -430,6 +466,12 @@ class Tracker
     }
     void Say(const char* text);
     void Fail(int mod, Reason r, const char* detail = "");
+    // a failure of this very evaluation: its (right) follower must not clear the run it just counted
+    void FailE(Eval* e, int mod, Reason r, const char* detail = "")
+    {
+        e->failed = true;
+        Fail(mod, r, detail);
+    }
     void SwitchOff(int mod, Reason r);
     Eval* EvalFor(void* cl, bool start);
 
@@ -676,8 +718,9 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             else
                 Note(R_FOLLOWER);
         }
-        else if (e->acted || !e->readAsked)
-            m.failRun = 0; // a followed evaluation was right (and our read, if one was asked for, went through)
+        else if (!e->failed && (e->acted || !e->readAsked))
+            m.failRun = 0; // a followed evaluation was right, nothing failed in it (and our read, if one was asked for,
+                           // went through)
     }
     switch (fi.kind)
     {
@@ -700,7 +743,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             Shape* s = FindShape(m, e->writerHash, true);
             if (s)
                 s->good = -1;
-            Fail(mi, R_TWOWRITERS);
+            FailE(e, mi, R_TWOWRITERS);
             break;
         }
         e->writerSeen = true;
@@ -727,7 +770,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         }
         if (fi.elem != 1)
         {
-            Fail(mi, R_FP16);
+            FailE(e, mi, R_FP16);
             break;
         }
         char t[160];
@@ -735,7 +778,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         if (k.paramSize != 88 || !k.params || !host_->Copy(pb, k.params, 88))
         {
             std::snprintf(t, sizeof t, "%u bytes", k.paramSize);
-            Fail(mi, R_PARAMSIZE, t);
+            FailE(e, mi, R_PARAMSIZE, t);
             break;
         }
         e->writerParams = k.paramSize;
@@ -747,18 +790,18 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         std::snprintf(t, sizeof t, "%u x %u", cols, rows);
         if (rows < 8 || cols < 8 || rows > 512 || cols > 512 || (rows & 3) || (cols & 3))
         {
-            Fail(mi, R_GRID, t);
+            FailE(e, mi, R_GRID, t);
             break;
         }
         const unsigned ntok = rows * cols;
         if (ntok % 32 || ntok > (unsigned) kMaxTokens)
         {
-            Fail(mi, R_TOKENS, t);
+            FailE(e, mi, R_TOKENS, t);
             break;
         }
         if (!((k.gx == cols / 8 || k.gx == cols / 8 + 1) && (k.gy == rows / 8 || k.gy == rows / 8 + 1) && k.gz == 1))
         {
-            Fail(mi, R_GRIDLAUNCH, t);
+            FailE(e, mi, R_GRIDLAUNCH, t);
             break;
         }
         if (w != 1)
@@ -788,14 +831,14 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         if (ptr & 15)
         { // our kernel loads 8 bytes at a time: a misaligned address would be a device fault
             std::snprintf(t, sizeof t, "0x%llx", ptr);
-            Fail(mi, R_ALIGN, t);
+            FailE(e, mi, R_ALIGN, t);
             break;
         }
         const unsigned long long bytes = (unsigned long long) ntok * 256;
         if (!host_->InKnownRange(ptr, bytes))
         {
             std::snprintf(t, sizeof t, "0x%llx + %llu", ptr, bytes);
-            Fail(mi, R_RANGE, t);
+            FailE(e, mi, R_RANGE, t);
             break;
         }
         const int ps = e->pass;
@@ -810,6 +853,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             }
             if (m.lastPtr[ps] && ++m.ptrSwitches[ps] >= 3)
             {
+                e->failed = true;
                 SwitchOff(mi, R_SLOT);
                 break;
             }

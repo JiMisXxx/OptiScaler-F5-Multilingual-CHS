@@ -738,6 +738,43 @@ static void SkipsAndRearm()
         }
         Check(!r.t.Disabled(1), "four failures, one good evaluation, again and again: never five in a row");
     }
+    {   // a failure of a learned shape (misaligned address) is followed by a right follower every time: the right follower
+        // must not erase the failure it follows, so five in a row switch the reader off
+        Rig r;
+        for (int i = 0; i < 3; i++)
+            r.Play(big);
+        Shape bad = big;
+        bad.ptr += 8;
+        for (int i = 0; i < 6; i++)
+            r.Play(bad);
+        Check(r.t.Disabled(1) && r.t.Snapshot().lastFailure == R_ALIGN, "misaligned addresses on a learned shape switch the reader off");
+    }
+    {   // the same for an address outside every known buffer
+        Rig r;
+        for (int i = 0; i < 3; i++)
+            r.Play(big);
+        r.host.inRange = false;
+        for (int i = 0; i < 6; i++)
+            r.Play(big);
+        Check(r.t.Disabled(1) && r.t.Snapshot().lastFailure == R_RANGE, "addresses outside the known buffers switch the reader off");
+    }
+    {   // two model files off: the line names the first one and counts the rest
+        Rig r;
+        Shape a2 = big, b2 = big;
+        a2.mod = 1;
+        b2.mod = 2;
+        a2.paramSize = b2.paramSize = 72;
+        for (int i = 0; i < 6; i++)
+        {
+            r.Play(a2);
+            r.Play(b2);
+        }
+        const auto sum = r.t.Snapshot();
+        const std::string line = Tracker::StatusLine(sum, false, true);
+        Check(sum.offCount == 2 && line.find("(and 1 more model file off)") != std::string::npos,
+              "the status line counts the other model file that is off: " + line);
+        Check(Tracker::StatusLine(r.t.Snapshot(), false, true).find("off after ") == 0, "and still names the failures");
+    }
     {   // the reader that gave up starts again on a newly learned shape of a tested kernel set
         Rig r;
         Shape bad = big;

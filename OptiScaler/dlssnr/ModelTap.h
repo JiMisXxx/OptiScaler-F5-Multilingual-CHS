@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 // Model tap (D3D12): reads one tensor of NVIDIA's Neural Rendering model while it runs and keeps a skin score per
 // token.
 //
@@ -85,7 +87,7 @@ constexpr int kPasses = 3;
 bool GetOutput(Output& out, int pass = 0);
 
 // One line for the log / menu: what the tap is doing and why not
-const char* Status();
+std::string Status();
 
 #ifdef MODEL_TAP_TESTING
 // Seams for tests/model_tap_glue_gpu.cpp only (never compiled into the game)
