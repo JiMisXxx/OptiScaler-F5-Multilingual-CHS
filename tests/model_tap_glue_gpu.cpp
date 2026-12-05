@@ -466,10 +466,10 @@ static int LaunchWrapped(const NvLaunch* k, unsigned n)
         ModelTap::OnLaunch(g_nv, (ID3D12GraphicsCommandList*) cl, k, n);
     return rc;
 }
-static int RunEvaluation(Inst& in, const Shape& s, unsigned long long tensorVa, const void* feature = nullptr)
+static int RunEvaluation(Inst& in, const Shape& s, unsigned long long tensorVa, const void* feature = nullptr, int pass = -1)
 {
     if (feature)
-        ModelTap::OnBeginEvaluate(feature, cl);
+        ModelTap::OnBeginEvaluate(feature, cl, pass);
     int bad = 0;
     auto steps = Evaluation(s, tensorVa);
     for (size_t i = 0; i < steps.size(); i++)
@@ -1215,6 +1215,38 @@ static bool CaseMultipass()
     Check(!GetOutput(o2, 2), "a pass that never ran has no output");
     return true;
 }
+static bool Recreate()
+{ // the weights switch: the model is made again (new feature, new arena) again and again; the renderer's first pass is
+  // always pass 0 and its map must be fresh after every one of them, also the first
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape s;
+    Allow(s);
+    Warm(in, s);
+    int features[8] = {};
+    for (int cycle = 0; cycle < 6; cycle++)
+    {
+        Arena a = MakeArena();
+        auto t = RandomTensor(s.ntok(), 100 + cycle);
+        PutTensor(a, s.tensorOffset, t);
+        Output before;
+        const unsigned long long ev0 = GetOutput(before, 0) ? before.evaluation : 0;
+        for (int i = 0; i < 12; i++)
+        {
+            RunEvaluation(in, s, a.va + s.tensorOffset, &features[cycle], 0);
+            Flush();
+        }
+        unsigned long long e = 0;
+        const double m = CompareScores(0, t, s.ntok(), s.cols, s.rows, &e);
+        Check(m >= 0 && m < 1e-4 && e > ev0 + 4,
+              "cycle " + std::to_string(cycle) + ": pass 0 has a fresh, exact map after the model was made again (reads " +
+                  std::to_string(ev0) + " -> " + std::to_string(e) + ")");
+        Check(!LogHas("switched off"), "cycle " + std::to_string(cycle) + ": stays on");
+    }
+    return true;
+}
+static bool CaseRecreate() { return Recreate(); }
 static bool CaseSmallNetInTurn()
 { // the multipass game order: the lesser network's evaluations come between the main one's and are a plain skip
     Prepare();
@@ -1527,6 +1559,7 @@ static const Case kCases[] = {
     { "second_slot_in_one_pass", CaseSecondSlot },
     { "multipass_alternating", CaseMultipass },
     { "small_network_in_turn", CaseSmallNetInTurn },
+    { "recreate_cycles_pass_from_renderer", CaseRecreate },
     { "fault_in_the_tap", CaseFault },
     { "foreign_launches", CaseForeign },
     { "two_model_files", CaseTwoModels },

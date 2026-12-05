@@ -552,9 +552,15 @@ class Impl final : public Host
 
     // ---- passes ----
     // One pass is about to be recorded on `list`: the pass is the feature's place in the order the features appeared
-    void NoteBeginLocked(const void* feature, ID3D12GraphicsCommandList* list)
+    void NoteBeginLocked(const void* feature, ID3D12GraphicsCommandList* list, int pass)
     {
         LockGuard g(lock);
+        if (pass >= 0)
+        { // the renderer knows the pass: the first pass is always 0, whatever features the model had before
+            passList_ = list;
+            passIdx_ = pass < kPass ? pass : -1; // -1 = more passes than served
+            return;
+        }
         int idx = -1;
         for (int i = 0; i < passN_; i++)
             if (features_[i] == feature)
@@ -879,11 +885,12 @@ class Impl final : public Host
         Impl* self;
         const void* feature;
         ID3D12GraphicsCommandList* list;
+        int pass;
     };
     static void PassThunk(void* p)
     {
         PassCtx& c = *(PassCtx*) p;
-        c.self->NoteBeginLocked(c.feature, c.list);
+        c.self->NoteBeginLocked(c.feature, c.list, c.pass);
     }
     struct CaptureCtx
     {
@@ -1205,12 +1212,12 @@ void OnDestroyModule(void* module)
     s.Simple(&Impl::DestroyModThunk, &c);
 }
 
-void OnBeginEvaluate(const void* feature, ID3D12GraphicsCommandList* list)
+void OnBeginEvaluate(const void* feature, ID3D12GraphicsCommandList* list, int pass)
 {
     if (!list || !Enabled())
         return;
     Impl& s = Get();
-    Impl::PassCtx c = { &s, feature, list };
+    Impl::PassCtx c = { &s, feature, list, pass };
     s.Simple(&Impl::PassThunk, &c);
 }
 

@@ -337,13 +337,13 @@ void SetPrecision(unsigned precision){auto&s=S();std::lock_guard<std::recursive_
 void SetEnabled(bool on){SetPrecision(on?4u:0u);}
 bool IsActive(){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);return s.enabled&&s.active&&!s.restartRequired;}
 void BeginEvaluate(const void* feature, bool reset, unsigned every, unsigned everyPlain, long long slot,
-                   ID3D12GraphicsCommandList* cmd, bool profile, unsigned copySets)
+                   ID3D12GraphicsCommandList* cmd, bool profile, unsigned copySets, int pass)
 {
     auto& s = S();
     std::lock_guard<std::recursive_mutex> g(s.mutex);
     s.vit.Begin(feature, reset, every, slot, everyPlain, copySets);
     s.prof.Begin(cmd, profile);
-    ModelTap::OnBeginEvaluate(feature, cmd);
+    ModelTap::OnBeginEvaluate(feature, cmd, pass);
 }
 bool EndEvaluate(ID3D12GraphicsCommandList*cmd){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);s.prof.End(cmd);const bool wasOff=s.vit.Disabled();const bool wellFormed=s.vit.End();return (!wellFormed||s.vit.Disabled())&&!wasOff;}
 std::vector<std::string> TakeProfileReports(){auto&s=S();std::lock_guard<std::recursive_mutex>g(s.mutex);return s.prof.TakeReports();}

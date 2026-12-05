@@ -59,8 +59,10 @@ void OnCreateFunction(const NvApi& api, void* device, void* module, const char* 
 void OnDestroyFunction(void* function);
 void OnDestroyModule(void* module);
 
-// One Neural Rendering pass is about to be recorded on `list` (DlssNrNative::BeginEvaluate): `feature` names the pass
-void OnBeginEvaluate(const void* feature, ID3D12GraphicsCommandList* list);
+// One Neural Rendering pass is about to be recorded on `list` (DlssNrNative::BeginEvaluate): `feature` names the pass.
+// `pass` is the renderer's own index of the pass in the frame (0 = first); -1 = unknown, then the pass is the feature's
+// place in the order the features appeared (wrong after the model was made again: the new features come after the old)
+void OnBeginEvaluate(const void* feature, ID3D12GraphicsCommandList* list, int pass = -1);
 
 // A launch call went out (after the original call succeeded). `launches` points to `count`
 // NVAPI_CU_KERNEL_LAUNCH_PARAMS.
