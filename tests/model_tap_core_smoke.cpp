@@ -678,6 +678,85 @@ static void Scanner()
     Check(sc.Found() == 2, "a record with its last byte changed is not found");
 }
 
+// An evaluation of a network we do not read (the small network, or another pass's other preset) is a plain skip: it never
+// counts toward switching the reader off, and the reader that gave up starts again when a shape is learned
+static void SkipsAndRearm()
+{
+    Shape big, small;
+    small.chained = 2;
+    {   // small-network evaluations only: said once, counted, the reader stays on
+        Rig r;
+        for (int i = 0; i < 40; i++)
+            r.Play(small);
+        const auto sum = r.t.Snapshot();
+        Check(!r.t.Disabled(1) && !sum.off, "40 small-network evaluations never switch the reader off");
+        Check(sum.networksSkipped == 40, "each small-network evaluation is counted, " + std::to_string(sum.networksSkipped));
+        Check(r.host.Count("block count") == 1 && r.host.Count("switched off") == 0, "one line, no switch-off");
+    }
+    {   // the multipass order seen in a game: the small network comes before the main one's shape is learned, and in turn
+        Rig r;
+        for (int i = 0; i < 24; i++)
+        {
+            r.Play(small, (void*) 0x20);
+            r.Play(big, (void*) 0x10);
+        }
+        Check(!r.t.Disabled(1) && r.reads == 22, "main and small in turn: the main one is learned and read (" + std::to_string(r.reads) + ")");
+        Check(r.t.Snapshot().networksSkipped == 24, "and the small ones are counted");
+    }
+    {   // five small ones first (the case that switched the reader off in a game), then the main one
+        Rig r;
+        for (int i = 0; i < 7; i++)
+            r.Play(small, (void*) 0x20);
+        for (int i = 0; i < 6; i++)
+            r.Play(big);
+        Check(!r.t.Disabled(1) && r.reads == 4, "small ones first do not keep the main one from being read");
+    }
+    {   // a real failure still switches it off, and the summary says why
+        Rig r;
+        Shape bad = big;
+        bad.paramSize = 72;
+        for (int i = 0; i < 6; i++)
+            r.Play(bad);
+        const auto sum = r.t.Snapshot();
+        Check(r.t.Disabled(1) && sum.off && sum.failures >= 5 && sum.lastFailure == R_PARAMSIZE,
+              "real failures switch off and the summary names the last one");
+        // small ones in between do not rescue it nor add to it
+        const int before = sum.failures;
+        for (int i = 0; i < 3; i++)
+            r.Play(small);
+        Check(r.t.Snapshot().failures == before && r.t.Disabled(1), "skips change no failure count");
+    }
+    {   // a good evaluation breaks a run: failures are only counted in a row
+        Rig r;
+        Shape bad = big;
+        bad.paramSize = 72;
+        for (int i = 0; i < 20; i++)
+        {
+            for (int k = 0; k < 4; k++)
+                r.Play(bad);
+            r.Play(big);
+        }
+        Check(!r.t.Disabled(1), "four failures, one good evaluation, again and again: never five in a row");
+    }
+    {   // the reader that gave up starts again on a newly learned shape of a tested kernel set
+        Rig r;
+        Shape bad = big;
+        bad.paramSize = 72;
+        for (int i = 0; i < 2; i++)
+            r.Play(big);
+        for (int i = 0; i < 6; i++)
+            r.Play(bad);
+        Check(r.t.Disabled(1), "switched off by failures");
+        const int before = r.reads;
+        Shape other = big;
+        other.extra = 0; // the evaluation with the bottleneck reused: a shape of its own
+        for (int i = 0; i < 6; i++)
+            r.Play(other);
+        Check(!r.t.Disabled(1) && r.reads > before && r.host.Count("reader starts again") == 1,
+              "a shape learned afterwards starts it again, with one line");
+    }
+}
+
 int main()
 {
     ClearResets();
@@ -691,6 +770,7 @@ int main()
     RecordKey();
     Positives();
     Negatives();
+    SkipsAndRearm();
     if (fails)
     {
         std::printf("%d check(s) failed\n", fails);

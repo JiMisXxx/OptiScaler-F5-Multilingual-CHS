@@ -970,8 +970,30 @@ class Impl final : public Host
             for (int i = 0; i < kPass; i++)
                 reading |= o.state == 1 && o.evaluation[i] != 0;
         }
+        // The truth, not the last good moment: a reader that gave up is off whatever it read before
+        const auto sum = tracker_.Snapshot();
+        thread_local char text[256];
+        if (sum.off)
+        {
+            std::snprintf(text, sizeof text,
+                          "off after %d failures in a row: %s (starts again when a model is created "
+                          "again or a shape is learned)",
+                          sum.failures, Tracker::TextOf(sum.lastFailure));
+            return text;
+        }
         if (reading)
-            return "reading";
+        {
+            if (sum.networksSkipped > 0)
+                std::snprintf(text, sizeof text,
+                              "reading (%lld evaluations of a network with no readout, the small "
+                              "one, passed over)",
+                              sum.networksSkipped);
+            else
+                std::snprintf(text, sizeof text, "reading");
+            return text;
+        }
+        if (sum.networksSkipped > 0)
+            return "no reading yet: the networks seen so far have no readout (small network skipped)";
         return any ? "ready, not reading yet (see log)" : "waiting for the model";
     }
     bool AnyFunctions() const { return nFns_.load(std::memory_order_relaxed) != 0; }

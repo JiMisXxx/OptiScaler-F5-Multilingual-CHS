@@ -320,6 +320,29 @@ class Tracker
     void Note(Reason r, const char* detail = "");
     bool Disabled(int mod) const { return mods_[mod].disabled; }
     long long Reads() const { return reads_; }
+    // What the menu says: whether any model file's reader is switched off (and why), and how many evaluations of a
+    // network we have no readout for were passed over (the small network, or another pass's other network)
+    struct Summary
+    {
+        bool off = false;
+        int failures = 0;
+        Reason lastFailure = R_BLOCKS;
+        long long networksSkipped = 0;
+    };
+    Summary Snapshot() const
+    {
+        Summary s;
+        for (const auto& m : mods_)
+            if (m.disabled)
+            {
+                s.off = true;
+                s.failures = m.failRun;
+                s.lastFailure = m.lastFail;
+            }
+        s.networksSkipped = networksSkipped_;
+        return s;
+    }
+    static const char* TextOf(Reason r) { return ReasonText(r); }
     bool Learned(int mod) const
     {
         for (int i = 0; i < mods_[mod].shapeN; i++)
@@ -344,6 +367,7 @@ class Tracker
         Shape shape[16];
         int shapeN = 0, failRun = 0, ptrSwitches[kPasses] = {};
         bool disabled = false, noWeightsSaid = false, multipassSaid = false;
+        Reason lastFail = R_BLOCKS;
         unsigned passMask = 0;
         unsigned long long lastPtr[kPasses] = {}, switchWindow[kPasses] = {};
     };
@@ -351,7 +375,8 @@ class Tracker
     struct Eval
     {
         void* cl = nullptr;
-        bool active = false, writerSeen = false, awaitFollower = false, acted = false, namesOverflow = false;
+        bool active = false, writerSeen = false, awaitFollower = false, acted = false, namesOverflow = false,
+             readAsked = false;
         unsigned ordinal = 0, epoch = 0, writerParams = 0;
         int mod = 0, pass = 0, chained256 = -1, nameN = 0;
         unsigned long long hash = 0, writerPtr = 0, writerHash = 0, lastTick = 0;
@@ -414,7 +439,7 @@ class Tracker
     Mod mods_[kMaxMods];
     Eval eval_[8];
     unsigned shapeEpoch_ = 0;
-    long long reads_ = 0;
+    long long reads_ = 0, networksSkipped_ = 0;
     unsigned reasonLogged_ = 0;
     unsigned long long lastSet_ = 0, setSaid_[8] = {};
     int setSaidN_ = 0;
@@ -440,13 +465,14 @@ inline void Tracker::Fail(int mod, Reason r, const char* detail)
 {
     Note(r, detail);
     Mod& m = mods_[mod];
+    m.lastFail = r;
     if (++m.failRun >= failLimit_ && !m.disabled)
     {
         m.disabled = true;
         char line[512];
         std::snprintf(line, sizeof line,
-                      "reader switched off after %d failures in a row for model file %s (last: %s); it stays off until "
-                      "the model is created again",
+                      "reader switched off after %d failures in a row for model file %s (last: %s); it starts again "
+                      "when a model is created again or an evaluation shape is learned",
                       m.failRun, host_->ModId(mod), ReasonText(r));
         host_->Log(line);
     }
@@ -606,6 +632,12 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                     {
                         lastSet_ = s->setHash;
                         char line[320];
+                        if (m.disabled && SetAllowed(s->setHash))
+                        { // a shape of a known kernel set was learned after the reader gave up: it starts again
+                            m.disabled = false;
+                            m.failRun = 0;
+                            Say("reader starts again: an evaluation shape was learned");
+                        }
                         if (!SetAllowed(s->setHash))
                         { // learned, but never read: the barrier has not been tested with these kernels
                             s->good = -1;
@@ -644,8 +676,8 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             else
                 Note(R_FOLLOWER);
         }
-        else if (e->acted)
-            m.failRun = 0;
+        else if (e->acted || !e->readAsked)
+            m.failRun = 0; // a followed evaluation was right (and our read, if one was asked for, went through)
     }
     switch (fi.kind)
     {
@@ -735,7 +767,10 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         {
             std::snprintf(t, sizeof t, "%d blocks after the upsample, the readout expects %u", e->chained256,
                           stageBlocks_);
-            Fail(mi, R_BLOCKS, t);
+            // Not a failure: another network of the model (the small one, another pass's preset) has no readout, and
+            // its evaluations come between the ones we do read. Said once, counted, never counted toward switching off.
+            Note(R_BLOCKS, t);
+            ++networksSkipped_;
             break;
         }
         e->writerPtr = ptr;
@@ -781,6 +816,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             m.lastPtr[ps] = ptr;
         }
         act.read = true;
+        e->readAsked = true;
         act.mod = mi;
         act.pass = ps;
         act.src = ptr;

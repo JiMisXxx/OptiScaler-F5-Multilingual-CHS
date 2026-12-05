@@ -1215,6 +1215,44 @@ static bool CaseMultipass()
     Check(!GetOutput(o2, 2), "a pass that never ran has no output");
     return true;
 }
+static bool CaseSmallNetInTurn()
+{ // the multipass game order: the lesser network's evaluations come between the main one's and are a plain skip
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape big, lesser;
+    lesser.chained = 2;
+    Allow(big);
+    Arena a = MakeArena();
+    auto ten = RandomTensor(big.ntok(), 5);
+    PutTensor(a, big.tensorOffset, ten);
+    Warm(in, big);
+    Warm(in, lesser);
+    for (int i = 0; i < 16; i++)
+    {
+        RunEvaluation(in, lesser, a.va + big.tensorOffset);
+        Flush();
+        RunEvaluation(in, big, a.va + big.tensorOffset);
+        Flush();
+    }
+    const double m = CompareScores(0, ten, big.ntok(), big.cols, big.rows);
+    Check(m >= 0 && m < 1e-4, "the main network is read exactly while the lesser one is skipped");
+    Check(LogCount("block count") == 1 && !LogHas("switched off"), "one skip line, never switched off");
+    const std::string st = ModelTap::Status();
+    Check(st.find("reading") == 0 && st.find("passed over") != std::string::npos, "status says reading and the skipped count: " + st);
+    // real failures in a row (a wrong parameter size) switch it off, and the status says so
+    Shape bad = big;
+    bad.writerParams = 72;
+    Warm(in, bad);
+    for (int i = 0; i < 6; i++)
+    {
+        RunEvaluation(in, bad, a.va + big.tensorOffset);
+        Flush();
+    }
+    const std::string off = ModelTap::Status();
+    Check(LogHas("switched off after 5 failures") && off.find("off after") == 0, "real failures switch it off, the status names it: " + off);
+    return true;
+}
 static bool CaseFault()
 { // a fault inside the tap's own analysis: it switches itself off, the lock is handed back, and the process goes on
     Prepare();
@@ -1488,6 +1526,7 @@ static const Case kCases[] = {
     { "module_refused", CaseModuleRefused },
     { "second_slot_in_one_pass", CaseSecondSlot },
     { "multipass_alternating", CaseMultipass },
+    { "small_network_in_turn", CaseSmallNetInTurn },
     { "fault_in_the_tap", CaseFault },
     { "foreign_launches", CaseForeign },
     { "two_model_files", CaseTwoModels },
