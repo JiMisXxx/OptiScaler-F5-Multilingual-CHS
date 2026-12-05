@@ -95,6 +95,11 @@ cbuffer Params : register(b0)
     float gDepthFadeNearEnd;
     float gDepthFadeNearStrength;
     float gDepthFadeSkyStrength;
+#if !defined(VK_MODE)
+    // 1 = the skin controls read the model's mask (t6, DlssNr_SkinMask.h) instead of the colour test. Direct3D 12 only:
+    // the Vulkan build of this file is exactly what it was.
+    uint  gSkinMaskModel;
+#endif
 #endif
 };
 
@@ -354,6 +359,24 @@ SamplerState        gLinear   : register(s0);  // so the edit can be read at a d
 [[vk::binding(8, 0)]]
 #endif
 Texture2D<float4>   gDepth    : register(t5);
+#endif
+
+// The skin weight at a pixel of this dispatch: the model's mask when gSkinMaskModel is set (the mask is one value per
+// pixel of the resolve; an input style pass works at the model's size, so the mask is read at the same place of the
+// picture), else the colour test on `displayRgb`. The Vulkan build and Superior's host resolves keep the colour test.
+#if !defined(DLSSNR_SUPERIOR_HOST_RESOLVE) && !defined(VK_MODE)
+Texture2D<float>    gSkinMask : register(t6);
+float SkinWeightAt(uint2 pixel, float3 displayRgb)
+{
+    if (gSkinMaskModel == 0u)
+        return SkinColourWeight(displayRgb);
+    uint mw, mh;
+    gSkinMask.GetDimensions(mw, mh);
+    const float2 uv = (float2(pixel) + 0.5) / float2(max(gWidth, 1u), max(gHeight, 1u));
+    return saturate(gSkinMask.Load(int3(min((uint2) (uv * float2(mw, mh)), uint2(mw - 1u, mh - 1u)), 0)));
+}
+#else
+float SkinWeightAt(uint2 pixel, float3 displayRgb) { return SkinColourWeight(displayRgb); }
 #endif
 
 // Where the live exposure is read from. D3D12 binds it at t4. Vulkan has no such descriptor, so it
@@ -934,9 +957,9 @@ float3 ApplyReplaceGuard(float3 v, float3 nativeOriginal, float referenceLuma, f
 // The input styles' "faces only" weight of a stored proxy value: the skin-colour test on the colour as it would be
 // displayed, as the resolve's skin protection classifies the frame (a tone-mapped frame's stored values are that already;
 // a linear HDR frame's are decoded and sRGB-encoded first, so every proxy curve classifies alike).
-float StyleSkinWeight(float3 stored)
+float StyleSkinWeight(uint2 pixel, float3 stored)
 {
-    return SkinColourWeight(gPassthrough != 0 ? stored : LinearToSrgb(saturate(DecodeProxyToLinear(stored))));
+    return SkinWeightAt(pixel, gPassthrough != 0 ? stored : LinearToSrgb(saturate(DecodeProxyToLinear(stored))));
 }
 
 // Experimental input style ([DlssNr] InputStyle = 3), the smooth canvas: a cross bilateral filter over the
@@ -1071,7 +1094,7 @@ float4 SmoothCanvasPixel(uint2 pixel)
     float amount = saturate(gTransferStrength);
 
     if (gSkinProtection != 0)
-        amount *= StyleSkinWeight(storedCentre);
+        amount *= StyleSkinWeight(pixel, storedCentre);
 
     return float4(lerp(centre.rgb, smoothed, amount), centre.a);
 }
@@ -1564,7 +1587,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
 
         // Faces only (the style pass's SkinProtection): as much of the style as the pixel looks like skin
         if (gSkinProtection != 0)
-            hinted = lerp(c, hinted, StyleSkinWeight(c));
+            hinted = lerp(c, hinted, StyleSkinWeight(id.xy, c));
 
         gTarget[id.xy] = float4(saturate(hinted), centre.a);
         return;
@@ -1635,7 +1658,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
 
         // Faces only (the style pass's SkinProtection): as much of the style as the pixel looks like skin
         if (gSkinProtection != 0)
-            amount *= StyleSkinWeight(saturate(centre.rgb));
+            amount *= StyleSkinWeight(id.xy, saturate(centre.rgb));
 
         gTarget[id.xy] = float4(lerp(centre.rgb, painted, amount), centre.a);
         return;
@@ -2309,7 +2332,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         // Classify the untouched frame, never NR's recoloured output. Controls
         // attenuate the final edit, including replace mode and all model passes.
         float3 displayRgb = gPassthrough != 0 ? original : LinearToSrgb(saturate(original));
-        float mask = SkinColourWeight(displayRgb);
+        float mask = SkinWeightAt(id.xy, displayRgb);
         float detail = lerp(gEnvironmentDetail, gSkinDetail, mask);
         float colour = lerp(gEnvironmentColour, gSkinColour, mask);
         float baseY = dot(max(originalSample.rgb, 0.0), kLuma);

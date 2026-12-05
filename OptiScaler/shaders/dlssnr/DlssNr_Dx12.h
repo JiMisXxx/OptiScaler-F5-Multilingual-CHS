@@ -23,6 +23,8 @@
 #include "DlssNr_EditCacheConstants.h"
 #include "DlssNr_LutConstants.h"
 #include "DlssNr_Spatial.h"
+#include "DlssNr_SkinMask.h"
+#include <functional>
 
 #include <d3d12.h>
 #include <d3dx/d3dx12.h>
@@ -103,8 +105,11 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // The shader reads five inputs and writes two, and not every mode uses all of them. Unused slots
     // still need a view bound -- an unbound descriptor is not an empty read, it is a read from
     // nothing -- so a stand-in is written into whichever are spare.
-    static constexpr uint32_t kSrvCount = 6; // t5: read only by the detail reuse pass (its history distrust)
+    static constexpr uint32_t kSrvCount = 7; // t5: the detail reuse pass's history distrust, the resolve's depth fade;
+                                             // t6: the model's skin mask (resolve and input styles)
     static constexpr uint32_t kUavCount = 2;
+    // The edit cache's own inputs (t0-t5); the table's seventh slot gets its first as a stand-in
+    static constexpr uint32_t kEditCacheInputs = 6;
 
     uint32_t _numThreadsX = 8;
     uint32_t _numThreadsY = 8;
@@ -153,6 +158,25 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     bool _privateGuidesAttempted = false;
     bool PrivateGuidesReady(bool quantized);
     bool _spatialPipelineFailed = false;
+
+    // The model's skin mask (dlssnr_skinmask.hlsl, DlssNr_SkinMask.h, DlssNr_SkinMask.inl). Its own root signature
+    // (t0 the token scores as a buffer, t1 picture, t2 motion, t3 old mask, t4 token guide, u0 mask, u1 guide, b0) and
+    // a small ring of descriptor heaps, so the shared table is not involved. _skinMaskSrv is the mask the NEXT
+    // DispatchPass binds at t6 (SetSkinMask), then it is forgotten.
+    static constexpr uint32_t kSkinHeapCount = 48;
+    ID3D12RootSignature* _skinRootSignature = nullptr;
+    ID3D12PipelineState* _skinTokensPipeline = nullptr;
+    ID3D12PipelineState* _skinUpPipeline = nullptr;
+    bool _skinPipelineFailed = false;
+    FrameDescriptorHeap _skinHeaps[kSkinHeapCount];
+    ID3D12Resource* _skinConstantBuffers[kSkinHeapCount] = {};
+    uint32_t _skinHeapIndex = 0;
+    ID3D12Resource* _skinMaskSrv = nullptr;
+    bool SkinMaskPipelineReady();
+    bool DispatchSkinMaskKernel(ID3D12GraphicsCommandList* cmd, bool tokens, const DlssNrSkinMask::Constants& constants,
+                                ID3D12Resource* scores, ID3D12Resource* picture, ID3D12Resource* motion,
+                                ID3D12Resource* oldMask, ID3D12Resource* guide, ID3D12Resource* out,
+                                unsigned int groupsX, unsigned int groupsY);
 
     // The LUT pass (dlssnr_lut.hlsl, LUT-apply epic Story 2: dlssnr-lut-apply).
     // Its own root signature, PSO and small descriptor-heap ring -- not the shared table above -- because it
@@ -292,7 +316,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // inputs get In0 as a stand-in, a null OutSecond gets OutTarget. Dispatches Width x Height threads.
     bool EditCacheReady();
     bool DispatchEditCache(ID3D12GraphicsCommandList* InCmdList, const DlssNrEditCacheConstants& InConstants,
-                           unsigned int Width, unsigned int Height, ID3D12Resource* const (&In)[kSrvCount],
+                           unsigned int Width, unsigned int Height, ID3D12Resource* const (&In)[kEditCacheInputs],
                            ID3D12Resource* OutTarget, ID3D12Resource* OutSecond);
 
     // Compress screen edges (dlssnr_spatial.hlsl, DlssNr_Spatial.h). SpatialReady builds the pipelines on first use and
@@ -340,6 +364,16 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
                          unsigned int Width, unsigned int Height, uint32_t InputEncoding, bool ColourIsLinearHdr,
                          const DlssNrConstants& White, ID3D12Resource* ExposureTex,
                          const std::vector<DlssNr::ChainEntry>& Entries);
+    // The next DispatchPass binds `mask` (a texture in the shader-resource state) as the model's skin mask at t6; the
+    // caller sets DlssNrConstants::SkinMaskModel. Forgotten after that dispatch.
+    void SetSkinMask(ID3D12Resource* mask) { _skinMaskSrv = mask; }
+    // Builds the mask: scores (token buffer, cols x rows floats, any state the caller made readable) + picture -> the
+    // guide texture, then guide + scores + old mask -> `mask`. Resource states are the caller's (DlssNr_SkinMask.inl).
+    bool SkinMaskReady() { return SkinMaskPipelineReady(); }
+    bool DispatchSkinMask(ID3D12GraphicsCommandList* cmd, const DlssNrSkinMask::Constants& constants,
+                          ID3D12Resource* scores, ID3D12Resource* picture, ID3D12Resource* motion,
+                          ID3D12Resource* oldMask, ID3D12Resource* guide, ID3D12Resource* mask,
+                          const std::function<void()>& betweenKernels);
     // Frees the stack's parsed layers and texture (an emptied stack holds nothing).
     void ReleasePostLut();
     const DlssNr_LutChainState& PostLut() const { return _postLut; }

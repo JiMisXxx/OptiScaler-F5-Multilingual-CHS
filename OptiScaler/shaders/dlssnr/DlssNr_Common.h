@@ -360,6 +360,11 @@ struct alignas(256) DlssNrConstants
     // Resolve only: the depth fade (DlssNr_DepthFade.h), twelve scalars mirrored in the shader as gDepthFade*. All
     // zero -- what a zero-initialised struct holds -- is off. This is why the struct is two slots wide.
     DlssNrDepthFade::Block DepthFade;
+
+    // Resolve and the input styles (Direct3D 12): 1 = the skin controls read the model's mask bound at t6
+    // (DlssNr_SkinMask.h) instead of the colour test. 0 -- what a zero-initialised struct holds -- is the colour test.
+    // Trailing scalar, mirrored in the shader cbuffer (not in the Vulkan build).
+    uint32_t SkinMaskModel;
 };
 static_assert(sizeof(DlssNrConstants) == 512);
 

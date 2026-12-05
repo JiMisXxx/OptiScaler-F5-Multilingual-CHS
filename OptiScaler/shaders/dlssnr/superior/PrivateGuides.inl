@@ -14,10 +14,10 @@ bool DlssNr_Dx12::PrivateGuidesReady(bool quantized)
         _privateGuidesAttempted = true;
         D3D12_DESCRIPTOR_RANGE ranges[2] {};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        ranges[0].NumDescriptors = kSrvCount;
+        ranges[0].NumDescriptors = 6; // its own six inputs (the shared table grew a seventh)
         ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         ranges[1].NumDescriptors = 3;
-        ranges[1].OffsetInDescriptorsFromTableStart = kSrvCount;
+        ranges[1].OffsetInDescriptorsFromTableStart = 6;
         D3D12_ROOT_PARAMETER parameters[2] {};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameters[0].DescriptorTable = { 2, ranges };

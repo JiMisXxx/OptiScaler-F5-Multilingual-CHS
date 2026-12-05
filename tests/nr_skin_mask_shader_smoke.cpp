@@ -1,0 +1,257 @@
+// Headless shader test: Windows D3D11 WARP runs dlssnr.hlsl's real resolve for the model's skin mask (t6,
+// DlssNr_SkinMask.h). No game and no NVIDIA model: the answer, the frame and the mask are textures the test fills.
+//
+//   1. The model mask off (DlssNrConstants::SkinMaskModel = 0) is the colour test it always was: the mask texture is
+//      never read (two different garbage masks give the same bits), and with a second argument (a copy of
+//      dlssnr.hlsl from before this change, git show) the same bits as that shader, for Replace and Composed, SDR and
+//      HDR, skin controls on and off, the preview on and off.
+//   2. The model mask on: the preview paints the mask itself (white = skin); where the mask is 1 the environment
+//      controls change nothing and where it is 0 the skin controls change nothing; a mask in between blends.
+//   3. A mask of another size than the frame is read at the same place of the picture (the input styles' case).
+//
+// Build: cl /nologo /std:c++20 /EHsc /W3 tests\nr_skin_mask_shader_smoke.cpp /link d3d11.lib d3dcompiler.lib
+// Run:   nr_skin_mask_shader_smoke.exe OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl [<old dlssnr.hlsl>]
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "../OptiScaler/shaders/dlssnr/DlssNr_Common.h"
+using Microsoft::WRL::ComPtr;
+
+struct Pixel { float r, g, b, a; };
+constexpr int N = 6;
+using Row = std::array<Pixel, N>;
+
+static void check(HRESULT hr) { if (FAILED(hr)) throw std::runtime_error("D3D call failed"); }
+static int fails = 0;
+static void expect(bool ok, const std::string& label) { if (!ok) { std::printf("FAIL: %s\n", label.c_str()); ++fails; } }
+
+struct Gpu
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11Buffer> constants;
+    ComPtr<ID3D11SamplerState> sampler;
+
+    Gpu()
+    {
+        check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx));
+        D3D11_BUFFER_DESC buffer {};
+        buffer.ByteWidth = sizeof(DlssNrConstants);
+        buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        check(device->CreateBuffer(&buffer, nullptr, &constants));
+        D3D11_SAMPLER_DESC sampling {};
+        sampling.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sampling.AddressU = sampling.AddressV = sampling.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampling.MaxLOD = D3D11_FLOAT32_MAX;
+        check(device->CreateSamplerState(&sampling, &sampler));
+    }
+
+    ComPtr<ID3D11ComputeShader> Compile(const wchar_t* path)
+    {
+        ComPtr<ID3DBlob> code, errors;
+        const D3D_SHADER_MACRO noMeter[] = { { "DLSSNR_NO_PERCENTILE_METER", "1" }, { nullptr, nullptr } };
+        HRESULT hr = D3DCompileFromFile(path, noMeter, D3D_COMPILE_STANDARD_FILE_INCLUDE, "CSMain", "cs_5_0",
+                                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+        if (errors && FAILED(hr)) std::fprintf(stderr, "%s", (char*) errors->GetBufferPointer());
+        check(hr);
+        ComPtr<ID3D11ComputeShader> shader;
+        check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader));
+        return shader;
+    }
+
+    ComPtr<ID3D11Texture2D> Tex(DXGI_FORMAT format, int w, int h, const void* data, UINT pitch, bool uav)
+    {
+        D3D11_TEXTURE2D_DESC desc {};
+        desc.Width = w; desc.Height = h; desc.MipLevels = 1; desc.ArraySize = 1;
+        desc.Format = format; desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0);
+        D3D11_SUBRESOURCE_DATA init { data, pitch, 0 };
+        ComPtr<ID3D11Texture2D> t;
+        check(device->CreateTexture2D(&desc, data ? &init : nullptr, &t));
+        return t;
+    }
+
+    Row Read(ID3D11Texture2D* texture)
+    {
+        D3D11_TEXTURE2D_DESC desc {};
+        texture->GetDesc(&desc);
+        desc.BindFlags = 0; desc.Usage = D3D11_USAGE_STAGING; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        check(device->CreateTexture2D(&desc, nullptr, &staging));
+        ctx->CopyResource(staging.Get(), texture);
+        D3D11_MAPPED_SUBRESOURCE mapped {};
+        check(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+        Row row {};
+        std::memcpy(row.data(), mapped.pData, sizeof(Row));
+        ctx->Unmap(staging.Get(), 0);
+        return row;
+    }
+};
+
+struct Frames { Row proxy, model, original; };
+
+static DlssNrConstants Constants(uint32_t passthrough, uint32_t curve, bool skin, bool preview, float sd, float sc,
+                                 float ed, float ec, uint32_t modelMask)
+{
+    DlssNrConstants k {};
+    k.Mode = DlssNrMode_Resolve;
+    k.Width = N; k.Height = 1;
+    k.WhitePoint = 1.0f;
+    k.TransferStrength = 1.0f; k.ColourStrength = 1.0f;
+    k.MaxRatio = 8.0f;
+    k.Passthrough = passthrough;
+    k.ApplyModel = 1;
+    k.ReversibleMode = curve;
+    k.DebugScale = 1.0f;
+    k.ModelWorkScale = 1.0f;
+    k.PassFeedback = 1.0f;
+    k.SkinProtection = skin ? 1u : 0u;
+    k.ShowSkinMask = preview ? 1u : 0u;
+    k.SkinDetail = sd; k.SkinColour = sc; k.EnvironmentDetail = ed; k.EnvironmentColour = ec;
+    k.SkinMaskModel = modelMask;
+    return k;
+}
+
+static Row Resolve(Gpu& gpu, ID3D11ComputeShader* shader, const Frames& fr, const DlssNrConstants& k,
+                   const std::vector<float>& mask, int maskW)
+{
+    auto p = gpu.Tex(DXGI_FORMAT_R32G32B32A32_FLOAT, N, 1, fr.proxy.data(), sizeof(Row), false);
+    auto m = gpu.Tex(DXGI_FORMAT_R32G32B32A32_FLOAT, N, 1, fr.model.data(), sizeof(Row), false);
+    auto o = gpu.Tex(DXGI_FORMAT_R32G32B32A32_FLOAT, N, 1, fr.original.data(), sizeof(Row), false);
+    auto target = gpu.Tex(DXGI_FORMAT_R32G32B32A32_FLOAT, N, 1, nullptr, 0, true);
+    auto spare = gpu.Tex(DXGI_FORMAT_R32G32B32A32_FLOAT, N, 1, nullptr, 0, true);
+    auto mk = gpu.Tex(DXGI_FORMAT_R32_FLOAT, maskW, 1, mask.data(), maskW * 4, false);
+    ComPtr<ID3D11ShaderResourceView> s0, s1, s2, sm;
+    check(gpu.device->CreateShaderResourceView(p.Get(), nullptr, &s0));
+    check(gpu.device->CreateShaderResourceView(m.Get(), nullptr, &s1));
+    check(gpu.device->CreateShaderResourceView(o.Get(), nullptr, &s2));
+    check(gpu.device->CreateShaderResourceView(mk.Get(), nullptr, &sm));
+    ComPtr<ID3D11UnorderedAccessView> v0, v1;
+    check(gpu.device->CreateUnorderedAccessView(target.Get(), nullptr, &v0));
+    check(gpu.device->CreateUnorderedAccessView(spare.Get(), nullptr, &v1));
+    ID3D11ShaderResourceView* srvs[] = { s0.Get(), s1.Get(), s2.Get(), s0.Get(), s0.Get(), s0.Get(), sm.Get() };
+    ID3D11UnorderedAccessView* uavs[] = { v0.Get(), v1.Get() };
+    gpu.ctx->UpdateSubresource(gpu.constants.Get(), 0, nullptr, &k, 0, 0);
+    gpu.ctx->CSSetShader(shader, nullptr, 0);
+    gpu.ctx->CSSetShaderResources(0, 7, srvs);
+    gpu.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    gpu.ctx->CSSetConstantBuffers(0, 1, gpu.constants.GetAddressOf());
+    gpu.ctx->CSSetSamplers(0, 1, gpu.sampler.GetAddressOf());
+    gpu.ctx->Dispatch(1, 1, 1);
+    ID3D11ShaderResourceView* noSrvs[7] = {};
+    ID3D11UnorderedAccessView* noUavs[2] = {};
+    gpu.ctx->CSSetShaderResources(0, 7, noSrvs);
+    gpu.ctx->CSSetUnorderedAccessViews(0, 2, noUavs, nullptr);
+    return gpu.Read(target.Get());
+}
+
+static bool SameBits(const Row& a, const Row& b) { return std::memcmp(a.data(), b.data(), sizeof(Row)) == 0; }
+
+int wmain(int argc, wchar_t** argv) try
+{
+    if (argc < 2 || argc > 3) throw std::runtime_error("Pass <dlssnr.hlsl> [<dlssnr.hlsl from before the model mask>]");
+    static_assert(sizeof(DlssNrConstants) == 512);
+    Gpu gpu;
+    auto shader = gpu.Compile(argv[1]);
+    ComPtr<ID3D11ComputeShader> before;
+    if (argc == 3) before = gpu.Compile(argv[2]);
+
+    Frames fr;
+    fr.model = {{ {0.02f, 0.03f, 0.05f, 1}, {0.55f, 0.35f, 0.28f, 1}, {0.5f, 0.45f, 0.4f, 1},
+                  {0.9f, 0.85f, 0.8f, 1}, {0.8f, 0.3f, 0.1f, 1}, {0.7f, 0.5f, 0.4f, 1} }};
+    fr.proxy = {{ {0.03f, 0.03f, 0.04f, 1}, {0.5f, 0.32f, 0.25f, 1}, {0.45f, 0.45f, 0.45f, 1},
+                  {0.85f, 0.85f, 0.85f, 1}, {0.7f, 0.35f, 0.15f, 1}, {0.65f, 0.45f, 0.35f, 1} }};
+    fr.original = {{ {0.05f, 0.04f, 0.04f, 1}, {0.6f, 0.42f, 0.33f, 1}, {1.5f, 1.2f, 0.9f, 1},
+                     {3.0f, 2.5f, 2.0f, 1}, {2.0f, 0.5f, 0.2f, 1}, {0.75f, 0.52f, 0.42f, 1} }};
+    const std::vector<float> garbageA(N, 0.0f), garbageB(N, 1.0f);
+
+    // 1. Model mask off: the colour test it always was
+    struct Config { uint32_t passthrough, curve; bool skin, preview; const char* what; };
+    const Config configs[] = {
+        { 1, 2, false, false, "SDR Replace" },
+        { 1, 1, true, false, "SDR Composed with skin controls" },
+        { 0, 1, true, false, "HDR Composed with skin controls" },
+        { 0, 2, true, false, "HDR Replace with skin controls" },
+        { 1, 1, true, true, "mask preview" },
+    };
+    for (const auto& c : configs)
+    {
+        const DlssNrConstants k = Constants(c.passthrough, c.curve, c.skin, c.preview, 0.9f, 0.3f, 0.2f, 0.7f, 0);
+        const Row now = Resolve(gpu, shader.Get(), fr, k, garbageA, N);
+        expect(SameBits(now, Resolve(gpu, shader.Get(), fr, k, garbageB, N)), std::string("mask read while off: ") + c.what);
+        if (before)
+            expect(SameBits(now, Resolve(gpu, before.Get(), fr, k, garbageA, N)),
+                   std::string("differs from the resolve before the model mask: ") + c.what);
+    }
+
+    // 2. Model mask on
+    const std::vector<float> mask { 0.0f, 1.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+    {
+        const DlssNrConstants k = Constants(1, 1, true, true, 0.9f, 0.3f, 0.2f, 0.7f, 1);
+        const Row preview = Resolve(gpu, shader.Get(), fr, k, mask, N);
+        for (int i = 0; i < N; ++i)
+            expect(std::fabs(preview[i].r - mask[i]) < 1e-5f && std::fabs(preview[i].g - mask[i]) < 1e-5f,
+                   "preview paints the mask at pixel " + std::to_string(i));
+    }
+    for (uint32_t curve : { 1u, 2u })
+    {
+        const std::vector<float> ones(N, 1.0f), zeros(N, 0.0f);
+        const Row skinA = Resolve(gpu, shader.Get(), fr, Constants(1, curve, true, false, 0.9f, 0.3f, 0.2f, 0.7f, 1), ones, N);
+        const Row skinB = Resolve(gpu, shader.Get(), fr, Constants(1, curve, true, false, 0.9f, 0.3f, 0.6f, 0.1f, 1), ones, N);
+        expect(SameBits(skinA, skinB), "mask 1: the environment controls change nothing");
+        const Row envA = Resolve(gpu, shader.Get(), fr, Constants(1, curve, true, false, 0.9f, 0.3f, 0.2f, 0.7f, 1), zeros, N);
+        const Row envB = Resolve(gpu, shader.Get(), fr, Constants(1, curve, true, false, 0.1f, 0.8f, 0.2f, 0.7f, 1), zeros, N);
+        expect(SameBits(envA, envB), "mask 0: the skin controls change nothing");
+        // Full-strength controls both ways: the same picture as skin protection off
+        const Row open = Resolve(gpu, shader.Get(), fr, Constants(1, curve, false, false, 1, 1, 1, 1, 0), zeros, N);
+        const Row openMask = Resolve(gpu, shader.Get(), fr, Constants(1, curve, true, false, 1, 1, 1, 1, 1), mask, N);
+        bool close = true;
+        for (int i = 0; i < N; ++i)
+            close &= std::fabs(open[i].r - openMask[i].r) < 1e-4f && std::fabs(open[i].g - openMask[i].g) < 1e-4f &&
+                     std::fabs(open[i].b - openMask[i].b) < 1e-4f;
+        expect(close, "all controls at 1: the mask changes nothing");
+    }
+    {
+        // Between: skin 1 / environment 0 at mask 0.5 is half way between the two extremes
+        const std::vector<float> half(N, 0.5f), ones(N, 1.0f), zeros(N, 0.0f);
+        const auto run = [&](const std::vector<float>& m)
+        { return Resolve(gpu, shader.Get(), fr, Constants(1, 1, true, false, 1.0f, 1.0f, 0.0f, 0.0f, 1), m, N); };
+        const Row a = run(ones), b = run(zeros), h = run(half);
+        bool between = true;
+        for (int i = 0; i < N; ++i)
+        {
+            const float lo = std::min(a[i].g, b[i].g) - 1e-4f, hi = std::max(a[i].g, b[i].g) + 1e-4f;
+            between &= h[i].g >= lo && h[i].g <= hi;
+        }
+        expect(between, "mask 0.5 lands between the skin and environment results");
+    }
+
+    // 3. A mask of another size is read at the same place of the picture: N/2 wide, value ramps left to right
+    {
+        const std::vector<float> coarse { 0.0f, 0.5f, 1.0f };
+        const Row preview = Resolve(gpu, shader.Get(), fr, Constants(1, 1, true, true, 1, 1, 1, 1, 1), coarse, 3);
+        const float want[N] = { 0.0f, 0.0f, 0.5f, 0.5f, 1.0f, 1.0f };
+        bool ok = true;
+        for (int i = 0; i < N; ++i)
+            ok &= std::fabs(preview[i].r - want[i]) < 1e-5f;
+        expect(ok, "a coarser mask is read at the same place of the picture");
+    }
+
+    std::printf(fails ? "nr_skin_mask_shader_smoke: %d FAILED\n" : "nr_skin_mask_shader_smoke: all passed\n", fails);
+    return fails ? 1 : 0;
+}
+catch (const std::exception& e)
+{
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 2;
+}

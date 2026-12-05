@@ -99,6 +99,10 @@
 #include "superior/precompile/host_uniform_joint_minified_guides_quantized_Shader.h"
 #include "precompile/dlssnr_exposure_adapt_Shader.h"
 #include "precompile/dlssnr_lut_Shader.h"
+#include "precompile/dlssnr_skinmask_tokens_Shader.h"
+#include "precompile/dlssnr_skinmask_up_Shader.h"
+#include "DlssNr_SkinMask.h"
+#include <dlssnr/ModelTap.h>
 #include "../output_scaling/OS_Dx12.h"
 #include "../sgsr1/SGSR1_Dx12.h"
 
@@ -353,6 +357,17 @@ struct NrState
 
     // The frame shrunk for the model, when it is working below full resolution.
     ID3D12Resource* colorSmall = nullptr;
+
+    // The model's skin mask (DlssNr_SkinMask.h, DlssNr_SkinMask.inl): the latest mask and the one before it (its
+    // history), both R32_FLOAT at the resolve's size and at rest as shader resources; the token guide the upsample
+    // reads. One set per view, like every other texture here. skinMaskAge counts the Neural Rendering calls since the
+    // latest mask was made (0 = none yet).
+    ID3D12Resource* skinMask[2] = {};
+    D3D12_RESOURCE_STATES skinMaskState[2] = {};
+    int skinMaskCurrent = 0;
+    unsigned int skinMaskAge = 0;
+    ID3D12Resource* skinTokens = nullptr;
+    D3D12_RESOURCE_STATES skinTokensState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
     // Supersampling (working scale > 1): the Output Scaling upsampler used to enlarge the proxy to the
     // model's larger-than-native working size with a real filter instead of the box minifier. Created
@@ -2561,6 +2576,12 @@ void SwapView(ViewState& v)
     NR_VIEW_SWAP(activeColorSpare);
     NR_VIEW_SWAP(lutScratchSpare);
     NR_VIEW_SWAP(colorSmall);
+    NR_VIEW_SWAP(skinMask);
+    NR_VIEW_SWAP(skinMaskState);
+    NR_VIEW_SWAP(skinMaskCurrent);
+    NR_VIEW_SWAP(skinMaskAge);
+    NR_VIEW_SWAP(skinTokens);
+    NR_VIEW_SWAP(skinTokensState);
     NR_VIEW_SWAP(superUp);
     NR_VIEW_SWAP(outputNative);
     NR_VIEW_SWAP(superDown);
@@ -2661,10 +2682,11 @@ void ParkLoadedView()
         ParkNrFeature(g_nr.passFeature[i]);
 
     for (ID3D12Resource** r :
-         { &g_nr.output, &g_nr.passScratch, &g_nr.passClampScratch, &g_nr.passClampScratch2, &g_nr.colorCopy,
-           &g_nr.hdrCopy, &g_nr.colorSmall, &g_nr.outputNative, &g_nr.activeColor, &g_nr.lutScratch, &g_nr.styled,
-           &g_nr.styledB, &g_nr.heldColor, &g_nr.depthClone, &g_nr.motionClone, &g_nr.depthConstant, &g_nr.hdrCopySpare,
-           &g_nr.activeColorSpare, &g_nr.lutScratchSpare })
+         { &g_nr.output,        &g_nr.passScratch,  &g_nr.passClampScratch, &g_nr.passClampScratch2, &g_nr.colorCopy,
+           &g_nr.hdrCopy,       &g_nr.colorSmall,   &g_nr.outputNative,     &g_nr.activeColor,       &g_nr.lutScratch,
+           &g_nr.styled,        &g_nr.styledB,      &g_nr.heldColor,        &g_nr.depthClone,        &g_nr.motionClone,
+           &g_nr.depthConstant, &g_nr.hdrCopySpare, &g_nr.activeColorSpare, &g_nr.lutScratchSpare,   &g_nr.skinMask[0],
+           &g_nr.skinMask[1],   &g_nr.skinTokens })
         ParkNrResource(*r);
 
     // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
@@ -2888,7 +2910,9 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
         InMotion != nullptr ? InMotion : InSource,
         InPrevEdit != nullptr ? InPrevEdit : InSource,
         InLow != nullptr ? InLow : InSource,
+        _skinMaskSrv != nullptr ? _skinMaskSrv : InSource,
     };
+    _skinMaskSrv = nullptr; // for this dispatch only (SetSkinMask)
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
         CreateShaderResourceView(_device, srvs[i], currentHeap.GetSrvCPU(i));
@@ -2935,6 +2959,7 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
 
 #include "superior/Shader.inl"
 #include "superior/PrivateGuides.inl"
+#include "DlssNr_SkinMask.inl"
 
 DlssNr_Dx12::~DlssNr_Dx12()
 {
@@ -2993,6 +3018,19 @@ DlssNr_Dx12::~DlssNr_Dx12()
             buffer = nullptr;
         }
     }
+
+    if (_skinTokensPipeline)
+        _skinTokensPipeline->Release();
+    if (_skinUpPipeline)
+        _skinUpPipeline->Release();
+    if (_skinRootSignature)
+        _skinRootSignature->Release();
+    for (auto& buffer : _skinConstantBuffers)
+        if (buffer != nullptr)
+        {
+            buffer->Release();
+            buffer = nullptr;
+        }
 
     if (_lutPipelineState)
         _lutPipelineState->Release();
@@ -3340,7 +3378,9 @@ bool DlssNr_Dx12::DispatchDetailStats(ID3D12GraphicsCommandList* InCmdList, cons
 
     FrameDescriptorHeap& currentHeap = _frameHeaps[slot];
 
-    ID3D12Resource* const srvs[kSrvCount] = { InOutput, InPrevOutput, InInput, InPrevInput, InProxy, InOutput };
+    ID3D12Resource* const srvs[kSrvCount] = {
+        InOutput, InPrevOutput, InInput, InPrevInput, InProxy, InOutput, InOutput
+    };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
         CreateShaderResourceView(_device, srvs[i], currentHeap.GetSrvCPU(i));
@@ -3477,6 +3517,7 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
         In3 != nullptr ? In3 : In0,
         In4 != nullptr ? In4 : In0,
         InHistoryDistrust != nullptr ? InHistoryDistrust : In0,
+        In0,
     };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
@@ -3521,8 +3562,9 @@ bool DlssNr_Dx12::EditCacheReady()
 }
 
 bool DlssNr_Dx12::DispatchEditCache(ID3D12GraphicsCommandList* InCmdList, const DlssNrEditCacheConstants& InConstants,
-                                    unsigned int Width, unsigned int Height, ID3D12Resource* const (&In)[kSrvCount],
-                                    ID3D12Resource* OutTarget, ID3D12Resource* OutSecond)
+                                    unsigned int Width, unsigned int Height,
+                                    ID3D12Resource* const (&In)[kEditCacheInputs], ID3D12Resource* OutTarget,
+                                    ID3D12Resource* OutSecond)
 {
     if (!EditCacheReady() || InCmdList == nullptr || _device == nullptr || In[0] == nullptr || OutTarget == nullptr ||
         Width == 0 || Height == 0)
@@ -3534,7 +3576,8 @@ bool DlssNr_Dx12::DispatchEditCache(ID3D12GraphicsCommandList* InCmdList, const 
     FrameDescriptorHeap& currentHeap = _frameHeaps[slot];
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
-        CreateShaderResourceView(_device, In[i] != nullptr ? In[i] : In[0], currentHeap.GetSrvCPU(i));
+        CreateShaderResourceView(_device, i < kEditCacheInputs && In[i] != nullptr ? In[i] : In[0],
+                                 currentHeap.GetSrvCPU(i));
 
     ID3D12Resource* const uavs[kUavCount] = { OutTarget, OutSecond != nullptr ? OutSecond : OutTarget };
 
@@ -3650,12 +3693,7 @@ bool DlssNr_Dx12::DispatchSpatial(ID3D12GraphicsCommandList* InCmdList, const Dl
 
     // The shader reads t0..t2 only. The rest of the table gets t0 as a stand-in so no descriptor in it is unbound.
     ID3D12Resource* const srvs[kSrvCount] = {
-        first,
-        In1 != nullptr ? In1 : first,
-        In2 != nullptr ? In2 : first,
-        first,
-        first,
-        first,
+        first, In1 != nullptr ? In1 : first, In2 != nullptr ? In2 : first, first, first, first, first,
     };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
@@ -3779,6 +3817,7 @@ bool DlssNr_Dx12::DispatchResidualPass(ID3D12GraphicsCommandList* InCmdList,
         InModel != nullptr ? InModel : InSource,
         InOriginal != nullptr ? InOriginal : InSource,
         InMotion != nullptr ? InMotion : InSource,
+        InSource,
         InSource,
         InSource,
     };
@@ -5527,6 +5566,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 paint.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
                 paint.TransferStrength = passes[k].strength;
                 paint.SkinProtection = styles.facesOnly ? 1u : 0u; // the style passes read it as "faces only"
+                // Faces only reads the mask the call before made (this call's does not exist yet), when asked to
+                if (styles.facesOnly)
+                    if (ID3D12Resource* mask = SkinMaskForStyle(cfg.DlssNrSkinMaskSource.value_or_default()))
+                    {
+                        paint.SkinMaskModel = 1u;
+                        SetSkinMask(mask);
+                    }
 
                 // The smooth canvas in its tiled build where there is one (the same picture, about 3x faster)
                 ID3D12PipelineState* pipeline =
@@ -6144,6 +6190,15 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     // The model's own time: the passes alone, so the detail reuse work above counts as surrounding work (and a reused
     // frame's model time is about zero).
+    // The model tap's counter before the model runs: a skin map is fresh when it moved (DlssNr_SkinMask.inl)
+    unsigned long long skinEvalBefore = 0;
+    if (ModelTap::Enabled())
+    {
+        ModelTap::Output tapNow {};
+        if (ModelTap::GetOutput(tapNow, 0))
+            skinEvalBefore = tapNow.evaluation;
+    }
+
     GpuMarkers::Mark(cmdList, L"NR: model passes begin");
     if (g_ngxTime != nullptr)
         g_ngxTime->Start(cmdList);
@@ -6805,6 +6860,39 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
         else
         {
+            // The skin controls' mask (t6): the model's, when [DlssNr] SkinMaskSource has one for this frame, else none
+            // and the shader runs its colour test as it always did. Made before the resolve on this list.
+            if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default())
+            {
+                SkinMaskFrame skin;
+                skin.pass = this;
+                skin.cmd = cmdList;
+                skin.device = device;
+                skin.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
+                skin.width = width;
+                skin.height = height;
+                skin.modelW = modelWidth;
+                skin.modelH = modelHeight;
+                skin.picture = resolveOriginal;
+                skin.motion = motionIn;
+                skin.motionW = (unsigned int) motionWidth;
+                skin.motionH = (unsigned int) motionHeight;
+                skin.motionBaseX = (unsigned int) motionBaseX;
+                skin.motionBaseY = (unsigned int) motionBaseY;
+                skin.mvScaleX = g_nr.guideMvScaleX;
+                skin.mvScaleY = g_nr.guideMvScaleY;
+                skin.passthrough = !isHdrBuffer;
+                skin.whitePoint = resolveParams.WhitePoint;
+                skin.resolveTakes = !spatial;
+                skin.modelRan = !reused && !cached && effectivePasses > 0;
+                skin.evalBefore = skinEvalBefore;
+                skin.reset = superiorReset;
+                if (ID3D12Resource* mask = SkinMaskPrepare(skin))
+                {
+                    resolveParams.SkinMaskModel = 1u;
+                    SetSkinMask(mask);
+                }
+            }
             // The game's depth rides in the sixth slot (t5, the resolve's depth fade); the stand-in is the source.
             const bool dispatched = DispatchPass(
                 cmdList, resolveParams, resolveProxy, resolveAnswer, resolveOriginal, motionIn, exposureTex,
@@ -8291,6 +8379,13 @@ void Shutdown()
         g_nr.colorSmall->Release();
         g_nr.colorSmall = nullptr;
     }
+
+    for (ID3D12Resource** r : { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens })
+        if (*r != nullptr)
+        {
+            (*r)->Release();
+            *r = nullptr;
+        }
 
     if (g_nr.superUp != nullptr)
     {

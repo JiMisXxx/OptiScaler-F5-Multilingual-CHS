@@ -211,6 +211,7 @@ bool DlssNr_Dx12::DispatchSuperiorPass(ID3D12GraphicsCommandList* InCmdList,
             InMotion != nullptr ? InMotion : InSource,
             InPrevEdit != nullptr ? InPrevEdit : InSource,
             InAux2 != nullptr ? InAux2 : InSource,
+            InSource,
         };
 
         for (uint32_t i = 0; i < kSrvCount; ++i)
