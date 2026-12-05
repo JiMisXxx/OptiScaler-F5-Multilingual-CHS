@@ -240,6 +240,9 @@ void STDMETHODCALLTYPE HkCreateUav(ID3D12Device* d, ID3D12Resource* r, ID3D12Res
 int __cdecl HkCaptureUav(ID3D12Device* dev, UavInfo* p);
 
 thread_local bool tl_inCreateUav = false;
+#ifdef MODEL_TAP_TESTING
+void (*g_installProbe)(void*) = nullptr;
+#endif
 
 class Impl final : public Host
 {
@@ -452,14 +455,25 @@ class Impl final : public Host
         void* target = nullptr;
         if (dev && SafeCopy(&vt, dev, sizeof vt) && vt && SafeCopy(&target, (void**) vt + 19, sizeof target) && target)
         {
-            // The original is stored BEFORE the patch is live and Detours updates it in place at the commit, as
-            // ResTrack does for the same slot: the hook never meets a null original. If another module has already
-            // detoured the slot, Detours follows its jump and this hook chains behind it.
-            origCreateUav_ = (CreateUavFn) target;
+            // Detours builds the trampoline inside DetourAttachEx, before anything is patched; it is stored here,
+            // BEFORE the commit makes the hook live, so the hook always has an original to call and never calls the
+            // patched slot itself. If another module has already detoured the slot, Detours follows its jump and this
+            // hook chains behind it.
+            PVOID pointer = target;
+            PDETOUR_TRAMPOLINE tramp = nullptr;
+            PVOID realTarget = nullptr;
             DetourTransactionBegin();
             DetourUpdateThread(GetCurrentThread());
-            const LONG a = DetourAttach(&(PVOID&) origCreateUav_, (PVOID) &HkCreateUav);
-            if (a == NO_ERROR && DetourTransactionCommit() == NO_ERROR)
+            const LONG a = DetourAttachEx(&pointer, (PVOID) &HkCreateUav, &tramp, &realTarget, nullptr);
+            if (a == NO_ERROR && tramp)
+            {
+                trampoline_.store((CreateUavFn) tramp, std::memory_order_release);
+#ifdef MODEL_TAP_TESTING
+                if (g_installProbe)
+                    g_installProbe((void*) tramp);
+#endif
+            }
+            if (a == NO_ERROR && tramp && DetourTransactionCommit() == NO_ERROR)
             {
                 uavHooked_.store(true);
                 LOG_INFO("[ModelTap] watching unordered access view creation (for the model's buffer ranges)");
@@ -467,7 +481,7 @@ class Impl final : public Host
             else
             {
                 DetourTransactionAbort();
-                origCreateUav_ = nullptr;
+                trampoline_.store(nullptr);
             }
         }
         if (!uavHooked_.load())
@@ -963,7 +977,7 @@ class Impl final : public Host
     bool AnyFunctions() const { return nFns_.load(std::memory_order_relaxed) != 0; }
 
     std::atomic<CaptureFn> origCapture_ { nullptr };
-    CreateUavFn origCreateUav_ = nullptr;
+    std::atomic<CreateUavFn> trampoline_ { nullptr }; // the game's CreateUnorderedAccessView, behind our patch
     std::atomic<int> pendingCount_ { 0 };
 
 #ifdef MODEL_TAP_TESTING
@@ -1051,9 +1065,16 @@ void STDMETHODCALLTYPE HkCreateUav(ID3D12Device* d, ID3D12Resource* r, ID3D12Res
                                    const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
     Impl& s = Get();
-    CreateUavFn orig = s.origCreateUav_;
-    if (!orig || tl_inCreateUav)
-        return; // null: cannot be once the patch is live. Re-entered: the instant while Detours swaps its pointer
+    // Never drop the game's call. Null cannot happen once the hook is live: the trampoline is stored before the commit.
+    CreateUavFn orig = s.trampoline_.load(std::memory_order_acquire);
+    if (!orig)
+        return;
+    if (tl_inCreateUav)
+    { // re-entered on this thread (a wrapper behind us calls the slot again): the call still goes through, only our
+      // own bookkeeping is skipped
+        orig(d, r, c, v, h);
+        return;
+    }
     tl_inCreateUav = true;
     orig(d, r, c, v, h);
     tl_inCreateUav = false;
@@ -1211,6 +1232,8 @@ unsigned long long LastKernelSet() { return Get().LastSet(); }
 void FaultNextAnalysis() { g_testFault.store(true); }
 bool WaitWeights(int ms) { return Get().WaitWeights(ms); }
 bool LockIsFree() { return Get().lock.TryLock(); }
+void SetInstallProbe(void (*fn)(void*)) { g_installProbe = fn; }
+bool ViewTrampolineSet() { return Get().trampoline_.load() != nullptr; }
 } // namespace Testing
 #endif
 } // namespace ModelTap

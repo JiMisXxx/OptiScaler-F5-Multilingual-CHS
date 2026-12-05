@@ -800,6 +800,198 @@ static bool ViewHook(bool prehook)
 static bool CaseViewHookPlain() { return ViewHook(false); }
 static bool CaseViewHookChained() { return ViewHook(true); }
 
+// ---- the view hook never drops a call ----
+using ViewFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, ID3D12Resource*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+static ViewFn g_cntOrig;
+static std::atomic<int> g_cntCalls { 0 };
+static std::atomic<int> g_reMax { 0 }, g_reDepth { 0 };
+static bool g_reEnter = false;
+static D3D12_CPU_DESCRIPTOR_HANDLE g_reInnerHandle;
+static ID3D12Resource* g_reInnerBuf = nullptr;
+static D3D12_UNORDERED_ACCESS_VIEW_DESC g_viewDesc;
+static void STDMETHODCALLTYPE CountHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* c, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, D3D12_CPU_DESCRIPTOR_HANDLE h)
+{
+    ++g_cntCalls;
+    g_cntOrig(d, r, c, v, h);
+}
+// a wrapper that calls the same slot again before it passes the call on (the inner call must reach the driver too)
+static void STDMETHODCALLTYPE ReenterHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* c, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, D3D12_CPU_DESCRIPTOR_HANDLE h)
+{
+    const int depth = ++g_reDepth;
+    int m = g_reMax.load();
+    while (depth > m && !g_reMax.compare_exchange_weak(m, depth)) {}
+    ++g_cntCalls;
+    if (g_reEnter)
+    {
+        g_reEnter = false;
+        d->CreateUnorderedAccessView(g_reInnerBuf, nullptr, &g_viewDesc, g_reInnerHandle); // through the slot, so through the tap
+    }
+    g_cntOrig(d, r, c, v, h);
+    --g_reDepth;
+}
+static void HookBefore(ViewFn fn)
+{
+    void** vt = *(void***) dev;
+    g_cntOrig = (ViewFn) vt[19];
+    DetourTransactionBegin();
+    DetourUpdateThread(GetCurrentThread());
+    DetourAttach(&(PVOID&) g_cntOrig, (PVOID) fn);
+    Check(DetourTransactionCommit() == NO_ERROR, "a wrapper on CreateUnorderedAccessView is in place before the tap");
+}
+struct ClearRig
+{
+    ID3D12DescriptorHeap* sv = nullptr;
+    ID3D12DescriptorHeap* cpuH = nullptr;
+    UINT inc = 0;
+    ClearRig(UINT n)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = n;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&sv));
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpuH));
+        inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE Sv(UINT i) const { auto h = sv->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T) i * inc; return h; }
+    D3D12_CPU_DESCRIPTOR_HANDLE Cpu(UINT i) const { auto h = cpuH->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T) i * inc; return h; }
+    // clear `buf` through the descriptor in shader-visible slot i (its twin goes into the non-visible heap) and read it back
+    bool WorksThrough(UINT i, ID3D12Resource* buf)
+    {
+        dev->CreateUnorderedAccessView(buf, nullptr, &g_viewDesc, Cpu(i));
+        auto g = sv->GetGPUDescriptorHandleForHeapStart();
+        g.ptr += (UINT64) i * inc;
+        ID3D12DescriptorHeap* heaps[] = { sv };
+        cl->SetDescriptorHeaps(1, heaps);
+        const UINT vals[4] = { 0xA5A5A5A5u, 0, 0, 0 };
+        cl->ClearUnorderedAccessViewUint(g, Cpu(i), buf, vals, 0, nullptr);
+        ID3D12Resource* rb = MakeBuffer(4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER br = {};
+        br.Transition.pResource = buf;
+        br.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        br.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        br.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        cl->ResourceBarrier(1, &br);
+        cl->CopyBufferRegion(rb, 0, buf, 0, 4096);
+        Flush();
+        unsigned* m = nullptr;
+        rb->Map(0, nullptr, (void**) &m);
+        bool all = true;
+        for (int k = 0; k < 1024; k++)
+            all &= m[k] == 0xA5A5A5A5u;
+        rb->Unmap(0, nullptr);
+        return all;
+    }
+};
+static ID3D12Resource* UavBuffer()
+{
+    return MakeBuffer(4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+static void InitViewDesc()
+{
+    g_viewDesc = {};
+    g_viewDesc.Format = DXGI_FORMAT_R32_UINT;
+    g_viewDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    g_viewDesc.Buffer.NumElements = 1024;
+}
+static bool CaseViewReenter()
+{
+    InitViewDesc();
+    HookBefore(ReenterHook);
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape s;
+    Allow(s);
+    Arena a = MakeArena();
+    auto ten = RandomTensor(s.ntok(), 9);
+    PutTensor(a, s.tensorOffset, ten);
+    Play(in, s, a, 11); // learns the range: the tap's hook is live after this
+    Check(ModelTap::Testing::ViewTrampolineSet(), "the view hook is live and its trampoline is stored");
+    ClearRig rig(2);
+    ID3D12Resource* bufA = UavBuffer();
+    ID3D12Resource* bufB = UavBuffer();
+    g_reInnerBuf = bufB;
+    g_reInnerHandle = rig.Sv(1);
+    g_reMax = 0;
+    g_cntCalls = 0;
+    g_reEnter = true;
+    dev->CreateUnorderedAccessView(bufA, nullptr, &g_viewDesc, rig.Sv(0));
+    Check(g_cntCalls == 2, "outer and inner call both reached the driver side (" + std::to_string(g_cntCalls.load()) + " of 2)");
+    Check(g_reMax == 2, "the wrapper was entered twice, no deeper (depth " + std::to_string(g_reMax.load()) + ")");
+    Check(rig.WorksThrough(0, bufA), "the outer view is in its descriptor and works");
+    Check(rig.WorksThrough(1, bufB), "the inner view (made while re-entered) is in its descriptor and works");
+    // the same again while a capture is pending on this thread, so the hook's slow path runs behind the re-entry
+    NvUavInfo info = {};
+    info.version = (unsigned) sizeof info | (2u << 16);
+    cap(dev, &info);
+    g_cntCalls = 0;
+    g_reEnter = true;
+    dev->CreateUnorderedAccessView(bufA, nullptr, &g_viewDesc, rig.Sv(0));
+    Check(g_cntCalls == 2, "with a capture pending both calls still arrive (" + std::to_string(g_cntCalls.load()) + " of 2)");
+    Check(info.va != 0, "and the capture was answered by the outer view");
+    Check(rig.WorksThrough(1, bufB), "the inner view still works");
+    Check(LogCount("watching unordered access view creation") == 1, "hook placed once");
+    Check(DebugErrors() == 0, "the debug layer reports no error");
+    return true;
+}
+
+static std::atomic<int> g_probeRan { 0 };
+static ClearRig* g_probeRig = nullptr;
+static ID3D12Resource* g_probeBuf = nullptr;
+static void InstallProbe(void* trampoline)
+{ // the trampoline is callable now, before the patch is live: use it for a real view (called on the installing thread)
+    if (!trampoline)
+        return;
+    ((ViewFn) trampoline)(dev, g_probeBuf, nullptr, &g_viewDesc, g_probeRig->Sv(0));
+    ++g_probeRan;
+}
+static bool CaseViewInstallWindow()
+{
+    InitViewDesc();
+    HookBefore(CountHook);
+    Prepare();
+    ClearRig rig(2);
+    ClearRig other(1);
+    ID3D12Resource* probeBuf = UavBuffer();
+    ID3D12Resource* buf = UavBuffer();
+    g_probeRig = &rig;
+    g_probeBuf = probeBuf;
+    ModelTap::Testing::SetInstallProbe(InstallProbe);
+    Check(!ModelTap::Testing::ViewTrampolineSet(), "no trampoline before the first capture");
+    std::atomic<bool> go { false }, stop { false };
+    std::atomic<int> issued { 0 };
+    std::thread t([&]() {
+        while (!go.load()) {}
+        const auto h = other.Cpu(0);
+        while (!stop.load())
+        { // a game thread making views while the hook is installed
+            dev->CreateUnorderedAccessView(buf, nullptr, &g_viewDesc, h);
+            ++issued;
+        }
+    });
+    g_cntCalls = 0;
+    go = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    NvUavInfo info = {};
+    info.version = (unsigned) sizeof info | (2u << 16);
+    cap(dev, &info); // the first capture installs the hook while the other thread is running
+    const int issuedAtInstall = issued.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    stop = true;
+    t.join();
+    Check(g_probeRan == 1, "the install probe ran once, before the patch was live");
+    Check(ModelTap::Testing::ViewTrampolineSet(), "the hook is live and its trampoline is stored");
+    Check(LogHas("watching unordered access view creation"), "the hook was placed");
+    Check(issuedAtInstall > 0 && issued.load() > issuedAtInstall, "views were made before and after the install (" + std::to_string(issuedAtInstall) + " / " + std::to_string(issued.load()) + ")");
+    Check(g_cntCalls == issued.load() + 1, "no call was dropped: " + std::to_string(g_cntCalls.load()) + " arrived, " + std::to_string(issued.load()) + " made by the thread + 1 probe");
+    Check(rig.WorksThrough(0, probeBuf), "the view made through the trampoline before the patch is live works");
+    // a stress run of the install itself: many threads, one install, nothing dropped
+    Check(DebugErrors() == 0, "the debug layer reports no error");
+    return true;
+}
+
 static bool CasePendingStale()
 { // threads ask for a range and die before making a view: their entries must not fill the list; the next real capture still works
     Prepare();
@@ -1279,6 +1471,8 @@ static const Case kCases[] = {
     { "view_hook_plain", CaseViewHookPlain },
     { "view_hook_chained", CaseViewHookChained },
     { "pending_stale", CasePendingStale },
+    { "view_hook_reenter", CaseViewReenter },
+    { "view_hook_install_window", CaseViewInstallWindow },
     { "untested_kernel_set", CaseUntestedSet },
     { "neg_param_size", CaseNegParamSize },
     { "neg_pointer_outside", CaseNegOutside },

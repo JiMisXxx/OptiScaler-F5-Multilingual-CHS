@@ -96,6 +96,9 @@ unsigned long long LastKernelSet();           // kernel set of the latest learne
 void FaultNextAnalysis();                     // the next launch analysis raises an access violation
 bool WaitWeights(int ms);                     // true once every model file has its readout answer
 bool LockIsFree();                            // the tap's lock can be taken by the calling thread right now
+void SetInstallProbe(
+    void (*fn)(void* trampoline)); // runs after the view hook's trampoline is built, before the patch is live
+bool ViewTrampolineSet();          // the view hook's trampoline is stored
 } // namespace Testing
 #endif
 } // namespace ModelTap
