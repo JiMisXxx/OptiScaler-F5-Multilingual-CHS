@@ -38,11 +38,12 @@ void SkinMaskLogWhy(DlssNrSkinMask::Why why, unsigned int source)
 {
     DlssNrSkinMask::gStatusWhy = (uint32_t) why;
     DlssNrSkinMask::gStatusSeen = true;
-    static int lastWhy = -1;
-    if ((int) why == lastWhy)
+    static std::atomic<int> lastWhy { -1 };
+    const int before = lastWhy.load(std::memory_order_relaxed);
+    if ((int) why == before)
         return;
-    const bool quiet = source == DlssNrSkinMask::kAuto && why == DlssNrSkinMask::Why::TapOff && lastWhy < 0;
-    lastWhy = (int) why;
+    const bool quiet = source == DlssNrSkinMask::kAuto && why == DlssNrSkinMask::Why::TapOff && before < 0;
+    lastWhy.store((int) why, std::memory_order_relaxed);
     if (!quiet)
         LOG_INFO("DLSS-NR skin mask source: {}", DlssNrSkinMask::WhyText(why));
 }
@@ -58,14 +59,15 @@ void SkinMaskNoteRoute(DlssNrSkinMask::Why why)
         return;
     }
     // A cached frame of the edit cache comes and goes between ordinary frames: said once, the status follows each frame
-    static bool saidRoute = false;
-    if (why == DlssNrSkinMask::Why::RouteSkipped && saidRoute)
+    static std::atomic<bool> saidRoute { false };
+    if (why == DlssNrSkinMask::Why::RouteSkipped && saidRoute.load(std::memory_order_relaxed))
     {
         DlssNrSkinMask::gStatusWhy = (uint32_t) why;
         DlssNrSkinMask::gStatusSeen = true;
         return;
     }
-    saidRoute = saidRoute || why == DlssNrSkinMask::Why::RouteSkipped;
+    if (why == DlssNrSkinMask::Why::RouteSkipped)
+        saidRoute.store(true, std::memory_order_relaxed);
     SkinMaskLogWhy(why, DlssNrSkinMask::kModel);
 }
 
@@ -164,7 +166,10 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
 
                 ID3D12Resource* const out = g_nr.skinMask[next];
                 ID3D12Resource* const old = g_nr.skinMask[g_nr.skinMaskCurrent];
-                // The model's kernels wrote the scores on this list: order our read after them
+                // The model's kernels wrote the scores on this list: order our read after them. pResource is null ON
+                // PURPOSE: a null UAV barrier covers every UAV, and the model's CUDA kernel writes (through NvAPI) are
+                // invisible to D3D12, so a named resource would not cover them. Proven by the torn-read GPU test (9216
+                // torn reads without the barrier, 0 with) and the NBA run 5 maps; do not name a resource here.
                 D3D12_RESOURCE_BARRIER uav {};
                 uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 f.cmd->ResourceBarrier(1, &uav);
