@@ -5574,7 +5574,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
                     option = 1.0f;
                 HelpMarker(
                     "NR strength in this region. Higher: more effect. 0: none. Default: 1 (full). Above 1 pushes "
-                    "the model's own change further, up to 1.5. Detail / lighting is what shows; colour above 1 "
+                    "the model's own change further, up to 2 (detail above about 1.5 tends to overshoot). Detail / "
+                    "lighting is what shows; colour above 1 "
                     "adds little, because the model changes colour little (it fades out in dark areas).");
             };
 

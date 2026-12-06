@@ -2340,7 +2340,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         float3 baseChroma = originalSample.rgb / max(baseY, 1e-6);
         float3 editedChroma = result / max(editedY, 1e-6);
         float3 wantedChroma = lerp(baseChroma, editedChroma, colour);
-        // Strengths above 1 push the model's own change further (the sliders go to 1.5). Both extensions only act where
+        // Strengths above 1 push the model's own change further (the sliders go to 2). Both extensions only act where
         // the strength is above 1, so everything at 1 or below is the same arithmetic as before. Detail: the luma lerp
         // extrapolates, so it may not drop under half of the darker endpoint. Colour: the chroma change fades out on dark
         // pixels (their chroma ratio is noise, and an extension there swings through neutral to the opposite hue) and each

@@ -11,7 +11,7 @@
 //   4. Strengths above 1 (up to kSkinStrengthMax): the shader against a CPU copy of the maths (luma lerp that extrapolates with a
 //      floor of half the darker endpoint; chroma extension that fades out on dark pixels with a per-channel floor), at 1
 //      and below the same lerp as before, the dark-red case that goes negative without the guard stays positive, the
-//      environment side takes the same maths, and the clamp helper (SkinStrength) caps at 1.5 and turns NaN into 1.
+//      environment side takes the same maths, and the clamp helper (SkinStrength) caps at 2 and turns NaN into 1.
 //
 // Build: cl /nologo /std:c++20 /EHsc /W3 tests\nr_skin_mask_shader_smoke.cpp /link d3d11.lib d3dcompiler.lib
 // Run:   nr_skin_mask_shader_smoke.exe OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl [<old dlssnr.hlsl>]
@@ -397,7 +397,8 @@ int wmain(int argc, wchar_t** argv) try
         struct Case { float d, c; const char* what; };
         const Case cases[] = { { 0.5f, 0.7f, "below 1" }, { 1.0f, 0.4f, "colour below 1" }, { 0.8f, 1.0f, "detail below 1" },
                                { 1.25f, 1.0f, "detail 1.25" }, { 1.5f, 1.0f, "detail 1.5" }, { 1.0f, 1.25f, "colour 1.25" },
-                               { 1.0f, 1.5f, "colour 1.5" }, { 1.5f, 1.5f, "both 1.5" }, { 1.25f, 1.5f, "detail 1.25 colour 1.5" } };
+                               { 1.0f, 1.5f, "colour 1.5" }, { 1.5f, 1.5f, "both 1.5" }, { 1.25f, 1.5f, "detail 1.25 colour 1.5" },
+                               { 2.0f, 1.0f, "detail 2" }, { 1.0f, 2.0f, "colour 2" }, { 2.0f, 2.0f, "both 2" }, { 1.75f, 2.0f, "detail 1.75 colour 2" } };
         for (const auto& cs : cases)
         {
             // skin side: mask 1 takes the skin controls; the environment side: mask 0 with the same numbers there
@@ -482,6 +483,21 @@ int wmain(int argc, wchar_t** argv) try
             expect(Lum(rgb(hi.original[5])) + 1.5f * (Lum(rgb(hi.model[5])) - Lum(rgb(hi.original[5]))) < 0.0f,
                    "test case: the plain luma extrapolation would go below black");
         }
+        // Strength 2: every channel finite and inside what the pipeline can carry (no NaN, not negative, not huge), on both
+        // sides of the mask
+        {
+            bool sane = true;
+            for (const bool skinSide : { true, false })
+            {
+                const DlssNrConstants k = skinSide ? Constants(1, 2, true, false, 2.0f, 2.0f, 0.2f, 0.2f, 1)
+                                                   : Constants(1, 2, true, false, 0.2f, 0.2f, 2.0f, 2.0f, 1);
+                const Row got = Resolve(gpu, shader.Get(), hi, k, skinSide ? ones : zeros, N);
+                for (int i = 0; i < N; ++i)
+                    for (const float v : { got[i].r, got[i].g, got[i].b })
+                        sane &= std::isfinite(v) && v >= 0.0f && v < 64.0f;
+            }
+            expect(sane, "strength 2 on both sides: finite, not negative, bounded");
+        }
         // Up to 1 nothing changed: the strengths 1 / 1 leave the edit, and the guard maths is not part of it
         {
             const Row same = Resolve(gpu, shader.Get(), hi, Constants(1, 2, true, false, 1, 1, 1, 1, 1), ones, N);
@@ -491,8 +507,8 @@ int wmain(int argc, wchar_t** argv) try
     }
 
     // the clamp every reader goes through
-    expect(SkinStrength(0.0f) == 0.0f && SkinStrength(1.0f) == 1.0f && SkinStrength(1.5f) == 1.5f, "SkinStrength keeps 0..1.5");
-    expect(SkinStrength(1.6f) == 1.5f && SkinStrength(100.0f) == 1.5f && SkinStrength(-0.5f) == 0.0f, "SkinStrength clamps to 0..1.5");
+    expect(SkinStrength(0.0f) == 0.0f && SkinStrength(1.0f) == 1.0f && SkinStrength(1.5f) == 1.5f && SkinStrength(2.0f) == 2.0f, "SkinStrength keeps 0..2");
+    expect(SkinStrength(2.1f) == 2.0f && SkinStrength(100.0f) == 2.0f && SkinStrength(-0.5f) == 0.0f, "SkinStrength clamps to 0..2");
     expect(SkinStrength(NAN) == 1.0f && SkinStrength(INFINITY) == 1.0f && SkinStrength(-INFINITY) == 1.0f,
            "SkinStrength: not a number or infinite is the default 1");
 
