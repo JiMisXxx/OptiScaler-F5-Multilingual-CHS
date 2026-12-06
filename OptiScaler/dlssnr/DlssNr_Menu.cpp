@@ -5676,7 +5676,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         if (!filter)
             ImGui::TextDisabled("Turn on Separate skin / non-skin controls to use these");
 
-        // One list, skin first, then non-skin (no tabs)
+        // One list: the four strengths together, then the skin softening
         {
             const auto slider = [](const char* label, auto& option)
             {
@@ -5710,92 +5710,90 @@ static void RenderPassesPage(Config* config, float menuResScale)
                 if (filter && !tone)
                     ImGui::TextDisabled("Skin colour is off while Allow skin tone / colour changes is off");
                 ImGui::EndDisabled();
-
-                // Skin softening: its own switch (it does not need the separate skin controls above), the model's mask
-                // only
-                {
-                    ImGui::Separator();
-                    const bool tapOn = ModelTap::Enabled();
-                    const bool scatterUnavailable = vulkanApi || !tapOn;
-                    ImGui::BeginDisabled(scatterUnavailable);
-                    bool scatter = config->DlssNrSkinScatter.value_or_default();
-                    if (ImGui::Checkbox("Skin softening##scatter", &scatter))
-                        config->DlssNrSkinScatter = scatter;
-                    HelpMarker("Softens the skin the model's mask marks, like light scattering under skin: a wide soft "
-                               "blur that is wider for red than for blue, and stops at edges (eyes, lips, hairline, "
-                               "jersey borders stay sharp). Runs on the finished picture, after the strength edit "
-                               "and before the post-NR grade.\n"
-                               "Needs the model's skin mask (Skin mask card above); with the colour test as the mask "
-                               "it stays off, because that test also marks warm scenery.\n"
-                               "Direct3D 12 only. With it on, keep Skin detail at 1 (both reduce skin detail).");
-                    ImGui::EndDisabled();
-                    if (vulkanApi)
-                        ImGui::TextColored(kWarnAmber, "Skin softening: Direct3D 12 only, not available on this API");
-                    else if (!tapOn)
-                        ImGui::TextColored(kWarnAmber,
-                                           "Skin softening needs ModelSkinMask=true in OptiScaler.ini (a restart).");
-                    else if (scatter)
-                    {
-                        const auto why = (DlssNrSkinScatter::Why) DlssNrSkinScatter::gStatusWhy.load();
-                        if (!DlssNrSkinScatter::gStatusSeen.load())
-                            ImGui::TextDisabled("Skin softening: waiting for the first frame");
-                        else if (why == DlssNrSkinScatter::Why::Preparing)
-                            ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
-                        else if (why == DlssNrSkinScatter::Why::NoModelMask)
-                            ImGui::TextColored(
-                                kWarnAmber, "Skin softening: %s (the mask now: %s)", DlssNrSkinScatter::WhyText(why),
-                                DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load()));
-                        else if (why != DlssNrSkinScatter::Why::On)
-                            ImGui::TextColored(kWarnAmber, "Skin softening: %s", DlssNrSkinScatter::WhyText(why));
-                        else
-                            ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
-                        if (config->DlssNrSkinDetail.value_or_default() < 1.0f - 1e-3f &&
-                            config->DlssNrSkinProtection.value_or_default())
-                            ImGui::TextColored(
-                                kWarnAmber, "Skin detail is below 1: with Skin softening on both reduce skin detail");
-                    }
-
-                    ImGui::BeginDisabled(scatterUnavailable || !scatter);
-                    const auto scatterSlider = [](const char* label, CustomOptional<float>& option, float minimum,
-                                                  float maximum, float defaultValue, const char* format,
-                                                  float (*clamp)(float), const char* help)
-                    {
-                        float v = clamp(option.value_or_default());
-                        if (ImGui::SliderFloat(label, &v, minimum, maximum, format))
-                            option = clamp(v);
-                        ImGui::SameLine();
-                        const std::string resetId = std::string("Reset##") + label;
-                        if (ImGui::SmallButton(resetId.c_str()))
-                            option = defaultValue;
-                        HelpMarker(help);
-                    };
-                    scatterSlider(
-                        "Strength##scatter", config->DlssNrSkinScatterStrength, 0.0f, 1.0f,
-                        DlssNrSkinScatter::kDefaultStrength, "%.2f", DlssNrSkinScatter::ClampStrength,
-                        "How much of the softened picture replaces the original on skin. 0: none. Default: 0.5.");
-                    scatterSlider("Radius##scatter", config->DlssNrSkinScatterRadius, DlssNrSkinScatter::kMinRadius,
-                                  DlssNrSkinScatter::kMaxRadius, DlssNrSkinScatter::kDefaultRadius, "%.2f px",
-                                  DlssNrSkinScatter::ClampRadius,
-                                  "How far the softening reaches, in pixels at 1152 output lines (scaled with the "
-                                  "output height). Larger: smoother, but fine features such as far faces soften too. "
-                                  "Default: 11.");
-                    scatterSlider("Detail kept##scatter", config->DlssNrSkinScatterDetail, 0.0f, 1.0f,
-                                  DlssNrSkinScatter::kDefaultDetail, "%.2f", DlssNrSkinScatter::ClampDetail,
-                                  "How much of the fine skin texture (pores, grain) stays on top of the softened skin. "
-                                  "1: all of it (only the broad shading softens). 0: none (smoothest). Default: 0.6.");
-                    scatterSlider("Red spread##scatter", config->DlssNrSkinScatterRed, 0.0f, DlssNrSkinScatter::kMaxRed,
-                                  DlssNrSkinScatter::kDefaultRed, "%.2f", DlssNrSkinScatter::ClampRed,
-                                  "How much wider red scatters than blue, as in real skin (a warm glow at shadow "
-                                  "edges). 0: all colours scatter alike. Default: 1.");
-                    ImGui::EndDisabled();
-                }
             }
 
-            ImGui::Separator();
             {
                 ImGui::BeginDisabled(!filter);
                 slider("Non-skin detail / lighting", config->DlssNrEnvironmentDetail);
                 slider("Non-skin colour", config->DlssNrEnvironmentColour);
+                ImGui::EndDisabled();
+            }
+
+            // Skin softening: its own switch (it does not need the separate skin controls above), the model's mask
+            // only
+            {
+                ImGui::Separator();
+                const bool tapOn = ModelTap::Enabled();
+                const bool scatterUnavailable = vulkanApi || !tapOn;
+                ImGui::BeginDisabled(scatterUnavailable);
+                bool scatter = config->DlssNrSkinScatter.value_or_default();
+                if (ImGui::Checkbox("Skin softening##scatter", &scatter))
+                    config->DlssNrSkinScatter = scatter;
+                HelpMarker("Softens the skin the model's mask marks, like light scattering under skin: a wide soft "
+                           "blur that is wider for red than for blue, and stops at edges (eyes, lips, hairline, "
+                           "jersey borders stay sharp). Runs on the finished picture, after the strength edit "
+                           "and before the post-NR grade.\n"
+                           "Needs the model's skin mask (Skin mask card above); with the colour test as the mask "
+                           "it stays off, because that test also marks warm scenery.\n"
+                           "Direct3D 12 only. With it on, keep Skin detail at 1 (both reduce skin detail).");
+                ImGui::EndDisabled();
+                if (vulkanApi)
+                    ImGui::TextColored(kWarnAmber, "Skin softening: Direct3D 12 only, not available on this API");
+                else if (!tapOn)
+                    ImGui::TextColored(kWarnAmber,
+                                       "Skin softening needs ModelSkinMask=true in OptiScaler.ini (a restart).");
+                else if (scatter)
+                {
+                    const auto why = (DlssNrSkinScatter::Why) DlssNrSkinScatter::gStatusWhy.load();
+                    if (!DlssNrSkinScatter::gStatusSeen.load())
+                        ImGui::TextDisabled("Skin softening: waiting for the first frame");
+                    else if (why == DlssNrSkinScatter::Why::Preparing)
+                        ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                    else if (why == DlssNrSkinScatter::Why::NoModelMask)
+                        ImGui::TextColored(
+                            kWarnAmber, "Skin softening: %s (the mask now: %s)", DlssNrSkinScatter::WhyText(why),
+                            DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load()));
+                    else if (why != DlssNrSkinScatter::Why::On)
+                        ImGui::TextColored(kWarnAmber, "Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                    else
+                        ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                    if (config->DlssNrSkinDetail.value_or_default() < 1.0f - 1e-3f &&
+                        config->DlssNrSkinProtection.value_or_default())
+                        ImGui::TextColored(kWarnAmber,
+                                           "Skin detail is below 1: with Skin softening on both reduce skin detail");
+                }
+
+                ImGui::BeginDisabled(scatterUnavailable || !scatter);
+                const auto scatterSlider = [](const char* label, CustomOptional<float>& option, float minimum,
+                                              float maximum, float defaultValue, const char* format,
+                                              float (*clamp)(float), const char* help)
+                {
+                    float v = clamp(option.value_or_default());
+                    if (ImGui::SliderFloat(label, &v, minimum, maximum, format))
+                        option = clamp(v);
+                    ImGui::SameLine();
+                    const std::string resetId = std::string("Reset##") + label;
+                    if (ImGui::SmallButton(resetId.c_str()))
+                        option = defaultValue;
+                    HelpMarker(help);
+                };
+                scatterSlider("Strength##scatter", config->DlssNrSkinScatterStrength, 0.0f, 1.0f,
+                              DlssNrSkinScatter::kDefaultStrength, "%.2f", DlssNrSkinScatter::ClampStrength,
+                              "How much of the softened picture replaces the original on skin. 0: none. Default: 0.5.");
+                scatterSlider("Radius##scatter", config->DlssNrSkinScatterRadius, DlssNrSkinScatter::kMinRadius,
+                              DlssNrSkinScatter::kMaxRadius, DlssNrSkinScatter::kDefaultRadius, "%.2f px",
+                              DlssNrSkinScatter::ClampRadius,
+                              "How far the softening reaches, in pixels at 1152 output lines (scaled with the "
+                              "output height). Larger: smoother, but fine features such as far faces soften too. "
+                              "Default: 11.");
+                scatterSlider("Detail kept##scatter", config->DlssNrSkinScatterDetail, 0.0f, 1.0f,
+                              DlssNrSkinScatter::kDefaultDetail, "%.2f", DlssNrSkinScatter::ClampDetail,
+                              "How much of the fine skin texture (pores, grain) stays on top of the softened skin. "
+                              "1: all of it (only the broad shading softens). 0: none (smoothest). Default: 0.6.");
+                scatterSlider("Red spread##scatter", config->DlssNrSkinScatterRed, 0.0f, DlssNrSkinScatter::kMaxRed,
+                              DlssNrSkinScatter::kDefaultRed, "%.2f", DlssNrSkinScatter::ClampRed,
+                              "How much wider red scatters than blue, as in real skin (a warm glow at shadow "
+                              "edges). 0: all colours scatter alike. Default: 1.");
                 ImGui::EndDisabled();
             }
         }
