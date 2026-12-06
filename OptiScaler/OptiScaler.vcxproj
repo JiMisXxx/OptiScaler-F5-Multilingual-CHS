@@ -653,6 +653,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="proxies\XeLL_Proxy.h" />
     <ClInclude Include="proxies\Ntdll_Proxy.h" />
     <ClInclude Include="native\DepthFinderCore.h" />
+    <ClInclude Include="native\DxvkSwapchainRule.h" />
     <ClInclude Include="native\FrameContract.h" />
     <ClInclude Include="native\NativeProducer.h" />
     <ClInclude Include="native\GuideRunner.h" />

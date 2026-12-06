@@ -37,6 +37,7 @@ nr_colour_encoding_smoke
 nr_contexts_smoke
 nr_depth_fade_smoke
 nr_detail_reuse_smoke
+nr_dxvk_swapchain_rule_smoke
 nr_edit_cache_smoke
 nr_exposure_adapt_smoke
 nr_exposure_auto_smoke

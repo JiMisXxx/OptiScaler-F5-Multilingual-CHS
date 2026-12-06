@@ -19,6 +19,7 @@
 #include <menu/menu_overlay_base.h>
 #include <output/SdrToHdr_Dx11Present.h>
 #include <native/NativeDriverDx12.h>
+#include <native/DxvkSwapchainRule.h>
 #include <native/NativeLowLatency.h>
 #include <native/VkPresentBridge.h>
 #include <low_latency/input/input_common.h>
@@ -616,8 +617,10 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         LOG_DEBUG("Final SyncInterval: {}", SyncInterval);
     }
 
-    // DXVK check, it's here because of upscaler time calculations
-    if (IdentifyGpu::getPrimaryGpu().usesDxvk)
+    // DXVK check, it's here because of upscaler time calculations. Under Proton a D3D12 game (VKD3D-Proton) runs on
+    // dxvk's DXGI as well: its own D3D12 swap chain has to reach the native path below.
+    if (native::DxvkSwapchainStandsAside(IdentifyGpu::getPrimaryGpu().usesDxvk, cq != nullptr,
+                                         State::Instance().swapchainInteropApi == SwapchainInteropApi::None))
     {
         // dxvk with the Vulkan bridge: Optical F5Low's low latency (Reflex markers and the Sleep) runs here, on the game's
         // thread, as it does for a plain D3D11 game (Dx11wDx12SC::Present). The Vulkan present (hkvkQueuePresentKHR) runs on
