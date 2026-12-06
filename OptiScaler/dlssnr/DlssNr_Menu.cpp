@@ -5669,15 +5669,14 @@ static void RenderPassesPage(Config* config, float menuResScale)
         if (ImGui::Checkbox("Separate tone / structure for skin", &on))
             config->DlssNrRegionLookMode = on ? DlssNrRegionLook::kModeOn : DlssNrRegionLook::kModeOff;
         HelpMarker(
-            "Gives skin and the rest their own Local tone and Local structure, inside the model (test, Direct3D 12 "
-            "only). It switches the model to its second mode: the Skin structure control no longer applies, and the "
-            "picture differs a little from today's even at equal values. The model gets a per-pixel texture instead "
-            "of two global numbers. The skin mask comes from the model's own evaluation of the frame before, so the "
-            "region edges are one frame late on fast movement. Before the first mask, and when the mask source is "
-            "the colour test, the whole picture takes the Rest values. One model pass only. The sliders below "
-            "multiply Local tone and Local structure per region, 0 to 3; the product value x multiplier is capped "
-            "at 3, so skin can be raised above the rest with a multiplier above 1. Values above 2 are untested in "
-            "the model. Applies inside the model; the strength sliders apply to the output after it. No rebuild.");
+            "Skin and the rest get their own Local tone and Local structure, inside the model.\n"
+            "The sliders below multiply your Local values per region (0 to 3, product capped at 3).\n"
+            "Direct3D 12, one model pass only.\n"
+            "The model runs in its second mode: the Skin structure control no longer applies and the picture "
+            "differs slightly even at equal values.\n"
+            "Skin edges follow the previous frame, so they lag on fast movement. Without a model mask, "
+            "everything takes the non-skin values.\n"
+            "Values above 2 are untested.");
         ImGui::EndDisabled();
 
         ImGui::BeginDisabled(unavailable || !on);
