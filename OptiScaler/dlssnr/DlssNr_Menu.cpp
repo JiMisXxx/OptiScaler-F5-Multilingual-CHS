@@ -5740,6 +5740,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
                         const auto why = (DlssNrSkinScatter::Why) DlssNrSkinScatter::gStatusWhy.load();
                         if (!DlssNrSkinScatter::gStatusSeen.load())
                             ImGui::TextDisabled("Skin softening: waiting for the first frame");
+                        else if (why == DlssNrSkinScatter::Why::Preparing)
+                            ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
                         else if (why == DlssNrSkinScatter::Why::NoModelMask)
                             ImGui::TextColored(
                                 kWarnAmber, "Skin softening: %s (the mask now: %s)", DlssNrSkinScatter::WhyText(why),

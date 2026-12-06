@@ -78,6 +78,7 @@ enum class Why : uint32_t
     NoModelMask,    // the mask for this frame is the colour test (or none): the pass stays off, the mask line says why
     NotRun,         // this frame the pass did not run (a cached frame without a held mask, Finished Picture, ...)
     PassFailed,     // the pipeline or its scratch picture could not be made
+    Preparing,      // the shader is still being built on a worker thread (seconds on some drivers); never a wait
 };
 
 inline const char* WhyText(Why why)
@@ -96,6 +97,8 @@ inline const char* WhyText(Why why)
         return "waiting: no frame has run it yet";
     case Why::PassFailed:
         return "off: the pass could not be built or given a scratch picture";
+    case Why::Preparing:
+        return "preparing the shader";
     }
     return "off";
 }
@@ -104,8 +107,10 @@ struct Facts
 {
     bool wanted = false; // [DlssNr] SkinScatter
     bool d3d12 = true;
-    bool modelMask = false; // the mask for this frame is the model's
-    bool pass = true;       // pipeline and scratch exist
+    bool modelMask = false;      // the mask for this frame is the model's
+    bool pass = true;            // pipeline and scratch exist
+    bool preparing = false;      // the worker is still building the shader
+    bool pipelineFailed = false; // the shader build failed
 };
 
 inline Why Decide(const Facts& f)
@@ -114,6 +119,10 @@ inline Why Decide(const Facts& f)
         return Why::Off;
     if (!f.d3d12)
         return Why::UnsupportedApi;
+    if (f.preparing)
+        return Why::Preparing;
+    if (f.pipelineFailed)
+        return Why::PassFailed;
     if (!f.modelMask)
         return Why::NoModelMask;
     if (!f.pass)

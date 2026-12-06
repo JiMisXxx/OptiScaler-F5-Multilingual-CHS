@@ -27,6 +27,7 @@
 #include "DlssNr_RegionLook.h"
 #include "DlssNr_SkinScatter.h"
 #include <functional>
+#include <memory>
 
 #include <d3d12.h>
 #include <d3dx/d3dx12.h>
@@ -184,11 +185,19 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     ID3D12PipelineState* _controlPipeline = nullptr;
     bool _controlPipelineFailed = false;
     bool ControlMaskPipelineReady();
-    // Skin softening (dlssnr_skinscatter.hlsl, DlssNr_SkinScatter.h, DlssNr_SkinScatter.inl): its own pipeline on the
-    // same root signature and heaps.
+    // Skin softening (dlssnr_skinscatter.hlsl, DlssNr_SkinScatter.h, DlssNr_SkinScatter.inl): its own pipeline, built
+    // on a worker thread together with the skin mask kernels (the mask pass adopts those), and the skin mask pass's
+    // heaps.
+    struct SkinScatterBuild;
+    std::shared_ptr<SkinScatterBuild> _scatterBuild;
+    ID3D12RootSignature* _scatterRoot = nullptr;
     ID3D12PipelineState* _scatterPipeline = nullptr;
     bool _scatterPipelineFailed = false;
-    bool SkinScatterPipelineReady();
+    void StartSkinScatterBuild();
+    bool AdoptPrebuiltSkin(ID3D12PipelineState*& tokens, ID3D12PipelineState*& up);
+    bool AdoptPrebuiltScore();
+    bool SkinScatterPreparing() const;
+    bool SkinScatterPipelineReady(); // never blocks: false while the worker builds
     bool DispatchSkinScatter(ID3D12GraphicsCommandList* cmd, const DlssNrSkinScatter::Constants& constants,
                              ID3D12Resource* picture, ID3D12Resource* mask, ID3D12Resource* out);
     bool DispatchSkinMaskKernel(ID3D12GraphicsCommandList* cmd, bool tokens, const DlssNrSkinMask::Constants& constants,

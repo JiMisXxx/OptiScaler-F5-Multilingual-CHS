@@ -74,7 +74,24 @@ int main()
     expect(Decide(f) == Why::PassFailed, "no pipeline or scratch: pass failed");
     f.pass = true;
     expect(Decide(f) == Why::On, "everything there: on");
-    for (Why why : { Why::Off, Why::On, Why::UnsupportedApi, Why::NoModelMask, Why::NotRun, Why::PassFailed })
+    f.preparing = true;
+    expect(Decide(f) == Why::Preparing, "shader still being built: preparing");
+    f.modelMask = false;
+    expect(Decide(f) == Why::Preparing, "preparing wins over no mask: the mask is not asked for yet");
+    f.modelMask = true;
+    expect(std::string(WhyText(Why::Preparing)) == "preparing the shader",
+           "the menu line reads 'Skin softening: preparing the shader'");
+    f.d3d12 = false;
+    expect(Decide(f) == Why::UnsupportedApi, "another API wins over preparing");
+    f.d3d12 = true;
+    f.preparing = false;
+    f.pipelineFailed = true;
+    expect(Decide(f) == Why::PassFailed, "shader build failed: pass failed");
+    f.modelMask = false;
+    expect(Decide(f) == Why::PassFailed, "shader build failed, no mask asked for: pass failed");
+    f.pipelineFailed = false;
+    f.modelMask = true;
+    for (Why why : { Why::Off, Why::On, Why::UnsupportedApi, Why::NoModelMask, Why::NotRun, Why::PassFailed, Why::Preparing })
         expect(WhyText(why) != nullptr && WhyText(why)[0] != '\0', std::string("a text for reason ") + std::to_string((int) why));
 
     // The per-pixel maths

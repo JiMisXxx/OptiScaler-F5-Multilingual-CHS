@@ -74,6 +74,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <thread>
 #include <algorithm>
 #include <cstring>
 #include "precompile/DlssNr_Shader.h"
@@ -2938,6 +2939,10 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
     }
 
     _init = InitHeaps(InDevice, _frameHeaps, DLSSNR_NUM_OF_HEAPS);
+
+    // Skin softening on at startup: the worker starts building its shader now, not in the first frame that wants it
+    if (_init && Config::Instance()->DlssNrSkinScatter.value_or_default() && State::Instance().api != Vulkan)
+        StartSkinScatterBuild();
 }
 
 bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
@@ -3084,6 +3089,8 @@ DlssNr_Dx12::~DlssNr_Dx12()
         _scorePipeline->Release();
     if (_scatterPipeline)
         _scatterPipeline->Release();
+    if (_scatterRoot)
+        _scatterRoot->Release();
     if (_skinRootSignature)
         _skinRootSignature->Release();
     for (auto& buffer : _skinConstantBuffers)
@@ -5290,6 +5297,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // model and resolve all still run exactly as they did before the epic existed, LUT loaded or not.
     // Skin softening asked for on this API (it shares the LUT passes' scratch target, so that stays while it is on)
     const bool scatterWanted = cfg.DlssNrSkinScatter.value_or_default() && State::Instance().api != Vulkan;
+    // The shader is built off the render thread: the pass runs only once it is there (the first call starts the build)
+    const bool scatterRun = scatterWanted && SkinScatterPipelineReady();
     const auto postLutEntries = DlssNr::PostLutEntries(cfg);
     const bool postLutWanted = std::any_of(postLutEntries.begin(), postLutEntries.end(),
                                            [](const DlssNr::ChainEntry& e) { return !e.path.empty(); });
@@ -6928,7 +6937,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             // skin controls, with or without them on)
             const bool facesWantsMask = inputStyles.facesOnly && inputPassCount > 0 && !spatial;
             if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default() ||
-                facesWantsMask || g_nr.regionActive || scatterWanted)
+                facesWantsMask || g_nr.regionActive || scatterRun)
             {
                 SkinMaskFrame skin;
                 skin.pass = this;
@@ -7205,9 +7214,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         DlssNrSkinScatter::Facts facts;
         facts.wanted = cfg.DlssNrSkinScatter.value_or_default();
         facts.d3d12 = State::Instance().api != Vulkan;
+        facts.preparing = facts.wanted && facts.d3d12 && SkinScatterPreparing();
+        facts.pipelineFailed = facts.wanted && facts.d3d12 && _scatterPipelineFailed;
         const bool decides = !facts.wanted || !facts.d3d12 || composed;
         ID3D12Resource* scatterUse = nullptr;
-        if (facts.wanted && facts.d3d12 && composed)
+        if (scatterRun && composed)
             scatterUse = scatterMask != nullptr ? scatterMask : SkinMaskForStyle(DlssNrSkinMask::kModel);
         facts.modelMask = scatterUse != nullptr;
 
@@ -7221,10 +7232,16 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             }
             if (g_nr.lutScratch == nullptr && !g_nr.lutScratchFailed)
             {
+                // Made on the render thread (a committed texture is quick, but the time is logged to show it)
+                const auto allocStart = std::chrono::steady_clock::now();
                 g_nr.lutScratch = CreateScratch(device, desc.Format, width, height);
                 g_nr.lutScratchFailed = g_nr.lutScratch == nullptr;
                 if (g_nr.lutScratchFailed)
                     LOG_ERROR("DLSS-NR: could not allocate the scratch target of the skin softening; it stays off");
+                else
+                    LOG_INFO("DLSS-NR skin softening: scratch target made in {:.1f} ms",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - allocStart)
+                                 .count());
             }
             scratchReady = g_nr.lutScratch != nullptr && SkinScatterPipelineReady();
             facts.pass = scratchReady;

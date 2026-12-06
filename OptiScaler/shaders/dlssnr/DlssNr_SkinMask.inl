@@ -332,13 +332,11 @@ ID3D12Resource* SkinMaskForStyle(unsigned int source)
 }
 } // namespace
 
-bool DlssNr_Dx12::SkinMaskPipelineReady()
+namespace
 {
-    if (_skinPipelineFailed || !_init || _device == nullptr)
-        return false;
-    if (_skinUpPipeline != nullptr)
-        return true;
-
+// The skin pass family's root signature (the mask kernels, the score filter and the skin softening share it)
+HRESULT CreateSkinPassRootSignature(ID3D12Device* device, ID3D12RootSignature** out)
+{
     D3D12_STATIC_SAMPLER_DESC sampler {};
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -358,21 +356,38 @@ bool DlssNr_Dx12::SkinMaskPipelineReady()
     Microsoft::WRL::ComPtr<ID3DBlob> blob, error;
     HRESULT hr = D3D12SerializeVersionedRootSignature(&rootDesc, &blob, &error);
     if (SUCCEEDED(hr))
-        hr = _device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
-                                          IID_PPV_ARGS(&_skinRootSignature));
+        hr = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                          IID_PPV_ARGS(out));
+
+    return hr;
+}
+} // namespace
+
+bool DlssNr_Dx12::SkinMaskPipelineReady()
+{
+    if (_skinPipelineFailed || !_init || _device == nullptr)
+        return false;
+    if (_skinUpPipeline != nullptr)
+        return true;
 
     ID3D12PipelineState* tokens = nullptr;
     ID3D12PipelineState* up = nullptr;
-    if (SUCCEEDED(hr) && _skinRootSignature != nullptr)
+    HRESULT hr = S_OK;
+    // The skin softening's worker may have built all of it already (a shader build takes seconds)
+    if (!AdoptPrebuiltSkin(tokens, up))
     {
-        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
-        psoDesc.pRootSignature = _skinRootSignature;
-        psoDesc.CS = CD3DX12_SHADER_BYTECODE(dlssnr_skinmask_tokens_cso, sizeof(dlssnr_skinmask_tokens_cso));
-        hr = _device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&tokens));
-        if (SUCCEEDED(hr))
+        hr = CreateSkinPassRootSignature(_device, &_skinRootSignature);
+        if (SUCCEEDED(hr) && _skinRootSignature != nullptr)
         {
-            psoDesc.CS = CD3DX12_SHADER_BYTECODE(dlssnr_skinmask_up_cso, sizeof(dlssnr_skinmask_up_cso));
-            hr = _device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&up));
+            D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
+            psoDesc.pRootSignature = _skinRootSignature;
+            psoDesc.CS = CD3DX12_SHADER_BYTECODE(dlssnr_skinmask_tokens_cso, sizeof(dlssnr_skinmask_tokens_cso));
+            hr = _device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&tokens));
+            if (SUCCEEDED(hr))
+            {
+                psoDesc.CS = CD3DX12_SHADER_BYTECODE(dlssnr_skinmask_up_cso, sizeof(dlssnr_skinmask_up_cso));
+                hr = _device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&up));
+            }
         }
     }
 
@@ -411,6 +426,8 @@ bool DlssNr_Dx12::ScoreFilterPipelineReady()
         return true;
     if (_scorePipelineFailed || !SkinMaskPipelineReady() || _skinRootSignature == nullptr)
         return false;
+    if (AdoptPrebuiltScore())
+        return true;
 
     D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
     psoDesc.pRootSignature = _skinRootSignature;
