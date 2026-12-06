@@ -12,6 +12,7 @@
 #include "DlssNr_SuperiorScaling.h"
 #include "ModelTap.h"
 #include <shaders/dlssnr/DlssNr_SkinMask.h>
+#include <shaders/dlssnr/DlssNr_RegionLook.h>
 #include "DlssNr_Weights.h"
 #include "PassProfiles.h"
 #include "DlssNrNative.h"
@@ -5610,6 +5611,48 @@ static void RenderPassesPage(Config* config, float menuResScale)
         if (preview)
             ImGui::TextDisabled("Preview shows: %s", inUse ? "the model's mask" : "the colour-based mask");
         ImGui::EndDisabled();
+    }
+
+    // Per-region Local tone / structure through the model's own control texture (S7.1 test, DlssNr_RegionLook.h)
+    if (NrCard card("Per-region tone / structure (test, Direct3D 12)", menuResScale, false); card.IsOpen())
+    {
+        const bool tapOn = ModelTap::Enabled();
+        ImGui::TextWrapped("Gives skin and the rest their own Local tone and Local structure, inside the model. It "
+                           "switches the model to its second mode: the Skin structure control no longer applies, and "
+                           "the picture differs a little from today's even at equal values.");
+        if (!tapOn)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                               "Needs ModelSkinMask=true in OptiScaler.ini (a restart).");
+        ImGui::BeginDisabled(!tapOn);
+        bool on =
+            DlssNrRegionLook::ClampMode(config->DlssNrRegionLookMode.value_or_default()) == DlssNrRegionLook::kModeOn;
+        if (ImGui::Checkbox("Per-region tone / structure (test, D3D12)", &on))
+            config->DlssNrRegionLookMode = on ? DlssNrRegionLook::kModeOn : DlssNrRegionLook::kModeOff;
+        HelpMarker(
+            "The model gets a per-pixel texture instead of two global numbers. The skin mask comes from the model's "
+            "own evaluation of the frame before, so the region edges are one frame late on fast movement. "
+            "Before the first mask, and when the mask source is the colour test, the whole picture takes the "
+            "Rest values. One model pass only. The sliders below scale Local tone and Local structure "
+            "per region, 0 to 1 (the model's own sliders set the full value), and need no rebuild.");
+        ImGui::BeginDisabled(!on);
+        const auto multiplier = [](const char* label, CustomOptional<float>& option)
+        {
+            float v = DlssNrRegionLook::ClampMultiplier(option.value_or_default());
+            if (ImGui::SliderFloat(label, &v, 0.0f, 1.0f, "%.2f"))
+                option = DlssNrRegionLook::ClampMultiplier(v);
+            ImGui::SameLine();
+            const std::string resetId = std::string("Reset##region") + label;
+            if (ImGui::SmallButton(resetId.c_str()))
+                option = 1.0f;
+        };
+        multiplier("Tone on skin", config->DlssNrRegionToneSkin);
+        multiplier("Structure on skin", config->DlssNrRegionStructureSkin);
+        multiplier("Tone elsewhere", config->DlssNrRegionToneRest);
+        multiplier("Structure elsewhere", config->DlssNrRegionStructureRest);
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        const auto regionWhy = (DlssNrRegionLook::Why) DlssNrRegionLook::gStatusWhy.load();
+        ImGui::TextDisabled("Per-region look: %s", DlssNrRegionLook::WhyText(regionWhy));
     }
 
     ImGui::PopItemWidth();

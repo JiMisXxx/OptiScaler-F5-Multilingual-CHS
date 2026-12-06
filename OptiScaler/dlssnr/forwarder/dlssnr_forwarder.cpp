@@ -335,6 +335,10 @@ struct Snippet {
 };
 
 std::recursive_mutex g_snippetMutex;
+
+// A ControlMask texture the host handed over for the evaluates that follow (dlssnr_call_set_control_mask); null = none,
+// which is also what setAutomaticMask writes. Guarded by g_snippetMutex.
+ID3D12Resource* g_controlMask = nullptr;
 std::map<std::wstring, Snippet> g_snippets;
 std::unordered_map<void*, Snippet*> g_featureOwners;
 thread_local std::string g_modelError;
@@ -1171,6 +1175,12 @@ __declspec(dllexport) int dlssnr_call_evaluate_v2(ID3D12GraphicsCommandList *cmd
     setFloat(capabilityParams, "DLSSNR.SkinStructureStrength", skinStructure);
     setAutomaticMask(capabilityParams, useAutoMask);
 
+    // setAutomaticMask above cleared the entry; a control mask the host asked for goes in after it.
+    if (g_controlMask != nullptr)
+    {
+        setResource(capabilityParams, "DLSSNR.ControlMask", g_controlMask);
+    }
+
     // The result must not be returned directly. `return f(...)` is a tail call, and the compiler emits a
     // jmp rather than a call, which leaves this module's frame behind: the snippet then resolves its
     // caller to whoever called us and rejects it. Keeping the value in a volatile forces a real call and
@@ -1178,6 +1188,16 @@ __declspec(dllexport) int dlssnr_call_evaluate_v2(ID3D12GraphicsCommandList *cmd
     volatile int result = owner->second->evaluate(cmd, feature, capabilityParams, nullptr);
     if (result != 1) recordModelError(owner->second, "model evaluation failed");
     return result;
+}
+
+// Hands the model a ControlMask texture for the evaluates that follow (null takes it back). The texture is the
+// host's, not ours: it must stay alive until the evaluates that used it have finished on the GPU. The default is none,
+// as before: setAutomaticMask clears the entry on every evaluate.
+__declspec(dllexport) void dlssnr_call_set_control_mask(void* capabilityParams, ID3D12Resource* mask)
+{
+    (void) capabilityParams;
+    std::lock_guard<std::recursive_mutex> lock(g_snippetMutex);
+    g_controlMask = mask;
 }
 
 // Inputs NVIDIA's own Streamline plugin sets that the positional exports predate: the model's global

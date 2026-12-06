@@ -24,6 +24,7 @@
 #include "DlssNr_LutConstants.h"
 #include "DlssNr_Spatial.h"
 #include "DlssNr_SkinMask.h"
+#include "DlssNr_RegionLook.h"
 #include <functional>
 
 #include <d3d12.h>
@@ -173,6 +174,11 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     uint32_t _skinHeapIndex = 0;
     ID3D12Resource* _skinMaskSrv = nullptr;
     bool SkinMaskPipelineReady();
+    // The per-region look's control texture pass (dlssnr_controlmask.hlsl, DlssNr_RegionLook.h, DlssNr_RegionLook.inl):
+    // the skin mask pass's root signature and descriptor heaps, its own pipeline.
+    ID3D12PipelineState* _controlPipeline = nullptr;
+    bool _controlPipelineFailed = false;
+    bool ControlMaskPipelineReady();
     bool DispatchSkinMaskKernel(ID3D12GraphicsCommandList* cmd, bool tokens, const DlssNrSkinMask::Constants& constants,
                                 ID3D12Resource* scores, ID3D12Resource* picture, ID3D12Resource* motion,
                                 ID3D12Resource* oldMask, ID3D12Resource* guide, ID3D12Resource* out,
@@ -374,6 +380,11 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
                           ID3D12Resource* scores, ID3D12Resource* picture, ID3D12Resource* motion,
                           ID3D12Resource* oldMask, ID3D12Resource* guide, ID3D12Resource* mask,
                           const std::function<void()>& betweenKernels);
+    // Writes the per-region look's control texture (`out`, RGBA8, in the unordered-access state): G / B from the held
+    // skin mask (null or a texture at rest as a shader resource; null = flat at the Rest values).
+    // DlssNr_RegionLook.inl.
+    bool DispatchControlMask(ID3D12GraphicsCommandList* cmd, const DlssNrRegionLook::Constants& constants,
+                             ID3D12Resource* heldMask, ID3D12Resource* dummyMask, ID3D12Resource* out);
     // Frees the stack's parsed layers and texture (an emptied stack holds nothing).
     void ReleasePostLut();
     const DlssNr_LutChainState& PostLut() const { return _postLut; }

@@ -432,6 +432,16 @@ class Config
     // The model's mask needs [DlssNr] ModelSkinMask=true (restart) and Direct3D 12. See
     // shaders/dlssnr/DlssNr_SkinMask.h.
     CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
+    // Per-region Local tone / Local structure through the model's own per-pixel control texture (test, Direct3D 12,
+    // needs ModelSkinMask=true and the forwarder from the same release): 0 off, 1 on. On, the model runs in its mode B
+    // (Skin structure no longer applies) and the skin mask of the call before drives the texture (one frame of lag).
+    // The four multipliers scale the Local tone / Local structure sliders for skin and for the rest, 0..1.
+    // See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<uint32_t> DlssNrRegionLookMode { 0 };
+    CustomOptional<float> DlssNrRegionToneSkin { 1.0f };
+    CustomOptional<float> DlssNrRegionStructureSkin { 1.0f };
+    CustomOptional<float> DlssNrRegionToneRest { 1.0f };
+    CustomOptional<float> DlssNrRegionStructureRest { 1.0f };
     // Depth fade: the final resolve keeps less of NR's result on faraway surfaces, very near ones and sky, from the
     // game's depth (off by default, and a no-op on a frame without depth). Distances are 0..1 on a log scale from the
     // near plane (see shaders/dlssnr/precompile/dlssnr_depthfade.hlsli); strengths are the share of NR's result kept,

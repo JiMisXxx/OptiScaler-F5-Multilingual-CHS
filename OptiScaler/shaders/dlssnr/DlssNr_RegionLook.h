@@ -1,0 +1,182 @@
+#pragma once
+
+// Per-region Local tone / Local structure through the model's own per-pixel control input (S7.1 prototype). Pure rules
+// and constants, no D3D12 types, so tests/nr_region_look_smoke.cpp runs them and the WARP test compares the GPU pass
+// (precompile/dlssnr_controlmask.hlsl) against the same maths.
+//
+// What the model does with it: NGX takes an optional texture, DLSSNR.ControlMask. The model's first block reads its
+// G channel as a per-pixel multiplier of Local tone and its B channel as a per-pixel multiplier of Local structure; R
+// and A are not used by the kernel we call (R is the opacity of a post block variant we do not launch). With a control
+// mask the model runs in its "mode B": the skin structure control no longer applies (the model switches it off), and
+// the picture differs a little from mode A even at uniform values.
+//
+// How the values are carried: the multiplier cannot exceed 1 (UNORM8), so the feature is created with Local tone and
+// Local structure at kCap (the model's own upper limit), and the texture carries value / kCap per pixel. The user's
+// Local tone / Local structure sliders are the values for the region the multipliers leave at 1; RegionTone* /
+// RegionStructure* (0..1) scale them per region. Skin pixels take the Skin values, the rest the Rest values, blended by
+// the skin mask. Changing a slider moves the texture, not the feature, so nothing is rebuilt.
+//
+// One frame of lag: the skin mask comes from the model's OWN evaluation, which runs after the first block that reads
+// the control texture. The texture for call N is therefore made from the mask of call N-1 (the held mask, with the
+// age rules of DlssNr_SkinMask.h). With no usable held mask the texture is flat at the Rest values.
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+
+namespace DlssNrRegionLook
+{
+// The model's own upper limit for Local tone / Local structure (the same bound PassProfiles.h applies)
+constexpr float kCap = 2.0f;
+
+// [DlssNr] RegionLookMode: 0 off, 1 on. Out of range reads as off (clamped at every reader).
+constexpr uint32_t kModeOff = 0;
+constexpr uint32_t kModeOn = 1;
+inline uint32_t ClampMode(uint32_t value) { return value == kModeOn ? kModeOn : kModeOff; }
+
+// RegionToneSkin etc.: a 0..1 multiplier. Not a number reads as 1 (no change).
+inline float ClampMultiplier(float value) { return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 1.0f; }
+
+// A slider value as the multiplier the texture carries
+inline float Ratio(float value) { return std::isfinite(value) ? std::clamp(value / kCap, 0.0f, 1.0f) : 0.0f; }
+
+struct Ratios
+{
+    float toneRest = 0.5f, toneSkin = 0.5f;
+    float structureRest = 0.5f, structureSkin = 0.5f;
+};
+
+// localTone / localStructure: the user's sliders; the four multipliers as set (clamped here)
+inline Ratios MakeRatios(float localTone, float localStructure, float toneSkin, float structureSkin, float toneRest,
+                         float structureRest)
+{
+    Ratios r;
+    r.toneSkin = Ratio(localTone * ClampMultiplier(toneSkin));
+    r.toneRest = Ratio(localTone * ClampMultiplier(toneRest));
+    r.structureSkin = Ratio(localStructure * ClampMultiplier(structureSkin));
+    r.structureRest = Ratio(localStructure * ClampMultiplier(structureRest));
+    return r;
+}
+
+// One texel as the pass writes it (R and A at 1: R is the opacity of a post block variant the call does not launch,
+// A is not read; 1 is the neutral value for both). mask is the skin mask 0..1 (0 when there is none).
+struct Texel
+{
+    float r = 1.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+};
+
+inline Texel TexelFor(const Ratios& ratios, float mask)
+{
+    const float m = std::isfinite(mask) ? std::clamp(mask, 0.0f, 1.0f) : 0.0f;
+    Texel t;
+    t.g = ratios.toneRest + (ratios.toneSkin - ratios.toneRest) * m;
+    t.b = ratios.structureRest + (ratios.structureSkin - ratios.structureRest) * m;
+    return t;
+}
+
+// What a UNORM8 channel holds (round to nearest, like the GPU's conversion)
+inline uint32_t Quantize(float value) { return (uint32_t) std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f); }
+
+// The value the model ends up with from a stored channel: kCap * channel / 255 (fp8 then rounds it again, 1.4 -> 1.375)
+inline float Effective(uint32_t channel) { return kCap * (float) channel / 255.0f; }
+
+// The pass's constants (dlssnr_controlmask.hlsl cbuffer, same order, flat 4-byte scalars)
+struct alignas(256) Constants
+{
+    uint32_t Width, Height; // the control texture (the model's picture)
+    uint32_t MaskW, MaskH;  // the held skin mask
+    uint32_t HasMask;       // 0 = flat at the Rest values
+    uint32_t Pad[3];
+    float ToneRest, ToneSkin, StructureRest, StructureSkin;
+};
+static_assert(sizeof(Constants) == 256);
+
+// Why the region look is not running (the log and the menu say it in words)
+enum class Why : uint32_t
+{
+    None = 0,       // running
+    Off,            // RegionLookMode is 0
+    UnsupportedApi, // not Direct3D 12 (Vulkan, the Vulkan bridge, dxvk): backlog row
+    TapOff,         // ModelSkinMask is off (needs the ini key and a restart): there would be no mask
+    NoExport,       // the forwarder (nvngx.dll_dlssnr.dll) is too old to take a control mask
+    ProxyBackend,   // the driver's own NGX path (UseProxy) is not wired
+    Port,           // the vendor-neutral port has no control mask
+    MorePasses,     // more than one model pass: the other passes' tone / structure are their own
+    CompressEdges,  // Compress screen edges: the model's picture is a packed one, the held mask is not
+    GameMask,       // the game supplied its own ControlMask: never replaced
+    PassFailed,     // the texture or its pass could not be made
+};
+
+struct Facts
+{
+    uint32_t mode = kModeOff;
+    bool d3d12 = true;
+    bool tapEnabled = false;
+    bool forwarderExport = false;
+    bool proxyBackend = false;
+    bool port = false;
+    unsigned requestedPasses = 1;
+    bool packed = false;
+    bool gameMask = false; // the call carries a ControlMask the game made
+    bool passFailed = false;
+};
+
+inline Why Decide(const Facts& f)
+{
+    if (ClampMode(f.mode) == kModeOff)
+        return Why::Off;
+    if (f.gameMask)
+        return Why::GameMask; // the game's mask wins, whatever else is true
+    if (!f.d3d12)
+        return Why::UnsupportedApi;
+    if (!f.tapEnabled)
+        return Why::TapOff;
+    if (f.proxyBackend)
+        return Why::ProxyBackend;
+    if (f.port)
+        return Why::Port;
+    if (!f.forwarderExport)
+        return Why::NoExport;
+    if (f.requestedPasses != 1)
+        return Why::MorePasses;
+    if (f.packed)
+        return Why::CompressEdges;
+    if (f.passFailed)
+        return Why::PassFailed;
+    return Why::None;
+}
+
+// What the latest call decided, for the menu (written by the renderer, read by the menu thread)
+inline std::atomic<uint32_t> gStatusWhy { (uint32_t) Why::Off };
+
+inline const char* WhyText(Why why)
+{
+    switch (why)
+    {
+    case Why::None:
+        return "on (the model runs in its mode B, the Skin structure control does not apply)";
+    case Why::Off:
+        return "off";
+    case Why::UnsupportedApi:
+        return "off (Direct3D 12 only)";
+    case Why::TapOff:
+        return "off (needs ModelSkinMask=true in OptiScaler.ini and a restart)";
+    case Why::NoExport:
+        return "off (nvngx.dll_dlssnr.dll is too old: copy the one from the same release)";
+    case Why::ProxyBackend:
+        return "off (not wired for the driver's own NGX path)";
+    case Why::Port:
+        return "off (the vendor-neutral port takes no control mask)";
+    case Why::MorePasses:
+        return "off (it needs a single model pass)";
+    case Why::CompressEdges:
+        return "off (not with Compress screen edges)";
+    case Why::GameMask:
+        return "off (the game supplies its own control mask, which is never replaced)";
+    case Why::PassFailed:
+        return "off (the control texture could not be made)";
+    }
+    return "off";
+}
+} // namespace DlssNrRegionLook

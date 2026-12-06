@@ -1491,6 +1491,11 @@ void Config::ReadDlssNr()
     DlssNrEnvironmentColour.set_from_config(readFloat("DlssNr", "EnvironmentColour"));
     DlssNrShowSkinMask.set_from_config(readBool("DlssNr", "ShowSkinMask"));
     DlssNrSkinMaskSource.set_from_config(readUInt("DlssNr", "SkinMaskSource"));
+    DlssNrRegionLookMode.set_from_config(readUInt("DlssNr", "RegionLookMode"));
+    DlssNrRegionToneSkin.set_from_config(readFloat("DlssNr", "RegionToneSkin"));
+    DlssNrRegionStructureSkin.set_from_config(readFloat("DlssNr", "RegionStructureSkin"));
+    DlssNrRegionToneRest.set_from_config(readFloat("DlssNr", "RegionToneRest"));
+    DlssNrRegionStructureRest.set_from_config(readFloat("DlssNr", "RegionStructureRest"));
     DlssNrDepthFade.set_from_config(readBool("DlssNr", "DepthFade"));
     DlssNrDepthFadeFarStart.set_from_config(readFloat("DlssNr", "DepthFadeFarStart"));
     DlssNrDepthFadeFarEnd.set_from_config(readFloat("DlssNr", "DepthFadeFarEnd"));
@@ -1814,6 +1819,13 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "EnvironmentColour", GetFloatValue(c.DlssNrEnvironmentColour.value_for_config()).c_str());
     out.SetValue("DlssNr", "ShowSkinMask", GetBoolValue(c.DlssNrShowSkinMask.value_for_config()).c_str());
     out.SetValue("DlssNr", "SkinMaskSource", GetIntValue(c.DlssNrSkinMaskSource.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionLookMode", GetIntValue(c.DlssNrRegionLookMode.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionToneSkin", GetFloatValue(c.DlssNrRegionToneSkin.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionStructureSkin",
+                 GetFloatValue(c.DlssNrRegionStructureSkin.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionToneRest", GetFloatValue(c.DlssNrRegionToneRest.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionStructureRest",
+                 GetFloatValue(c.DlssNrRegionStructureRest.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFade", GetBoolValue(c.DlssNrDepthFade.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarStart", GetFloatValue(c.DlssNrDepthFadeFarStart.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarEnd", GetFloatValue(c.DlssNrDepthFadeFarEnd.value_for_config()).c_str());
@@ -2143,6 +2155,11 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("Pass3AutoMask", DlssNrPass3AutoMask),
         NR_PROFILE_FIELD("SkinProtection", DlssNrSkinProtection),
         NR_PROFILE_FIELD("SkinMaskSource", DlssNrSkinMaskSource),
+        NR_PROFILE_FIELD("RegionLookMode", DlssNrRegionLookMode),
+        NR_PROFILE_FIELD("RegionToneSkin", DlssNrRegionToneSkin),
+        NR_PROFILE_FIELD("RegionStructureSkin", DlssNrRegionStructureSkin),
+        NR_PROFILE_FIELD("RegionToneRest", DlssNrRegionToneRest),
+        NR_PROFILE_FIELD("RegionStructureRest", DlssNrRegionStructureRest),
         NR_PROFILE_FIELD("SkinToneEnabled", DlssNrSkinToneEnabled),
         NR_PROFILE_FIELD("SkinDetail", DlssNrSkinDetail),
         NR_PROFILE_FIELD("SkinColour", DlssNrSkinColour),
