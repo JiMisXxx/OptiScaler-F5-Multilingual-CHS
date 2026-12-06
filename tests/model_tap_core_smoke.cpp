@@ -12,6 +12,7 @@
 
 #include "../OptiScaler/dlssnr/ModelTapCore.h"
 #include "../OptiScaler/dlssnr/ModelTapData.h"
+#include "../OptiScaler/dlssnr/ModelTapDataB.h"
 #include "../OptiScaler/dlssnr/ModelTapRecKey.h"
 
 using namespace ModelTap;
@@ -143,7 +144,7 @@ struct Rig
     int launchStatus = 0;
     Action last;
     Rig(bool allowAny = true, unsigned stage = ModelTapData::kStageBlocks, int failLimit = 5, int learn = 2)
-        : t(&host, stage, failLimit, learn)
+        : t(&host, stage, failLimit, learn, (int) ModelTapDataB::kStageBlocks)
     {
         t.AllowAnyKernelSet(allowAny);
     }
@@ -870,8 +871,115 @@ static void SkipsAndRearm()
     }
 }
 
+// The small network (Model B): no blocks between the 256-channel upsample and the writer, its own readout, and a kernel set that
+// is not on any tested list yet (the placeholder never matches)
+static void ModelB()
+{
+    Shape big, small;
+    small.chained = (int) ModelTapDataB::kStageBlocks;
+    small.extra = 2;
+    small.rows = 48;
+    small.cols = 88; // another grid than the main network's, taken from the writer's parameters like Model A's
+    small.ptr = 0x7400000000ull;
+
+    Check(ModelTapDataB::kStageBlocks == 0 && ModelTapData::kStageBlocks == 6, "stage block counts: small 0, main 6");
+    bool finite = true;
+    for (float v : ModelTapDataB::kWeights)
+        finite &= std::isfinite(v);
+    Check(finite && std::isfinite(ModelTapDataB::kBias) && ModelTapDataB::kGain == 1.f &&
+              sizeof(ModelTapDataB::kWeights) / sizeof(float) == 256,
+          "Model B readout numbers: 256 finite weights, bias, gain 1");
+    Check(sizeof(kTestedKernelSetsB) / sizeof(kTestedKernelSetsB[0]) == 1 && kTestedKernelSetsB[0] == 0,
+          "Model B tested list is the placeholder 0 (never matches)");
+
+    {   // read like Model A once its set is allowed: the action names the network and the grid of its own writer
+        Rig r(true);
+        int n = 0;
+        for (int i = 0; i < 6; i++)
+            n += r.Play(small) ? 1 : 0;
+        Check(n == 4 && r.reads == 4, "Model B is learned and read (" + std::to_string(n) + ")");
+        Check(r.last.net == 1 && r.last.rows == 48 && r.last.cols == 88 && r.last.ntok == 48u * 88u,
+              "the action says Model B and its grid");
+        Check(r.host.Count("Model B") >= 1 && r.host.Count("reading starts") == 1, "the learned line names Model B");
+        const std::string st = Tracker::StatusLine(r.t.Snapshot(), true, true);
+        Check(st == "reading Model B", "status names the model: " + st);
+        Check(r.t.Snapshot().networksSkipped == 0, "Model B evaluations are not 'skipped networks'");
+    }
+    {   // the placeholder list: learned, never read, one log line with the hash and the launch counts, the file stays on
+        Rig r(false);
+        for (int i = 0; i < 12; i++)
+            r.Play(small);
+        Check(r.reads == 0, "Model B: no read while its kernel set is unlisted");
+        Check(r.host.Count("kernel set not tested yet") == 1 && r.host.Count("Model B") == 1, "one line, naming Model B");
+        char want[32];
+        std::snprintf(want, sizeof want, "%016llx", r.t.LastKernelSet());
+        Check(r.t.LastKernelSet() != 0 && r.host.Count(want) == 1, "the line gives the hash");
+        Check(r.host.Count("launches") == 1 && r.host.Count("the writer is launch") == 1, "the line gives the launch counts");
+        Check(!r.t.Disabled(1) && !r.t.Snapshot().off, "the file is not switched off by it");
+        const std::string st = Tracker::StatusLine(r.t.Snapshot(), false, true);
+        Check(st.find("Model B: kernel set not recognised yet") != std::string::npos, "status says it in words: " + st);
+        // adding the hash (what filling the placeholder does) lets it read
+        Rig w(false);
+        w.t.AllowKernelSet(r.t.LastKernelSet());
+        for (int i = 0; i < 6; i++)
+            w.Play(small);
+        Check(w.reads == 4 && w.last.net == 1, "with its hash on the list Model B is read");
+    }
+    {   // Model A and Model B in turn on two passes (Pass2Preset 2): each is read with its own readout, A needs only its own listing
+        Rig a0(false);
+        for (int i = 0; i < 6; i++)
+            a0.Play(big);
+        const unsigned long long setA = a0.t.LastKernelSet();
+        Rig r(false);
+        r.t.AllowKernelSet(setA);
+        Shape p1 = small;
+        p1.pass = 1;
+        int nets[2] = {};
+        for (int i = 0; i < 24; i++)
+        {
+            const bool isB = i & 1;
+            if (r.Play(isB ? p1 : big, isB ? (void*) 0x20 : (void*) 0x10))
+                ++nets[r.last.net];
+        }
+        Check(nets[0] == 10 && nets[1] == 0, "A is read, the unlisted B is not (" + std::to_string(nets[0]) + "/" + std::to_string(nets[1]) + ")");
+        Check(!r.t.Disabled(1), "the unlisted B never switches the main network's reader off");
+        const std::string st = Tracker::StatusLine(r.t.Snapshot(), true, true);
+        Check(st.find("reading Model A") == 0 && st.find("Model B: kernel set not recognised yet") != std::string::npos,
+              "status: reads A, says B is not recognised: " + st);
+        // now B's hash too: both are read, the action names the pass and network of each
+        Rig both(false);
+        both.t.AllowKernelSet(setA);
+        both.t.AllowKernelSet(r.t.LastKernelSet());
+        int cnt[2] = {};
+        int passOf[2] = { -1, -1 };
+        Rig bset(false);
+        for (int i = 0; i < 6; i++)
+            bset.Play(small);
+        both.t.AllowKernelSet(bset.t.LastKernelSet());
+        for (int i = 0; i < 24; i++)
+        {
+            const bool isB = i & 1;
+            if (both.Play(isB ? p1 : big, isB ? (void*) 0x20 : (void*) 0x10))
+            {
+                ++cnt[both.last.net];
+                passOf[both.last.net] = both.last.pass;
+            }
+        }
+        Check(cnt[0] == 10 && cnt[1] == 10 && passOf[0] == 0 && passOf[1] == 1, "both networks read on their own passes");
+    }
+    {   // a block count that is neither network's stays a plain skip
+        Rig r(true);
+        Shape odd = small;
+        odd.chained = 1;
+        for (int i = 0; i < 12; i++)
+            r.Play(odd);
+        Check(r.reads == 0 && !r.t.Disabled(1) && r.t.Snapshot().networksSkipped == 12, "another block count: skipped, counted");
+    }
+}
+
 int main()
 {
+    ModelB();
     ClearResets();
     KernelSets();
     Passes();

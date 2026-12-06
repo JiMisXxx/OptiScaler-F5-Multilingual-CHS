@@ -3,6 +3,7 @@
 #include "ModelTapCore.h"
 #include "ModelTapRecKey.h"
 #include "ModelTapData.h"
+#include "ModelTapDataB.h"
 #include "ModelTapKernel.h"
 
 #include <State.h>
@@ -248,10 +249,13 @@ std::atomic<int> g_failInstalls { 0 };
 class Impl final : public Host
 {
   public:
-    Impl() : tracker_(this, ModelTapData::kStageBlocks)
+    Impl() : tracker_(this, ModelTapData::kStageBlocks, 5, 2, (int) ModelTapDataB::kStageBlocks)
     {
         for (int k = 0; k < 256; k++)
+        {
             weightsBuffer_[k] = ModelTapData::kWeights[LogicalOf(k)];
+            weightsBufferB_[k] = ModelTapDataB::kWeights[LogicalOf(k)];
+        }
         for (const auto& r : ModelTapData::kRecords)
             records_.push_back({ r.length, r.prefix, r.full });
         HMODULE self = nullptr;
@@ -867,9 +871,12 @@ class Impl final : public Host
         p.dst = pl.dst;
         p.ntok = pl.act.ntok;
         p.nfrag = pl.act.ntok / 32;
-        p.bias = ModelTapData::kBias;
-        p.gain = ModelTapData::kGain;
-        memcpy(p.w, weightsBuffer_, sizeof p.w);
+        // the readout of the network this evaluation belongs to (0 = Model A, the main network; 1 = Model B, the small
+        // one)
+        const bool modelB = pl.act.net == 1;
+        p.bias = modelB ? ModelTapDataB::kBias : ModelTapData::kBias;
+        p.gain = modelB ? ModelTapDataB::kGain : ModelTapData::kGain;
+        memcpy(p.w, modelB ? weightsBufferB_ : weightsBuffer_, sizeof p.w);
         LaunchParams k = { pl.fn, { (pl.act.ntok + 127) / 128, 1, 1 }, { 128, 1, 1 }, 0, &p, (unsigned) sizeof p };
         sc.status = launch(list, &k, 1); // the original call: our own hook never sees it
         if (!CallGuarded(&SettleThunk, &sc))
@@ -1090,6 +1097,7 @@ class Impl final : public Host
     Own own_[kMaxOwn];
     std::vector<RecEntry> records_;
     float weightsBuffer_[256] = {};
+    float weightsBufferB_[256] = {};
     bool ownFullSaid_ = false;
     ID3D12Device* curDev_ = nullptr; // the device of the launch being analysed (lock held)
     const void* features_[kPass] = {};

@@ -21,6 +21,10 @@
 // (ModelTapCore.h). The barrier between the model's kernels is only used for kernel sets that were tested
 // (ModelTapCore.h, kTestedKernelSets); any other model stays unread, with one log line that gives its kernel set.
 //
+// Two networks have a readout: the main one (Model A) and the small one (Model B, ModelTapDataB.h), told apart by the
+// number of blocks before the writer. Model B's kernel set is not on its tested list yet (a placeholder that never
+// matches), so it is learned but not read until a game run has named its set in the log.
+//
 // Reading the scores (for the stories that use them): GetOutput gives the buffer and the grid of the latest read of one
 // pass (pass 0 unless Pass2Preset / Pass3Preset run more passes in one frame; every pass has its own buffer). The
 // buffer holds one float per token in raster order (row by row, cols x rows tokens, one token = 16 x 16 pixels of the

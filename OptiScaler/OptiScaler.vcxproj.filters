@@ -2277,6 +2277,7 @@
     <ClInclude Include="shaders\dlssnr\DlssNr_RegionLook.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\ModelTapCore.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\ModelTapData.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapDataB.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\ModelTapKernel.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\ModelTapRecKey.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_AllocatorEpochs.h"><Filter>Header Files</Filter></ClInclude>

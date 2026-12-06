@@ -205,7 +205,8 @@ inline const char* ReasonText(Reason r)
         "our buffers could not be created",
         "the launch after the writer is not the 128-channel upsample reading the same pointer",
         "more than one writer-like launch in one evaluation",
-        "the 1/16 decoder stage does not have the main network's block count (small network?): no readout for it",
+        "the 1/16 decoder stage does not have the block count of a network the reader knows (main or small): no "
+        "readout for it",
         "the tensor address keeps changing within one pass (a second evaluation slot, or the model re-creating its "
         "buffers): reads are skipped until it holds still",
         "a fault inside the tap's own code",
@@ -256,6 +257,7 @@ struct Action
 {
     bool read = false; // launch our kernel now
     int mod = 0, pass = 0;
+    int net = 0; // which network's readout: 0 = the main network (Model A), 1 = the small one (Model B)
     unsigned long long src = 0;
     unsigned ntok = 0, rows = 0, cols = 0;
 };
@@ -298,6 +300,15 @@ inline constexpr unsigned long long kTestedKernelSets[] = {
     0x4beb29b5778793cbull,
 };
 
+// The same list for the small network (Model B, a preset the model's second pass can use; 79 launches, the writer is
+// launch 71). Its kernel set has NOT been seen in a game yet, so there is no number here: the entry below is a
+// PLACEHOLDER THAT NEVER MATCHES (a kernel set number is never 0). The reader therefore stays off for Model B, and the
+// log says "kernel set not tested yet: <hash>" with its hash once the shape is learned in a game run. Replace the 0
+// with that number after the barrier has been checked on that run.
+inline constexpr unsigned long long kTestedKernelSetsB[] = {
+    0ull, // placeholder, off until filled
+};
+
 class Tracker
 {
   public:
@@ -305,8 +316,10 @@ class Tracker
     static constexpr int kPasses = 3;
     static constexpr int kMaxTokens = 512 * 512;
 
-    Tracker(Host* host, unsigned stageBlocks, int failLimit = 5, int learnCount = 2)
-        : host_(host), stageBlocks_(stageBlocks), failLimit_((std::max) (1, failLimit)),
+    // stageBlocks: the main network's block count between the 256-channel upsample and the writer; stageBlocksB: the
+    // small network's (-1 = no readout for it)
+    Tracker(Host* host, unsigned stageBlocks, int failLimit = 5, int learnCount = 2, int stageBlocksB = -1)
+        : host_(host), stageBlocks_(stageBlocks), stageBlocksB_(stageBlocksB), failLimit_((std::max) (1, failLimit)),
           learnCount_((std::max) (1, learnCount))
     {
     }
@@ -340,6 +353,8 @@ class Tracker
         bool direct = false; // the first one was switched off outright (a reason), not by a run of failures
         long long networksSkipped = 0;
         long long slotSkipped = 0; // reads skipped while the tensor address kept changing (self-healing, not off)
+        int lastNet = -1;          // the network of the latest read: 0 = Model A, 1 = Model B, -1 = none yet
+        unsigned unlistedNets = 0; // bit n: a shape of network n was learned whose kernel set is not on its tested list
     };
     Summary Snapshot() const
     {
@@ -359,6 +374,8 @@ class Tracker
             }
         s.networksSkipped = networksSkipped_;
         s.slotSkipped = slotSkipped_;
+        s.lastNet = lastNet_;
+        s.unlistedNets = unlistedNets_;
         return s;
     }
     static const char* TextOf(Reason r) { return ReasonText(r); }
@@ -377,15 +394,22 @@ class Tracker
                               TextOf(sum.lastFailure));
             off = text;
         }
+        // Model B's tested list is a placeholder until a game run names its kernel set: say so in words
+        const std::string unlisted = (sum.unlistedNets & 2u)   ? "Model B: kernel set not recognised yet"
+                                     : (sum.unlistedNets & 1u) ? "Model A: kernel set not recognised yet"
+                                                               : "";
         if (reading)
         {
+            const char* who = sum.lastNet == 1 ? "Model B" : "Model A";
             if (sum.networksSkipped > 0)
                 std::snprintf(text, sizeof text,
-                              "reading (%lld evaluations of a network with no readout, the small one, passed over)",
+                              "reading %s (%lld evaluations of a network with no readout passed over)", who,
                               sum.networksSkipped);
             else
-                std::snprintf(text, sizeof text, "reading");
+                std::snprintf(text, sizeof text, "reading %s", who);
             std::string s = text;
+            if (!unlisted.empty())
+                s += "; " + unlisted;
             if (sum.slotSkipped > 0)
                 s += "; " + std::to_string(sum.slotSkipped) + " reads skipped while the address kept changing";
             if (sum.off)
@@ -403,8 +427,10 @@ class Tracker
         }
         if (madeFailed)
             return "our kernel or buffers could not be made on this GPU (see log)";
+        if (!unlisted.empty())
+            return "no reading yet: " + unlisted + " (see log)";
         if (sum.networksSkipped > 0)
-            return "no reading yet: the networks seen so far have no readout (small network skipped)";
+            return "no reading yet: the networks seen so far have no readout";
         return any ? "ready, not reading yet (see log)" : "waiting for the model";
     }
     bool Learned(int mod) const
@@ -425,6 +451,9 @@ class Tracker
         unsigned long long hash = 0;
         unsigned long long setHash = 0;
         int good = 0; // how often the follower was right (-1 = never use)
+        int net = 0;  // 0 = main network, 1 = small network
+        unsigned launches =
+            0; // launches of the whole evaluation (counter clear to post block), 0 = not seen to the end
     };
     struct Mod
     {
@@ -443,7 +472,7 @@ class Tracker
         bool active = false, writerSeen = false, awaitFollower = false, acted = false, namesOverflow = false,
              readAsked = false, failed = false;
         unsigned ordinal = 0, epoch = 0, writerParams = 0;
-        int mod = 0, pass = 0, chained256 = -1, nameN = 0;
+        int mod = 0, pass = 0, net = 0, chained256 = -1, nameN = 0;
         unsigned long long hash = 0, writerPtr = 0, writerHash = 0, lastTick = 0;
         unsigned long long names[kNames] = {};
     };
@@ -479,15 +508,22 @@ class Tracker
         else
             e->names[e->nameN++] = h;
     }
-    bool SetAllowed(unsigned long long h) const
+    bool SetAllowed(unsigned long long h, int net) const
     {
         if (allowAny_)
             return true;
         if (!h)
             return false;
-        for (unsigned long long a : kTestedKernelSets)
-            if (a == h)
-                return true;
+        if (net == 1)
+        {
+            for (unsigned long long a : kTestedKernelSetsB)
+                if (a != 0 && a == h) // the placeholder 0 never matches
+                    return true;
+        }
+        else
+            for (unsigned long long a : kTestedKernelSets)
+                if (a == h)
+                    return true;
         for (unsigned long long a : extraAllowed_)
             if (a == h)
                 return true;
@@ -506,11 +542,14 @@ class Tracker
 
     Host* host_;
     unsigned stageBlocks_;
+    int stageBlocksB_;
     int failLimit_, learnCount_;
     Mod mods_[kMaxMods];
     Eval eval_[8];
     unsigned shapeEpoch_ = 0;
     long long reads_ = 0, networksSkipped_ = 0, slotSkipped_ = 0;
+    int lastNet_ = -1;
+    unsigned unlistedNets_ = 0;
     unsigned reasonLogged_ = 0;
     unsigned long long lastSet_ = 0, setSaid_[8] = {};
     int setSaidN_ = 0;
@@ -608,6 +647,7 @@ inline void Tracker::ReadResult(void* cl, const Action& act, int status)
     }
     if (Eval* e = EvalFor(cl, false))
         e->acted = true;
+    lastNet_ = act.net;
     ++reads_;
 }
 
@@ -694,6 +734,8 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         const bool right = have && fi.kind == Kind::Reader && q0 == e->writerPtr;
         Shape* s = FindShape(m, e->writerHash, true);
         if (s)
+            s->net = e->net;
+        if (s)
         {
             if (right)
             {
@@ -706,15 +748,16 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                     {
                         lastSet_ = s->setHash;
                         char line[320];
-                        if (m.disabled && SetAllowed(s->setHash))
+                        if (m.disabled && SetAllowed(s->setHash, s->net))
                         { // a shape of a known kernel set was learned after the reader gave up: it starts again
                             m.disabled = false;
                             m.failRun = 0;
                             Say("reader starts again: an evaluation shape was learned");
                         }
-                        if (!SetAllowed(s->setHash))
+                        if (!SetAllowed(s->setHash, s->net))
                         { // learned, but never read: the barrier has not been tested with these kernels
                             s->good = -1;
+                            unlistedNets_ |= 1u << (s->net & 1);
                             bool said = false;
                             for (int i = 0; i < setSaidN_; i++)
                                 said |= setSaid_[i] == s->setHash;
@@ -723,18 +766,21 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                                 if (setSaidN_ < 8)
                                     setSaid_[setSaidN_++] = s->setHash;
                                 std::snprintf(line, sizeof line,
-                                              "kernel set not tested yet: %016llx (model file %s): the reader stays "
-                                              "off for it",
-                                              s->setHash, host_->ModId(mi));
+                                              "kernel set not tested yet: %016llx (model file %s, %s, %u launches, "
+                                              "the writer is launch %u): unknown kernel set, the reader stays off "
+                                              "for it",
+                                              s->setHash, host_->ModId(mi), s->net == 1 ? "Model B" : "Model A",
+                                              s->launches, e->ordinal - 1);
                                 host_->Log(line);
                             }
                         }
                         else
                         {
                             std::snprintf(line, sizeof line,
-                                          "evaluation shape learned for model file %s (writer is launch %u of the "
+                                          "evaluation shape learned for model file %s (%s, writer is launch %u of the "
                                           "evaluation, kernel set %016llx): reading starts",
-                                          host_->ModId(mi), e->ordinal - 1, s->setHash);
+                                          host_->ModId(mi), s->net == 1 ? "Model B" : "Model A", e->ordinal - 1,
+                                          s->setHash);
                             host_->Log(line);
                         }
                     }
@@ -766,6 +812,9 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
     case Kind::Post:
         if (!e->writerSeen)
             Note(R_NOWRITER);
+        else if (Shape* ps = FindShape(m, e->writerHash, false))
+            if (!ps->launches)
+                ps->launches = e->ordinal + 1; // the counter clear is not counted in the ordinal
         e->active = false;
         break;
     case Kind::Writer:
@@ -838,10 +887,16 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         }
         if (w != 1)
             break; // readout not looked up yet: only watch
-        if (e->chained256 != (int) stageBlocks_)
+        // Which network this is, from its block count: the main one (Model A) or the small one (Model B)
+        int net = -1;
+        if (e->chained256 == (int) stageBlocks_)
+            net = 0;
+        else if (stageBlocksB_ >= 0 && e->chained256 == stageBlocksB_)
+            net = 1;
+        if (net < 0)
         {
-            std::snprintf(t, sizeof t, "%d blocks after the upsample, the readout expects %u", e->chained256,
-                          stageBlocks_);
+            std::snprintf(t, sizeof t, "%d blocks after the upsample, the readout expects %u (main) or %d (small)",
+                          e->chained256, stageBlocks_, stageBlocksB_);
             // Not a failure: another network of the model (the small one, another pass's preset) has no readout, and
             // its evaluations come between the ones we do read. Said once, counted, never counted toward switching off.
             Note(R_BLOCKS, t);
@@ -849,8 +904,11 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             break;
         }
         e->writerPtr = ptr;
+        e->net = net;
         e->awaitFollower = true;
         Shape* s = FindShape(m, e->writerHash, false);
+        if (s)
+            s->net = net;
         if (!s || s->good < learnCount_)
             break; // not learned yet: only watch
         if (m.disabled || !host_->OwnReady())
@@ -901,6 +959,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         e->readAsked = true;
         act.mod = mi;
         act.pass = ps;
+        act.net = net;
         act.src = ptr;
         act.ntok = ntok;
         act.rows = rows;

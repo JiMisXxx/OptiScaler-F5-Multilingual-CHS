@@ -77,6 +77,7 @@ extern "C" __declspec(dllexport) int FakeCreateFunction(CreateCb cb, void* dev, 
 #include "../OptiScaler/dlssnr/ModelTap.h"
 #include "../OptiScaler/dlssnr/ModelTapCore.h"
 #include "../OptiScaler/dlssnr/ModelTapData.h"
+#include "../OptiScaler/dlssnr/ModelTapDataB.h"
 #include "../OptiScaler/dlssnr/ModelTapRecKey.h"
 
 #pragma comment(lib, "d3d12.lib")
@@ -547,20 +548,23 @@ static std::vector<float> Fetch(ID3D12Resource* res, unsigned ntok)
     g_rb->Unmap(0, &none);
     return out;
 }
-static const float* WBuffer()
+static const float* WBuffer(bool modelB = false)
 {
-    static float w[256];
+    static float w[2][256];
     static bool done = false;
     if (!done)
     {
         for (int k = 0; k < 256; k++)
-            w[k] = ModelTapData::kWeights[LogicalOf(k)];
+        {
+            w[0][k] = ModelTapData::kWeights[LogicalOf(k)];
+            w[1][k] = ModelTapDataB::kWeights[LogicalOf(k)];
+        }
         done = true;
     }
-    return w;
+    return w[modelB ? 1 : 0];
 }
 // max relative difference to the CPU reference; -1 if the tap has nothing for this pass
-static double CompareScores(int pass, const std::vector<unsigned char>& ten, unsigned ntok, unsigned cols, unsigned rows, unsigned long long* evalOut = nullptr)
+static double CompareScores(int pass, const std::vector<unsigned char>& ten, unsigned ntok, unsigned cols, unsigned rows, unsigned long long* evalOut = nullptr, bool modelB = false)
 {
     Output o;
     if (!GetOutput(o, pass))
@@ -573,7 +577,8 @@ static double CompareScores(int pass, const std::vector<unsigned char>& ten, uns
     double mx = 0;
     for (unsigned t = 0; t < ntok; t++)
     {
-        const double ref = ReferenceScore(ten.data(), ntok, t, WBuffer(), ModelTapData::kBias, ModelTapData::kGain);
+        const double ref = modelB ? ReferenceScore(ten.data(), ntok, t, WBuffer(true), ModelTapDataB::kBias, ModelTapDataB::kGain)
+                                  : ReferenceScore(ten.data(), ntok, t, WBuffer(), ModelTapData::kBias, ModelTapData::kGain);
         const double d = std::fabs(got[t] - ref) / (std::max)(1.0, std::fabs(ref));
         mx = (!(d == d)) ? 1e9 : (std::max)(mx, d);
     }
@@ -643,7 +648,7 @@ static bool Exact(unsigned rows, unsigned cols, const char* label)
     Check(LogHas("evaluation shape learned") && LogHas("ready: our kernel"), "shape learned, kernel and buffers made");
     std::printf("    setup: %s\n", LogLine("ready: our kernel").c_str());
     Check(OnceEach() && !LogHas("switched off"), "nothing skipped twice, nothing switched off");
-    Check(std::string(ModelTap::Status()) == "reading", "status says reading");
+    Check(std::string(ModelTap::Status()) == "reading Model A", "status says reading Model A");
     {
         Output od;
         Check(GetOutput(od, 0, dev) && od.device == dev, "asked for our device: its read");
@@ -1300,6 +1305,87 @@ static bool CaseSmallNetInTurn()
     Check(LogHas("switched off after 5 failures") && off.find("reading") == 0 && off.find("1 model file off (off after") != std::string::npos, "real failures switch it off, the status names it: " + off);
     return true;
 }
+// The small network (Model B): another block count, another grid, its own readout; its kernel set is a placeholder on the
+// tested list, so it is read only after the test lets it
+static Shape ModelBShape()
+{
+    Shape b;
+    b.chained = (int) ModelTapDataB::kStageBlocks;
+    b.extra = 2;
+    b.rows = 48;
+    b.cols = 88;
+    return b;
+}
+static bool CaseModelB()
+{
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape b = ModelBShape();
+    Allow(b);
+    Arena a = MakeArena();
+    auto ten = RandomTensor(b.ntok(), 77);
+    PutTensor(a, b.tensorOffset, ten);
+    Play(in, b, a, 8);
+    unsigned long long evals = 0;
+    const double mx = CompareScores(0, ten, b.ntok(), b.cols, b.rows, &evals, true);
+    Check(mx >= 0 && mx < 1e-4, "Model B: scores equal the CPU reference with its own weights (max relative difference " + std::to_string(mx) + ")");
+    Check(evals == 6, "Model B: reading starts at the third evaluation (" + std::to_string(evals) + ")");
+    Check(LogHas("Model B") && LogHas("reading starts"), "the learned line names Model B");
+    Check(std::string(ModelTap::Status()) == "reading Model B", "status says reading Model B: " + ModelTap::Status());
+    Check(OnceEach() && !LogHas("switched off") && !LogHas("block count"), "nothing skipped, nothing switched off");
+    return true;
+}
+static bool CaseModelBUnlisted()
+{ // not allowed (the placeholder never matches): learned, never read, one line that names the hash and the launch counts
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape b = ModelBShape();
+    Arena a = MakeArena();
+    auto ten = RandomTensor(b.ntok(), 78);
+    PutTensor(a, b.tensorOffset, ten);
+    Play(in, b, a, 10);
+    Output o;
+    Check(!GetOutput(o, 0), "no read on an unlisted kernel set");
+    Check(LogCount("kernel set not tested yet") == 1 && LogHas("Model B") && LogHas("launches") && LogHas("unknown kernel set"), "one line: Model B, launches, unknown kernel set");
+    char want[32];
+    std::snprintf(want, sizeof want, "%016llx", ExpectedSet(b));
+    Check(LogHas(want), "the line names the set (the number a game run needs to read off)");
+    Check(!LogHas("switched off") && !LogHas("reading starts"), "not switched off, not reported as learned");
+    const std::string st = ModelTap::Status();
+    Check(st.find("Model B: kernel set not recognised yet") != std::string::npos, "status says it in words: " + st);
+    return true;
+}
+static bool CaseModelBInTurn()
+{ // Pass2Preset 2: the main network on pass 0 and the little one on pass 1, each read with its own readout and grid
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape big, little = ModelBShape();
+    Allow(big);
+    Allow(little);
+    Arena a = MakeArena(), b = MakeArena();
+    auto t0 = RandomTensor(big.ntok(), 31), t1 = RandomTensor(little.ntok(), 32);
+    PutTensor(a, big.tensorOffset, t0);
+    PutTensor(b, little.tensorOffset, t1);
+    int f0 = 0, f1 = 0;
+    Warm(in, big);
+    Warm(in, little);
+    for (int i = 0; i < 24; i++)
+    {
+        if (i & 1)
+            RunEvaluation(in, little, b.va + little.tensorOffset, &f1);
+        else
+            RunEvaluation(in, big, a.va + big.tensorOffset, &f0);
+        Flush();
+    }
+    const double m0 = CompareScores(0, t0, big.ntok(), big.cols, big.rows, nullptr, false);
+    const double m1 = CompareScores(1, t1, little.ntok(), little.cols, little.rows, nullptr, true);
+    Check(m0 >= 0 && m0 < 1e-4 && m1 >= 0 && m1 < 1e-4, "pass 0 is exact with Model A's readout, pass 1 with Model B's");
+    Check(!LogHas("within one pass") && !LogHas("switched off") && !LogHas("block count"), "alternating networks: stays on, nothing skipped");
+    return true;
+}
 static bool CaseFault()
 { // a fault inside the tap's own analysis: it switches itself off, the lock is handed back, and the process goes on
     Prepare();
@@ -1630,6 +1716,9 @@ static const Case kCases[] = {
     { "multipass_alternating", CaseMultipass },
     { "small_network_in_turn", CaseSmallNetInTurn },
     { "recreate_cycles_pass_from_renderer", CaseRecreate },
+    { "model_b_exact", CaseModelB },
+    { "model_b_unlisted_placeholder", CaseModelBUnlisted },
+    { "model_b_in_turn_with_main", CaseModelBInTurn },
     { "fault_in_the_tap", CaseFault },
     { "foreign_launches", CaseForeign },
     { "two_model_files", CaseTwoModels },
