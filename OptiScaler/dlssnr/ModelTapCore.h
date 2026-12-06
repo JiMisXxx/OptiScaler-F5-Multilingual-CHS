@@ -14,9 +14,9 @@
 // has been seen LearnCount times with the expected follower, because the follower is only known afterwards.
 //
 // Tested kernel sets: the reader puts a barrier between kernels that hand work to each other through flags of their
-// own, and that is proven only on the kernels listed in kTestedKernelSets. An evaluation shape whose kernel set
-// (KernelSetHash below) is not in that list is learned but never read; the log gives its hash so it can be added after
-// a test run.
+// own, and that is proven only on the kernels listed in the profile table (ModelTapProfiles.h). An evaluation shape
+// whose kernel set (KernelSetHash below) is not in that list is learned but never read; the log gives its hash so it
+// can be added after a test run.
 //
 // Passes: with several Neural Rendering passes in one frame (Pass2Preset / Pass3Preset) every pass is a feature of its
 // own with its own tensor address, so the address alternates A, B, A, B on the same model file. The glue names the pass
@@ -27,6 +27,8 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+#include "ModelTapProfiles.h"
 
 namespace ModelTap
 {
@@ -291,22 +293,6 @@ inline unsigned long long KernelSetHash(const unsigned long long* names, int n, 
     return h ? h : 1;
 }
 
-// The kernel sets the reader's barrier has been tested with. Add a number here after a test run on a model that logged
-// "kernel set not tested yet". Both are the main network of the 310.9.16 model (tested in game): the full evaluation
-// (155 launches, the writer is launch 139) and the one with the bottleneck reused (113 launches, the writer is launch
-// 97).
-inline constexpr unsigned long long kTestedKernelSets[] = {
-    0x73489de9ca4ba309ull,
-    0x4beb29b5778793cbull,
-};
-
-// The same list for the small network (Model B, a preset the model's second pass can use; 79 launches, the writer is
-// launch 71). The entry below was learned from the NBA run of 2026-12-06 (79 launches, writer 71). A kernel set not
-// listed stays off, and the log says "kernel set not tested yet: <hash>".
-inline constexpr unsigned long long kTestedKernelSetsB[] = {
-    0x023e4904a1f30236ull,
-};
-
 class Tracker
 {
   public:
@@ -512,16 +498,8 @@ class Tracker
             return true;
         if (!h)
             return false;
-        if (net == 1)
-        {
-            for (unsigned long long a : kTestedKernelSetsB)
-                if (a == h)
-                    return true;
-        }
-        else
-            for (unsigned long long a : kTestedKernelSets)
-                if (a == h)
-                    return true;
+        if (ProfileForSet(h, net) != nullptr)
+            return true;
         for (unsigned long long a : extraAllowed_)
             if (a == h)
                 return true;
@@ -775,10 +753,10 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                         else
                         {
                             std::snprintf(line, sizeof line,
-                                          "evaluation shape learned for model file %s (%s, writer is launch %u of the "
-                                          "evaluation, kernel set %016llx): reading starts",
-                                          host_->ModId(mi), s->net == 1 ? "Model B" : "Model A", e->ordinal - 1,
-                                          s->setHash);
+                                          "evaluation shape learned for model file %s (%s, profile %s, writer is "
+                                          "launch %u of the evaluation, kernel set %016llx): reading starts",
+                                          host_->ModId(mi), s->net == 1 ? "Model B" : "Model A", ProfileName(s->net),
+                                          e->ordinal - 1, s->setHash);
                             host_->Log(line);
                         }
                     }

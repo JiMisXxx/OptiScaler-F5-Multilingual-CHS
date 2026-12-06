@@ -19,7 +19,7 @@
 // wrapper calls return at once. When on, it never takes the game down: anything it does not recognise or cannot do
 // leaves the model alone, says why once in the log, and a run of failures switches it off for that model file
 // (ModelTapCore.h). The barrier between the model's kernels is only used for kernel sets that were tested
-// (ModelTapCore.h, kTestedKernelSets); any other model stays unread, with one log line that gives its kernel set.
+// (the profile table, ModelTapProfiles.h); any other model stays unread, with one log line that gives its kernel set.
 //
 // Two networks have a readout: the main one (Model A) and the small one (Model B, ModelTapDataB.h), told apart by the
 // number of blocks before the writer. Model B's kernel set is not on its tested list yet (a placeholder that never

@@ -565,7 +565,7 @@ static void KernelSets()
     Check(ha != KernelSetHash(a, 3, false, 96, 16) && ha != KernelSetHash(a, 3, false, 88, 24), "parameter sizes are part of it");
     Check(KernelSetHash(a, 3, true, 88, 16) == 0 && KernelSetHash(a, 0, false, 88, 16) == 0, "too many names / none: 0, never allowed");
     Check(ha == 0x94fe36718f9b850cull, "known answer for three made-up names (algorithm changed? then every tested hash is stale): " + std::to_string(ha));
-    Check(sizeof(kTestedKernelSets) / sizeof(kTestedKernelSets[0]) == 2 && kTestedKernelSets[0] && kTestedKernelSets[1], "the tested list holds the two main-network sets");
+    Check(ProfileForNet(0) != nullptr && ProfileForNet(0)->setCount == 2 && ProfileForNet(0)->sets[0] && ProfileForNet(0)->sets[1], "the stock Model A profile lists the two main-network sets");
 
     // an evaluation whose set is not listed is learned but never read; one line gives its hash
     Rig r(false);
@@ -889,7 +889,7 @@ static void ModelB()
     Check(finite && std::isfinite(ModelTapDataB::kBias) && ModelTapDataB::kGain == 1.f &&
               sizeof(ModelTapDataB::kWeights) / sizeof(float) == 256,
           "Model B readout numbers: 256 finite weights, bias, gain 1");
-    Check(sizeof(kTestedKernelSetsB) / sizeof(kTestedKernelSetsB[0]) == 1 && kTestedKernelSetsB[0] == 0x023e4904a1f30236ull,
+    Check(ProfileForNet(1) != nullptr && ProfileForNet(1)->setCount == 1 && ProfileForNet(1)->sets[0] == 0x023e4904a1f30236ull,
           "Model B tested list holds the kernel set learned in the NBA run (023e4904a1f30236)");
 
     {   // read like Model A once its set is allowed: the action names the network and the grid of its own writer
@@ -901,6 +901,7 @@ static void ModelB()
         Check(r.last.net == 1 && r.last.rows == 48 && r.last.cols == 88 && r.last.ntok == 48u * 88u,
               "the action says Model B and its grid");
         Check(r.host.Count("Model B") >= 1 && r.host.Count("reading starts") == 1, "the learned line names Model B");
+        Check(r.host.Count("profile stock Model B") == 1, "the learned line names the profile");
         const std::string st = Tracker::StatusLine(r.t.Snapshot(), true, true);
         Check(st == "reading Model B", "status names the model: " + st);
         Check(r.t.Snapshot().networksSkipped == 0, "Model B evaluations are not 'skipped networks'");
@@ -977,9 +978,49 @@ static void ModelB()
     }
 }
 
+// The profile table (ModelTapProfiles.h): the one list of what the reader may run on
+static void Profiles()
+{
+    Check(kProfileCount >= 2, "the table holds the stock Model A and Model B profiles");
+    bool shapeOk = true, weightsOk = true, namesOk = true, setsOk = true;
+    for (unsigned i = 0; i < kProfileCount; i++)
+    {
+        const Profile& p = kProfiles[i];
+        shapeOk &= (p.net == 0 || p.net == 1) && (p.elem == 1 || p.elem == 2);
+        namesOk &= p.name != nullptr && p.name[0] != 0 && p.fittedLook != nullptr && p.fittedLook[0] != 0;
+        weightsOk &= p.weights != nullptr && std::isfinite(p.bias) && std::isfinite(p.gain);
+        for (int k = 0; weightsOk && k < 256; k++)
+            weightsOk &= std::isfinite(p.weights[k]);
+        for (unsigned s = 0; s < p.setCount; s++)
+        {
+            setsOk &= p.sets[s] != 0;
+            for (unsigned j = 0; j < kProfileCount; j++)
+                for (unsigned t = 0; t < kProfiles[j].setCount; t++)
+                    if (!(i == j && s == t))
+                        setsOk &= kProfiles[j].sets[t] != p.sets[s]; // a hash is listed once
+        }
+    }
+    Check(shapeOk, "every profile: net 0 or 1, bytes per value 1 or 2");
+    Check(namesOk, "every profile has a name and a fitted look");
+    Check(weightsOk, "every profile has 256 finite weights, bias and gain");
+    Check(setsOk, "kernel set hashes are non-zero and listed once across the table");
+    Check(ProfileForNet(0) != nullptr && ProfileForNet(1) != nullptr && ProfileForNet(2) == nullptr, "a profile per network, none for others");
+    Check(ProfileForNet(0)->stageBlocks == 6 && ProfileForNet(1)->stageBlocks == 0, "stage block counts: Model A 6, Model B 0");
+    Check(ProfileForNet(0)->weights == ModelTapData::kWeights && ProfileForNet(1)->weights == ModelTapDataB::kWeights,
+          "the stock profiles carry the stock readouts");
+    Check(ProfileForSet(0x73489de9ca4ba309ull, 0) == ProfileForNet(0) && ProfileForSet(0x4beb29b5778793cbull, 0) == ProfileForNet(0),
+          "Model A's two kernel sets are listed");
+    Check(ProfileForSet(0x023e4904a1f30236ull, 1) == ProfileForNet(1), "Model B's kernel set is listed");
+    Check(ProfileForSet(0x023e4904a1f30236ull, 0) == nullptr && ProfileForSet(0x73489de9ca4ba309ull, 1) == nullptr,
+          "a set listed for one network does not count for the other");
+    Check(ProfileForSet(0x1234ull, 0) == nullptr && ProfileForSet(0, 0) == nullptr, "an unlisted hash or 0 has no profile");
+    Check(std::string(ProfileName(0)) == "stock Model A" && std::string(ProfileName(1)) == "stock Model B", "profile names");
+}
+
 int main()
 {
     ModelB();
+    Profiles();
     ClearResets();
     KernelSets();
     Passes();

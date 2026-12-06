@@ -4,6 +4,7 @@
 #include "ModelTapRecKey.h"
 #include "ModelTapData.h"
 #include "ModelTapDataB.h"
+#include "ModelTapProfiles.h"
 #include "ModelTapKernel.h"
 
 #include <State.h>
@@ -249,12 +250,12 @@ std::atomic<int> g_failInstalls { 0 };
 class Impl final : public Host
 {
   public:
-    Impl() : tracker_(this, ModelTapData::kStageBlocks, 5, 2, (int) ModelTapDataB::kStageBlocks)
+    Impl() : tracker_(this, ProfileForNet(0)->stageBlocks, 5, 2, (int) ProfileForNet(1)->stageBlocks)
     {
         for (int k = 0; k < 256; k++)
         {
-            weightsBuffer_[k] = ModelTapData::kWeights[LogicalOf(k)];
-            weightsBufferB_[k] = ModelTapDataB::kWeights[LogicalOf(k)];
+            weightsBuffer_[k] = ProfileForNet(0)->weights[LogicalOf(k)];
+            weightsBufferB_[k] = ProfileForNet(1)->weights[LogicalOf(k)];
         }
         for (const auto& r : ModelTapData::kRecords)
             records_.push_back({ r.length, r.prefix, r.full });
@@ -874,8 +875,9 @@ class Impl final : public Host
         // the readout of the network this evaluation belongs to (0 = Model A, the main network; 1 = Model B, the small
         // one)
         const bool modelB = pl.act.net == 1;
-        p.bias = modelB ? ModelTapDataB::kBias : ModelTapData::kBias;
-        p.gain = modelB ? ModelTapDataB::kGain : ModelTapData::kGain;
+        const Profile* profile = ProfileForNet(modelB ? 1 : 0);
+        p.bias = profile->bias;
+        p.gain = profile->gain;
         memcpy(p.w, modelB ? weightsBufferB_ : weightsBuffer_, sizeof p.w);
         LaunchParams k = { pl.fn, { (pl.act.ntok + 127) / 128, 1, 1 }, { 128, 1, 1 }, 0, &p, (unsigned) sizeof p };
         sc.status = launch(list, &k, 1); // the original call: our own hook never sees it

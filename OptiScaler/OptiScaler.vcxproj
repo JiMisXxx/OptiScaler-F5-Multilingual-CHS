@@ -320,6 +320,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\ModelTapCore.h" />
     <ClInclude Include="dlssnr\ModelTapData.h" />
     <ClInclude Include="dlssnr\ModelTapDataB.h" />
+    <ClInclude Include="dlssnr\ModelTapProfiles.h" />
     <ClInclude Include="dlssnr\ModelTapKernel.h" />
     <ClInclude Include="dlssnr\ModelTapRecKey.h" />
     <ClInclude Include="dlssnr\DlssNr_AllocatorEpochs.h" />
