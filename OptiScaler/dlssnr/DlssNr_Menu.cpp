@@ -5361,6 +5361,13 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
 }
 
 // Model passes and Colour.
+// Said under the Skin structure controls while the per-region look really runs: the model's second mode ignores them
+static void NoteSkinStructureUnused()
+{
+    if ((DlssNrRegionLook::Why) DlssNrRegionLook::gStatusWhy.load() == DlssNrRegionLook::Why::None)
+        ImGui::TextColored(kWarnAmber, "Not used while Tone and structure per region is on");
+}
+
 static void RenderPassesPage(Config* config, float menuResScale)
 {
     ImGui::PushItemWidth(220.0f * menuResScale);
@@ -5461,6 +5468,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
             config->DlssNrAutoMask = mask;
         HelpMarker("Uses the model's own skin detection for Skin structure. Accuracy varies. Separate from the "
                    "colour mask below.");
+        NoteSkinStructureUnused();
     }
 
     // Pass 2 and Pass 3: the same controls on their own keys, each only while that pass runs
@@ -5487,6 +5495,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##mask"))
             autoMask = std::optional<bool> {};
+        NoteSkinStructureUnused();
     };
 
     if (runningPasses >= 2)
@@ -5522,19 +5531,18 @@ static void RenderPassesPage(Config* config, float menuResScale)
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##mask"))
             settings.autoMask = std::optional<bool> {};
+        NoteSkinStructureUnused();
     }
 
     ImGui::TextWrapped(
         "Pass settings apply to SR and RR on DX12 and native Vulkan. The driver-proxy backend supports one pass.");
 
-    if (NrCard card("Colour: skin and non-skin (final edit)", menuResScale, false); card.IsOpen())
+    // The skin mask the controls below read: where it comes from, how steady it is, and a preview. It is used by the
+    // strength sliders, the input styles' Faces only and the per-region look, so it is not behind any of their
+    // switches.
+    const bool vulkanApi = State::Instance().api == API::Vulkan; // the Vulkan paths never run the model's mask
+    if (NrCard card("Skin mask", menuResScale, false); card.IsOpen())
     {
-        ImGui::TextWrapped("Adjust the final NR effect separately on skin and on everything else, split by a mask. "
-                           "Check the preview: no mask is perfect.");
-        bool filter = config->DlssNrSkinProtection.value_or_default();
-        if (ImGui::Checkbox("Separate skin / non-skin controls", &filter))
-            config->DlssNrSkinProtection = filter;
-
         static const char* sourceNames[] = { "Auto", "Colour test", "Model's skin mask" };
         int source = (int) DlssNrSkinMask::ClampSource(config->DlssNrSkinMaskSource.value_or_default());
         if (ImGui::Combo("Mask source", &source, sourceNames, IM_ARRAYSIZE(sourceNames)))
@@ -5547,10 +5555,9 @@ static void RenderPassesPage(Config* config, float menuResScale)
 
         // Which one is really in use, so a choice never silently differs from what runs
         const auto why = (DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load();
-        const bool vulkan = State::Instance().api == API::Vulkan; // the Vulkan paths never run the model's mask
-        const bool seen = DlssNrSkinMask::gStatusSeen.load() || vulkan;
-        const bool inUse = !vulkan && seen && why == DlssNrSkinMask::Why::None;
-        if (vulkan)
+        const bool seen = DlssNrSkinMask::gStatusSeen.load() || vulkanApi;
+        const bool inUse = !vulkanApi && seen && why == DlssNrSkinMask::Why::None;
+        if (vulkanApi)
             ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
         else if (seen)
             ImGui::TextDisabled("Mask in use: %s", DlssNrSkinMask::WhyText(why));
@@ -5558,10 +5565,43 @@ static void RenderPassesPage(Config* config, float menuResScale)
             ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
         if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
-                               vulkan ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
+                               vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
         ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
 
-        ImGui::BeginDisabled(!filter);
+        float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
+        if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))
+            config->DlssNrSkinMaskStability = DlssNrSkinMask::ClampStability(stability);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##maskstability"))
+            config->DlssNrSkinMaskStability = DlssNrSkinMask::kDefaultStability;
+        HelpMarker(std::format("How steady the model's skin mask is on a still picture. The model's skin score wobbles "
+                               "a little from frame to frame, and the mask flickers where it hovers near its "
+                               "threshold. Higher: more stable on a still picture, slightly slower to follow slow "
+                               "changes (a moving or quickly changing area follows at once). Default {:.1f}. Near "
+                               "1.0, slow-moving areas (1 to 4 pixels per frame) ghost more. 0 = off. Only the "
+                               "model's mask is steadied.",
+                               DlssNrSkinMask::kDefaultStability)
+                       .c_str());
+
+        // A fixed id: the checkbox keeps its state when the mask in use changes
+        bool preview = config->DlssNrShowSkinMask.value_or_default();
+        if (ImGui::Checkbox("Preview mask##skinpreview", &preview))
+            config->DlssNrShowSkinMask = preview;
+        HelpMarker("Paints the mask the controls use: white is skin. The line below names the mask in use.");
+        if (preview)
+            ImGui::TextDisabled("Preview shows: %s", inUse ? "the model's mask" : "the colour-based mask");
+    }
+
+    if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
+    {
+        ImGui::TextWrapped("Adjust the final NR effect separately on skin and on everything else, split by the mask "
+                           "above. Check the preview: no mask is perfect.");
+        bool filter = config->DlssNrSkinProtection.value_or_default();
+        if (ImGui::Checkbox("Separate skin / non-skin controls", &filter))
+            config->DlssNrSkinProtection = filter;
+        if (!filter)
+            ImGui::TextDisabled("Turn on Separate skin / non-skin controls to use these");
+
         if (ImGui::BeginTabBar("##skintabs"))
         {
             const auto slider = [](const char* label, auto& option)
@@ -5580,8 +5620,10 @@ static void RenderPassesPage(Config* config, float menuResScale)
                     "adds little, because the model changes colour little (it fades out in dark areas).");
             };
 
+            // The tabs stay usable; only the sliders are greyed while the switch above is off
             if (ImGui::BeginTabItem("Skin"))
             {
+                ImGui::BeginDisabled(!filter);
                 bool tone = config->DlssNrSkinToneEnabled.value_or_default();
                 if (ImGui::Checkbox("Allow skin tone / colour changes", &tone))
                     config->DlssNrSkinToneEnabled = tone;
@@ -5591,77 +5633,73 @@ static void RenderPassesPage(Config* config, float menuResScale)
                 ImGui::BeginDisabled(!tone);
                 slider("Skin colour", config->DlssNrSkinColour);
                 ImGui::EndDisabled();
+                if (filter && !tone)
+                    ImGui::TextDisabled("Skin colour is off while Allow skin tone / colour changes is off");
+                ImGui::EndDisabled();
                 ImGui::EndTabItem();
             }
 
             if (ImGui::BeginTabItem("Non-skin"))
             {
+                ImGui::BeginDisabled(!filter);
                 slider("Non-skin detail / lighting", config->DlssNrEnvironmentDetail);
                 slider("Non-skin colour", config->DlssNrEnvironmentColour);
+                ImGui::EndDisabled();
                 ImGui::EndTabItem();
             }
 
             ImGui::EndTabBar();
         }
-        {
-            float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
-            if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))
-                config->DlssNrSkinMaskStability = DlssNrSkinMask::ClampStability(stability);
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Reset##maskstability"))
-                config->DlssNrSkinMaskStability = DlssNrSkinMask::kDefaultStability;
-            HelpMarker("How steady the model's skin mask is on a still picture. The model's skin score wobbles a "
-                       "little from frame to frame, and the mask flickers where it hovers near its threshold. Higher: "
-                       "more stable on a still picture, slightly slower to follow slow changes (a moving or "
-                       "quickly changing area follows at once). 0 = off. Only the model's mask is steadied.");
-        }
-        // A fixed id: the checkbox keeps its state when the mask in use changes
-        bool preview = config->DlssNrShowSkinMask.value_or_default();
-        if (ImGui::Checkbox("Preview mask##skinpreview", &preview))
-            config->DlssNrShowSkinMask = preview;
-        HelpMarker("Paints the mask the controls use: white is skin. The line below names the mask in use.");
-        if (preview)
-            ImGui::TextDisabled("Preview shows: %s", inUse ? "the model's mask" : "the colour-based mask");
-        ImGui::EndDisabled();
     }
 
-    // Per-region Local tone / structure through the model's own control texture (S7.1 test, DlssNr_RegionLook.h)
-    if (NrCard card("Per-region tone / structure (test, Direct3D 12)", menuResScale, false); card.IsOpen())
+    // Tone and structure per region through the model's own control texture (S7.1 test, DlssNr_RegionLook.h)
+    if (NrCard card("Tone and structure per region", menuResScale, false); card.IsOpen())
     {
         const bool tapOn = ModelTap::Enabled();
-        ImGui::TextWrapped("Gives skin and the rest their own Local tone and Local structure, inside the model. It "
-                           "switches the model to its second mode: the Skin structure control no longer applies, and "
-                           "the picture differs a little from today's even at equal values.");
-        if (!tapOn)
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                               "Needs ModelSkinMask=true in OptiScaler.ini (a restart).");
-        ImGui::BeginDisabled(!tapOn);
+        const bool unavailable = vulkanApi || !tapOn;
+        ImGui::TextUnformatted("Skin and the rest get their own values.");
+        if (vulkanApi)
+            ImGui::TextColored(kWarnAmber, "Direct3D 12 only: not available on this API");
+        else if (!tapOn)
+            ImGui::TextColored(kWarnAmber, "Needs ModelSkinMask=true in OptiScaler.ini (a restart).");
+
+        ImGui::BeginDisabled(unavailable);
         bool on =
             DlssNrRegionLook::ClampMode(config->DlssNrRegionLookMode.value_or_default()) == DlssNrRegionLook::kModeOn;
-        if (ImGui::Checkbox("Per-region tone / structure (test, D3D12)", &on))
+        if (ImGui::Checkbox("Separate tone / structure for skin", &on))
             config->DlssNrRegionLookMode = on ? DlssNrRegionLook::kModeOn : DlssNrRegionLook::kModeOff;
         HelpMarker(
-            "The model gets a per-pixel texture instead of two global numbers. The skin mask comes from the model's "
-            "own evaluation of the frame before, so the region edges are one frame late on fast movement. "
-            "Before the first mask, and when the mask source is the colour test, the whole picture takes the "
-            "Rest values. One model pass only. The sliders below multiply Local tone and Local structure "
-            "per region, 0 to 3; the product value x multiplier is capped at 3, so skin can be raised above "
-            "the rest with a multiplier above 1. Values above 2 are untested in the model. No rebuild.");
-        ImGui::BeginDisabled(!on);
-        const auto multiplier = [](const char* label, CustomOptional<float>& option)
+            "Gives skin and the rest their own Local tone and Local structure, inside the model (test, Direct3D 12 "
+            "only). It switches the model to its second mode: the Skin structure control no longer applies, and the "
+            "picture differs a little from today's even at equal values. The model gets a per-pixel texture instead "
+            "of two global numbers. The skin mask comes from the model's own evaluation of the frame before, so the "
+            "region edges are one frame late on fast movement. Before the first mask, and when the mask source is "
+            "the colour test, the whole picture takes the Rest values. One model pass only. The sliders below "
+            "multiply Local tone and Local structure per region, 0 to 3; the product value x multiplier is capped "
+            "at 3, so skin can be raised above the rest with a multiplier above 1. Values above 2 are untested in "
+            "the model. Applies inside the model; the strength sliders apply to the output after it. No rebuild.");
+        ImGui::EndDisabled();
+
+        ImGui::BeginDisabled(unavailable || !on);
+        const auto multiplier = [](const char* label, const char* id, CustomOptional<float>& option)
         {
             float v = DlssNrRegionLook::ClampMultiplier(option.value_or_default());
-            if (ImGui::SliderFloat(label, &v, 0.0f, DlssNrRegionLook::kMultiplierMax, "%.2f"))
+            if (ImGui::SliderFloat(label, &v, 0.0f, DlssNrRegionLook::kMultiplierMax, "%.2fx"))
                 option = DlssNrRegionLook::ClampMultiplier(v);
             ImGui::SameLine();
-            const std::string resetId = std::string("Reset##region") + label;
+            const std::string resetId = std::string("Reset##region") + id;
             if (ImGui::SmallButton(resetId.c_str()))
                 option = 1.0f;
+            if (v > 2.0f)
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(kWarnAmber, "above 2: untested");
+            }
         };
-        multiplier("Tone on skin", config->DlssNrRegionToneSkin);
-        multiplier("Structure on skin", config->DlssNrRegionStructureSkin);
-        multiplier("Tone elsewhere", config->DlssNrRegionToneRest);
-        multiplier("Structure elsewhere", config->DlssNrRegionStructureRest);
+        multiplier("Tone on skin (x Local tone)", "toneskin", config->DlssNrRegionToneSkin);
+        multiplier("Structure on skin (x Local structure)", "structureskin", config->DlssNrRegionStructureSkin);
+        multiplier("Tone elsewhere (x Local tone)", "tonerest", config->DlssNrRegionToneRest);
+        multiplier("Structure elsewhere (x Local structure)", "structurerest", config->DlssNrRegionStructureRest);
         {
             float gap = DlssNrRegionLook::ClampMaxGap(config->DlssNrRegionLookMaxGap.value_or_default());
             if (ImGui::SliderFloat("Max skin / non-skin gap", &gap, 0.0f, DlssNrRegionLook::kCap, "%.2f"))
@@ -5673,15 +5711,18 @@ static void RenderPassesPage(Config* config, float menuResScale)
                        "see; 0 forces them equal. Tone and structure are limited separately, in model values 0 to 3 "
                        "after the multipliers; when the gap is too wide both values move towards each other around "
                        "their midpoint.");
-            if (DlssNrRegionLook::gStatusLimited.load())
-                ImGui::TextDisabled(
-                    "Limited to: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f",
-                    DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
-                    DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load());
         }
         ImGui::EndDisabled();
-        ImGui::EndDisabled();
+
+        // What the model really gets, after the multipliers and the gap limit (written by the renderer each call)
         const auto regionWhy = (DlssNrRegionLook::Why) DlssNrRegionLook::gStatusWhy.load();
+        if (regionWhy == DlssNrRegionLook::Why::None)
+            ImGui::TextDisabled("Model gets: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s",
+                                DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
+                                DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load(),
+                                DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
+        else if (on && !unavailable)
+            ImGui::TextDisabled("Model gets: waiting for the look to run");
         ImGui::TextDisabled("Per-region look: %s", DlssNrRegionLook::WhyText(regionWhy));
     }
 
