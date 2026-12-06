@@ -301,12 +301,10 @@ inline constexpr unsigned long long kTestedKernelSets[] = {
 };
 
 // The same list for the small network (Model B, a preset the model's second pass can use; 79 launches, the writer is
-// launch 71). Its kernel set has NOT been seen in a game yet, so there is no number here: the entry below is a
-// PLACEHOLDER THAT NEVER MATCHES (a kernel set number is never 0). The reader therefore stays off for Model B, and the
-// log says "kernel set not tested yet: <hash>" with its hash once the shape is learned in a game run. Replace the 0
-// with that number after the barrier has been checked on that run.
+// launch 71). The entry below was learned from the NBA run of 2026-12-06 (79 launches, writer 71). A kernel set not
+// listed stays off, and the log says "kernel set not tested yet: <hash>".
 inline constexpr unsigned long long kTestedKernelSetsB[] = {
-    0ull, // placeholder, off until filled
+    0x023e4904a1f30236ull,
 };
 
 class Tracker
@@ -394,7 +392,7 @@ class Tracker
                               TextOf(sum.lastFailure));
             off = text;
         }
-        // Model B's tested list is a placeholder until a game run names its kernel set: say so in words
+        // A Model B kernel set that is not on its tested list: say so in words
         const std::string unlisted = (sum.unlistedNets & 2u)   ? "Model B: kernel set not recognised yet"
                                      : (sum.unlistedNets & 1u) ? "Model A: kernel set not recognised yet"
                                                                : "";
@@ -517,7 +515,7 @@ class Tracker
         if (net == 1)
         {
             for (unsigned long long a : kTestedKernelSetsB)
-                if (a != 0 && a == h) // the placeholder 0 never matches
+                if (a == h)
                     return true;
         }
         else

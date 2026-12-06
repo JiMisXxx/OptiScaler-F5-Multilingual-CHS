@@ -872,7 +872,7 @@ static void SkipsAndRearm()
 }
 
 // The small network (Model B): no blocks between the 256-channel upsample and the writer, its own readout, and a kernel set that
-// is not on any tested list yet (the placeholder never matches)
+// is not on the tested list (the NBA run's hash is, this test shape's is not)
 static void ModelB()
 {
     Shape big, small;
@@ -889,8 +889,8 @@ static void ModelB()
     Check(finite && std::isfinite(ModelTapDataB::kBias) && ModelTapDataB::kGain == 1.f &&
               sizeof(ModelTapDataB::kWeights) / sizeof(float) == 256,
           "Model B readout numbers: 256 finite weights, bias, gain 1");
-    Check(sizeof(kTestedKernelSetsB) / sizeof(kTestedKernelSetsB[0]) == 1 && kTestedKernelSetsB[0] == 0,
-          "Model B tested list is the placeholder 0 (never matches)");
+    Check(sizeof(kTestedKernelSetsB) / sizeof(kTestedKernelSetsB[0]) == 1 && kTestedKernelSetsB[0] == 0x023e4904a1f30236ull,
+          "Model B tested list holds the kernel set learned in the NBA run (023e4904a1f30236)");
 
     {   // read like Model A once its set is allowed: the action names the network and the grid of its own writer
         Rig r(true);
@@ -905,7 +905,7 @@ static void ModelB()
         Check(st == "reading Model B", "status names the model: " + st);
         Check(r.t.Snapshot().networksSkipped == 0, "Model B evaluations are not 'skipped networks'");
     }
-    {   // the placeholder list: learned, never read, one log line with the hash and the launch counts, the file stays on
+    {   // a kernel set that is not listed: learned, never read, one log line with the hash and the launch counts, the file stays on
         Rig r(false);
         for (int i = 0; i < 12; i++)
             r.Play(small);
@@ -918,7 +918,7 @@ static void ModelB()
         Check(!r.t.Disabled(1) && !r.t.Snapshot().off, "the file is not switched off by it");
         const std::string st = Tracker::StatusLine(r.t.Snapshot(), false, true);
         Check(st.find("Model B: kernel set not recognised yet") != std::string::npos, "status says it in words: " + st);
-        // adding the hash (what filling the placeholder does) lets it read
+        // adding the hash (what listing a hash does) lets it read
         Rig w(false);
         w.t.AllowKernelSet(r.t.LastKernelSet());
         for (int i = 0; i < 6; i++)
