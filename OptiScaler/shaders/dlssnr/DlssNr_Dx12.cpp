@@ -103,6 +103,7 @@
 #include "precompile/dlssnr_skinmask_up_Shader.h"
 #include "precompile/dlssnr_controlmask_Shader.h"
 #include "precompile/dlssnr_skinscore_Shader.h"
+#include "precompile/dlssnr_skinscatter_Shader.h"
 #include "DlssNr_SkinMask.h"
 #include "DlssNr_RegionLook.h"
 #include <dlssnr/ModelTap.h>
@@ -3013,6 +3014,7 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
 #include "superior/PrivateGuides.inl"
 #include "DlssNr_SkinMask.inl"
 #include "DlssNr_RegionLook.inl"
+#include "DlssNr_SkinScatter.inl"
 
 DlssNr_Dx12::~DlssNr_Dx12()
 {
@@ -3080,6 +3082,8 @@ DlssNr_Dx12::~DlssNr_Dx12()
         _controlPipeline->Release();
     if (_scorePipeline)
         _scorePipeline->Release();
+    if (_scatterPipeline)
+        _scatterPipeline->Release();
     if (_skinRootSignature)
         _skinRootSignature->Release();
     for (auto& buffer : _skinConstantBuffers)
@@ -5284,6 +5288,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // this epic existed; only the model and everything after it see the grade. Writes back onto
     // `target` itself (via lutScratch and a GPU copy) rather than reassigning the pointer, so codec,
     // model and resolve all still run exactly as they did before the epic existed, LUT loaded or not.
+    // Skin softening asked for on this API (it shares the LUT passes' scratch target, so that stays while it is on)
+    const bool scatterWanted = cfg.DlssNrSkinScatter.value_or_default() && State::Instance().api != Vulkan;
     const auto postLutEntries = DlssNr::PostLutEntries(cfg);
     const bool postLutWanted = std::any_of(postLutEntries.begin(), postLutEntries.end(),
                                            [](const DlssNr::ChainEntry& e) { return !e.path.empty(); });
@@ -5361,13 +5367,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             // Fixed (Review Pass, 2026-10-04): this used to park only the scratch target, so _lutTexture
             // stayed resident for the rest of the session once any LUT had ever loaded. A no-op once
             // already released/parked.
-            // The post-NR stack shares the scratch, so it stays while that stack wants it.
-            if (!postLutWanted)
+            // The post-NR stack and the skin softening share the scratch, so it stays while either wants it.
+            if (!postLutWanted && !scatterWanted)
             {
                 ParkNrResource(g_nr.lutScratch);
             }
             // Also when making the scratch failed after its old format moved to the spare
-            if (!postLutWanted)
+            if (!postLutWanted && !scatterWanted)
                 ParkNrResource(g_nr.lutScratchSpare);
             ReleaseLutTexture();
             DlssNr::ReportLutStatus(false, "", 0, false, "", "", cfg.DlssNrLutStrength.value_or_default());
@@ -6587,6 +6593,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
 
     bool composed = false;
+    // Skin softening: the model's mask this call made (null: none)
+    ID3D12Resource* scatterMask = nullptr;
 
     // Once, a few seconds in, so it lands after the values have been written at least once.
     static bool tuningReported = false;
@@ -6920,7 +6928,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             // skin controls, with or without them on)
             const bool facesWantsMask = inputStyles.facesOnly && inputPassCount > 0 && !spatial;
             if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default() ||
-                facesWantsMask || g_nr.regionActive)
+                facesWantsMask || g_nr.regionActive || scatterWanted)
             {
                 SkinMaskFrame skin;
                 skin.pass = this;
@@ -6949,6 +6957,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 skin.reset = g_nr.reset || frame.Reset; // the game's reset flag and ours (a format or placement change)
                 if (ID3D12Resource* mask = SkinMaskPrepare(skin))
                 {
+                    scatterMask = mask;
                     resolveParams.SkinMaskModel = 1u;
                     SetSkinMask(mask);
                 }
@@ -7186,6 +7195,88 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
+    // Skin softening (DlssNr_SkinScatter.h): after the resolve and its skin / non-skin strength edit, before the
+    // post-NR grade, on the model's skin mask only. Same scratch / dispatch / copy-back as the grade below. Only on a
+    // frame NR composed (a failed evaluation leaves the game's own image untouched). The mask is the one this call
+    // made, or the last one while it is young enough (cached frames of the edit cache and calls the model skipped); a
+    // frame with none keeps the picture as it is and says why. It sits outside the edit cache's anchor, so cached
+    // frames get it too and the picture does not alternate.
+    {
+        DlssNrSkinScatter::Facts facts;
+        facts.wanted = cfg.DlssNrSkinScatter.value_or_default();
+        facts.d3d12 = State::Instance().api != Vulkan;
+        const bool decides = !facts.wanted || !facts.d3d12 || composed;
+        ID3D12Resource* scatterUse = nullptr;
+        if (facts.wanted && facts.d3d12 && composed)
+            scatterUse = scatterMask != nullptr ? scatterMask : SkinMaskForStyle(DlssNrSkinMask::kModel);
+        facts.modelMask = scatterUse != nullptr;
+
+        bool scratchReady = false;
+        if (decides && facts.wanted && facts.d3d12 && facts.modelMask)
+        {
+            if (g_nr.lutScratch != nullptr && g_nr.lutScratch->GetDesc().Format != desc.Format)
+            {
+                KeepExactFormat(g_nr.lutScratch, g_nr.lutScratchSpare, desc.Format);
+                g_nr.lutScratchFailed = false;
+            }
+            if (g_nr.lutScratch == nullptr && !g_nr.lutScratchFailed)
+            {
+                g_nr.lutScratch = CreateScratch(device, desc.Format, width, height);
+                g_nr.lutScratchFailed = g_nr.lutScratch == nullptr;
+                if (g_nr.lutScratchFailed)
+                    LOG_ERROR("DLSS-NR: could not allocate the scratch target of the skin softening; it stays off");
+            }
+            scratchReady = g_nr.lutScratch != nullptr && SkinScatterPipelineReady();
+            facts.pass = scratchReady;
+        }
+
+        bool softened = false;
+        if (scratchReady && DlssNrSkinScatter::Decide(facts) == DlssNrSkinScatter::Why::On)
+        {
+            const D3D12_RESOURCE_STATES priorTargetState = targetState;
+            TransitionTarget(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            const D3D12_RESOURCE_DESC picture = target->GetDesc();
+            DlssNrSkinScatter::Constants sc {};
+            sc.Width = width;
+            sc.Height = height;
+            sc.TexelW = 1.0f / (float) std::max<UINT64>(picture.Width, 1);
+            sc.TexelH = 1.0f / (float) std::max<UINT>(picture.Height, 1);
+            sc.Radius = DlssNrSkinScatter::RadiusPixels(cfg.DlssNrSkinScatterRadius.value_or_default(), height);
+            sc.Strength = DlssNrSkinScatter::ClampStrength(cfg.DlssNrSkinScatterStrength.value_or_default());
+            sc.Detail = DlssNrSkinScatter::ClampDetail(cfg.DlssNrSkinScatterDetail.value_or_default());
+            sc.Red = DlssNrSkinScatter::ClampRed(cfg.DlssNrSkinScatterRed.value_or_default());
+            sc.WhiteInv = isHdrBuffer ? 1.0f / std::max(whitePoint, 1e-4f) : 0.0f;
+            sc.MaskFloor = DlssNrSkinScatter::kMaskFloor;
+            sc.MaskW = (UINT) scatterUse->GetDesc().Width;
+            sc.MaskH = scatterUse->GetDesc().Height;
+
+            softened = DispatchSkinScatter(cmdList, sc, target, scatterUse, g_nr.lutScratch);
+            if (softened)
+            {
+                TransitionTarget(D3D12_RESOURCE_STATE_COPY_DEST);
+                Barrier(cmdList, g_nr.lutScratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE);
+                DlssNr::CopyActiveColor(cmdList, target, g_nr.lutScratch, DlssNr::ColorExtent { width, height });
+                Barrier(cmdList, g_nr.lutScratch, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            TransitionTarget(priorTargetState);
+            if (!softened)
+                facts.pass = false;
+        }
+
+        if (decides)
+        {
+            const DlssNrSkinScatter::Why why = DlssNrSkinScatter::Decide(facts);
+            static std::atomic<int> lastWhy { -1 };
+            DlssNrSkinScatter::gStatusWhy = (uint32_t) why;
+            DlssNrSkinScatter::gStatusSeen = true;
+            if ((int) why != lastWhy.exchange((int) why) && why != DlssNrSkinScatter::Why::Off)
+                LOG_INFO("DLSS-NR skin softening: {}", DlssNrSkinScatter::WhyText(why));
+        }
+    }
+
     // The post-NR LUT stack (memory/plans/2026-10-31-nr-lut-chain.md): grades NR's returned picture, which the model
     // never sees, so it cannot move the exposure meter, skin detection or reuse. Same scratch / dispatch / copy-back as
     // the Inputs LUT above, with the same white point so a linear HDR frame lands in the LUT's 0-1 domain the same way.
@@ -7199,10 +7290,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (!postLutWanted)
         {
             ReleasePostLut();
-            if (g_nr.lutScratch != nullptr && cfg.DlssNrLutFile.value_or_default().empty())
+            if (g_nr.lutScratch != nullptr && cfg.DlssNrLutFile.value_or_default().empty() && !scatterWanted)
                 ParkNrResource(g_nr.lutScratch);
             // Also when making the scratch failed after its old format moved to the spare
-            if (cfg.DlssNrLutFile.value_or_default().empty())
+            if (cfg.DlssNrLutFile.value_or_default().empty() && !scatterWanted)
                 ParkNrResource(g_nr.lutScratchSpare);
         }
         else if (composed)

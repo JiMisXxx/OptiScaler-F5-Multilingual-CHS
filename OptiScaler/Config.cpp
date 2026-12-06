@@ -1489,6 +1489,11 @@ void Config::ReadDlssNr()
     DlssNrSkinColour.set_from_config(readFloat("DlssNr", "SkinColour"));
     DlssNrEnvironmentDetail.set_from_config(readFloat("DlssNr", "EnvironmentDetail"));
     DlssNrEnvironmentColour.set_from_config(readFloat("DlssNr", "EnvironmentColour"));
+    DlssNrSkinScatter.set_from_config(readBool("DlssNr", "SkinScatter"));
+    DlssNrSkinScatterStrength.set_from_config(readFloat("DlssNr", "SkinScatterStrength"));
+    DlssNrSkinScatterRadius.set_from_config(readFloat("DlssNr", "SkinScatterRadius"));
+    DlssNrSkinScatterDetail.set_from_config(readFloat("DlssNr", "SkinScatterDetail"));
+    DlssNrSkinScatterRed.set_from_config(readFloat("DlssNr", "SkinScatterRed"));
     DlssNrShowSkinMask.set_from_config(readBool("DlssNr", "ShowSkinMask"));
     DlssNrSkinMaskSource.set_from_config(readUInt("DlssNr", "SkinMaskSource"));
     DlssNrSkinMaskStability.set_from_config(readFloat("DlssNr", "SkinMaskStability"));
@@ -1819,6 +1824,12 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "SkinColour", GetFloatValue(c.DlssNrSkinColour.value_for_config()).c_str());
     out.SetValue("DlssNr", "EnvironmentDetail", GetFloatValue(c.DlssNrEnvironmentDetail.value_for_config()).c_str());
     out.SetValue("DlssNr", "EnvironmentColour", GetFloatValue(c.DlssNrEnvironmentColour.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatter", GetBoolValue(c.DlssNrSkinScatter.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterStrength",
+                 GetFloatValue(c.DlssNrSkinScatterStrength.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterRadius", GetFloatValue(c.DlssNrSkinScatterRadius.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterDetail", GetFloatValue(c.DlssNrSkinScatterDetail.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterRed", GetFloatValue(c.DlssNrSkinScatterRed.value_for_config()).c_str());
     out.SetValue("DlssNr", "ShowSkinMask", GetBoolValue(c.DlssNrShowSkinMask.value_for_config()).c_str());
     out.SetValue("DlssNr", "SkinMaskSource", GetIntValue(c.DlssNrSkinMaskSource.value_for_config()).c_str());
     out.SetValue("DlssNr", "SkinMaskStability", GetFloatValue(c.DlssNrSkinMaskStability.value_for_config()).c_str());
@@ -2171,6 +2182,11 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("SkinColour", DlssNrSkinColour),
         NR_PROFILE_FIELD("EnvironmentDetail", DlssNrEnvironmentDetail),
         NR_PROFILE_FIELD("EnvironmentColour", DlssNrEnvironmentColour),
+        NR_PROFILE_FIELD("SkinScatter", DlssNrSkinScatter),
+        NR_PROFILE_FIELD("SkinScatterStrength", DlssNrSkinScatterStrength),
+        NR_PROFILE_FIELD("SkinScatterRadius", DlssNrSkinScatterRadius),
+        NR_PROFILE_FIELD("SkinScatterDetail", DlssNrSkinScatterDetail),
+        NR_PROFILE_FIELD("SkinScatterRed", DlssNrSkinScatterRed),
         NR_PROFILE_FIELD("DepthFade", DlssNrDepthFade),
         NR_PROFILE_FIELD("DepthFadeFarStart", DlssNrDepthFadeFarStart),
         NR_PROFILE_FIELD("DepthFadeFarEnd", DlssNrDepthFadeFarEnd),

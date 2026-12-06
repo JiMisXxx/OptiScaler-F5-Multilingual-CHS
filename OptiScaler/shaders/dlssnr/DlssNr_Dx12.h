@@ -25,6 +25,7 @@
 #include "DlssNr_Spatial.h"
 #include "DlssNr_SkinMask.h"
 #include "DlssNr_RegionLook.h"
+#include "DlssNr_SkinScatter.h"
 #include <functional>
 
 #include <d3d12.h>
@@ -183,6 +184,13 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     ID3D12PipelineState* _controlPipeline = nullptr;
     bool _controlPipelineFailed = false;
     bool ControlMaskPipelineReady();
+    // Skin softening (dlssnr_skinscatter.hlsl, DlssNr_SkinScatter.h, DlssNr_SkinScatter.inl): its own pipeline on the
+    // same root signature and heaps.
+    ID3D12PipelineState* _scatterPipeline = nullptr;
+    bool _scatterPipelineFailed = false;
+    bool SkinScatterPipelineReady();
+    bool DispatchSkinScatter(ID3D12GraphicsCommandList* cmd, const DlssNrSkinScatter::Constants& constants,
+                             ID3D12Resource* picture, ID3D12Resource* mask, ID3D12Resource* out);
     bool DispatchSkinMaskKernel(ID3D12GraphicsCommandList* cmd, bool tokens, const DlssNrSkinMask::Constants& constants,
                                 ID3D12Resource* scores, ID3D12Resource* picture, ID3D12Resource* motion,
                                 ID3D12Resource* oldMask, ID3D12Resource* guide, ID3D12Resource* out,

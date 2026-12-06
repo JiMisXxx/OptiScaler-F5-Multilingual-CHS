@@ -426,6 +426,13 @@ class Config
     CustomOptional<float> DlssNrSkinColour { 1.0f };
     CustomOptional<float> DlssNrEnvironmentDetail { 1.0f };
     CustomOptional<float> DlssNrEnvironmentColour { 1.0f };
+    // Skin softening (mask-driven spiral blur of the NR output, model mask only; off by default). Radius is in pixels
+    // at 1152 output lines (scaled with the output height); all clamped where read (DlssNr_SkinScatter.h).
+    CustomOptional<bool> DlssNrSkinScatter { false };
+    CustomOptional<float> DlssNrSkinScatterStrength { 0.5f };
+    CustomOptional<float> DlssNrSkinScatterRadius { 11.0f };
+    CustomOptional<float> DlssNrSkinScatterDetail { 0.6f };
+    CustomOptional<float> DlssNrSkinScatterRed { 1.0f };
     CustomOptional<bool> DlssNrShowSkinMask { false };
     // Where the skin controls' mask comes from: 0 auto (the model's mask when the model tap has a fresh one, else the
     // colour test), 1 colour test, 2 the model's mask (colour test when there is none). Out of range reads as auto.
