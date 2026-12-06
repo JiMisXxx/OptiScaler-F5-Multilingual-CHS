@@ -206,9 +206,8 @@ inline const char* ReasonText(Reason r)
         "the launch after the writer is not the 128-channel upsample reading the same pointer",
         "more than one writer-like launch in one evaluation",
         "the 1/16 decoder stage does not have the main network's block count (small network?): no readout for it",
-        "two different tensor addresses in turn within one pass (second evaluation slot): one score buffer cannot "
-        "serve "
-        "both",
+        "the tensor address keeps changing within one pass (a second evaluation slot, or the model re-creating its "
+        "buffers): reads are skipped until it holds still",
         "a fault inside the tap's own code",
         "an evaluation ended without the writer launch",
         "no D3D12 device from the command list",
@@ -340,6 +339,7 @@ class Tracker
         int offCount = 0;    // model files switched off (the failures and reason are the first one's)
         bool direct = false; // the first one was switched off outright (a reason), not by a run of failures
         long long networksSkipped = 0;
+        long long slotSkipped = 0; // reads skipped while the tensor address kept changing (self-healing, not off)
     };
     Summary Snapshot() const
     {
@@ -358,6 +358,7 @@ class Tracker
                 ++s.offCount;
             }
         s.networksSkipped = networksSkipped_;
+        s.slotSkipped = slotSkipped_;
         return s;
     }
     static const char* TextOf(Reason r) { return ReasonText(r); }
@@ -385,6 +386,8 @@ class Tracker
             else
                 std::snprintf(text, sizeof text, "reading");
             std::string s = text;
+            if (sum.slotSkipped > 0)
+                s += "; " + std::to_string(sum.slotSkipped) + " reads skipped while the address kept changing";
             if (sum.off)
                 s += "; " + std::to_string(sum.offCount) + " model file" + (sum.offCount > 1 ? "s" : "") + " off (" +
                      off + ")";
@@ -507,7 +510,7 @@ class Tracker
     Mod mods_[kMaxMods];
     Eval eval_[8];
     unsigned shapeEpoch_ = 0;
-    long long reads_ = 0, networksSkipped_ = 0;
+    long long reads_ = 0, networksSkipped_ = 0, slotSkipped_ = 0;
     unsigned reasonLogged_ = 0;
     unsigned long long lastSet_ = 0, setSaid_[8] = {};
     int setSaidN_ = 0;
@@ -885,13 +888,14 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                 m.switchWindow[ps] = now;
                 m.ptrSwitches[ps] = 0;
             }
-            if (m.lastPtr[ps] && ++m.ptrSwitches[ps] >= 3)
-            {
-                e->failed = true;
-                SwitchOff(mi, R_SLOT);
+            const unsigned long long prev = m.lastPtr[ps];
+            m.lastPtr[ps] = ptr; // always current: reads resume as soon as the address holds still
+            if (prev && ++m.ptrSwitches[ps] >= 3)
+            { // not a failure and not a switch-off: this one evaluation is not read (its address may be a stale slot)
+                Note(R_SLOT);
+                ++slotSkipped_;
                 break;
             }
-            m.lastPtr[ps] = ptr;
         }
         act.read = true;
         e->readAsked = true;

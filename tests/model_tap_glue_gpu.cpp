@@ -1170,26 +1170,36 @@ static bool CaseModuleRefused()
     return true;
 }
 static bool CaseSecondSlot()
-{ // two tensor addresses in turn within one pass: a second evaluation slot, off
+{ // two tensor addresses in turn within one pass: reads are skipped (never off), and resume once the address holds still
     Prepare();
     Inst in;
     in.dll = &g_modA;
     Shape s;
     Allow(s);
     Arena a = MakeArena(), b = MakeArena();
-    auto ten = RandomTensor(s.ntok(), 3);
+    auto ten = RandomTensor(s.ntok(), 3), tenB = RandomTensor(s.ntok(), 9);
     PutTensor(a, s.tensorOffset, ten);
-    PutTensor(b, s.tensorOffset, ten);
+    PutTensor(b, s.tensorOffset, tenB);
     Warm(in, s);
     for (int i = 0; i < 24; i++)
     {
         RunEvaluation(in, s, (i & 1 ? b : a).va + s.tensorOffset);
         Flush();
     }
-    Check(LogHas("within one pass") && LogHas("reader switched off"), "two addresses in turn in one pass: off, with the right reason");
+    Check(LogHas("keeps changing") && !LogHas("reader switched off"), "two addresses in turn in one pass: skipped, not off");
+    Check(std::string(ModelTap::Status()).find("off") == std::string::npos, "status never says off: " + std::string(ModelTap::Status()));
     Output o;
     GetOutput(o, 0);
-    Check(o.evaluation <= 6, "few reads before the switch-off (" + std::to_string(o.evaluation) + ")");
+    Check(o.evaluation <= 6, "few reads while they flip (" + std::to_string(o.evaluation) + ")");
+    Sleep(2300); // the flip window passes; the address now holds still
+    for (int i = 0; i < 6; i++)
+    {
+        RunEvaluation(in, s, a.va + s.tensorOffset);
+        Flush();
+    }
+    unsigned long long ev = 0;
+    const double m = CompareScores(0, ten, s.ntok(), s.cols, s.rows, &ev);
+    Check(m >= 0 && m < 1e-4, "reads resumed on the steady address and match its tensor");
     return true;
 }
 static bool CaseMultipass()

@@ -421,8 +421,32 @@ static void Negatives()
         b.ptr += 0x100000;
         for (int i = 0; i < 20; i++)
             r.Play(i & 1 ? b : a);
-        Check(r.t.Disabled(1) && r.host.Count("second evaluation slot") >= 1, "two tensor addresses in turn switch the reader off");
-        Check(r.reads <= 4, "reads before the switch-off stay few, " + std::to_string(r.reads));
+        Check(!r.t.Disabled(1) && !r.t.Snapshot().off, "two tensor addresses in turn skip reads, they never switch the reader off");
+        Check(r.host.Count("keeps changing") == 1, "said once");
+        Check(r.reads <= 4 && r.t.Snapshot().slotSkipped >= 15, "reads while they flip stay few, " + std::to_string(r.reads));
+        {   // never a read of a wrong buffer: every read names the address of the evaluation it came from
+            Rig q;
+            bool ok = true;
+            for (int i = 0; i < 20; i++)
+            {
+                const Shape& w = i & 1 ? b : a;
+                if (q.Play(w) && q.last.src != w.ptr)
+                    ok = false;
+            }
+            Check(ok, "every read names the address of its own evaluation");
+        }
+        {   // the address holds still again: reads resume with no help, and the status never says off
+            for (int i = 0; i < 6; i++)
+                r.Play(a);
+            const int before = r.reads;
+            r.host.now += 3000; // the flip window has passed
+            for (int i = 0; i < 6; i++)
+                r.Play(a);
+            Check(r.reads == before + 6, "a steady address is read again");
+            const std::string st = Tracker::StatusLine(r.t.Snapshot(), true, true);
+            Check(st.find("off") == std::string::npos && st.find("reads skipped while the address kept changing") != std::string::npos,
+                  "status: skipped, not off: " + st);
+        }
     }
     {   // our own launch failing: five in a row switch it off
         Rig r;
@@ -602,7 +626,7 @@ static void Passes()
     d.ptr += 0x1000000;
     for (int i = 0; i < 24; i++)
         z.Play(i & 1 ? d : c);
-    Check(z.t.Disabled(1) && z.host.Count("within one pass") >= 1, "two addresses in one pass: off, as a second slot");
+    Check(!z.t.Disabled(1) && z.host.Count("within one pass") >= 1, "two addresses in one pass: skipped, not off");
     // three passes
     Rig y;
     Shape p[3];
@@ -799,9 +823,7 @@ static void SkipsAndRearm()
         const std::string rd = Tracker::StatusLine(run, true, true);
         Check(rd.find("reading") == 0 && rd.find("1 model file off (off after 5 failures") != std::string::npos,
               "text: reading comes first, then the model files that are off: " + rd);
-        S slot = direct;
-        slot.lastFailure = R_SLOT;
-        Check(Tracker::StatusLine(slot, false, true).find("off: two different tensor addresses") == 0, "text: second slot");
+        Check(std::string(Tracker::TextOf(R_SLOT)).find("keeps changing") != std::string::npos, "text: address keeps changing");
     }
     {   // a direct switch-off (two kernels in one call) shows in the summary as direct, with its reason; a caller that is no
         // model file (module 0) is not reported as a model file that is off
