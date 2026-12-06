@@ -58,32 +58,32 @@ int main()
 
     // Ratios from the sliders and the four multipliers (all 1: skin = rest = the slider)
     {
-        const Ratios r = MakeRatios(1.4f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        const Ratios r = MakeRatios(1.4f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, kCap);
         expect(near(r.toneRest, 1.4f / 3.0f) && near(r.toneSkin, 1.4f / 3.0f), "tone at multiplier 1");
         expect(near(r.structureRest, 1.0f / 3.0f) && near(r.structureSkin, 1.0f / 3.0f), "structure at multiplier 1");
     }
     {
         // skin softened to 0.25 of the tone, the rest untouched; structure the other way round
-        const Ratios r = MakeRatios(1.4f, 1.0f, 0.25f, 1.0f, 1.0f, 0.5f);
+        const Ratios r = MakeRatios(1.4f, 1.0f, 0.25f, 1.0f, 1.0f, 0.5f, kCap);
         expect(near(r.toneSkin, 0.35f / 3.0f) && near(r.toneRest, 1.4f / 3.0f), "tone skin / rest multipliers");
         expect(near(r.structureSkin, 1.0f / 3.0f) && near(r.structureRest, 0.5f / 3.0f), "structure skin / rest multipliers");
     }
     {
         // a bad multiplier cannot push a ratio out of 0..1; not-a-number is 1; the product stops at the cap
-        const Ratios r = MakeRatios(2.0f, 2.0f, 9.0f, -4.0f, nan, 2.0f);
+        const Ratios r = MakeRatios(2.0f, 2.0f, 9.0f, -4.0f, nan, 2.0f, kCap);
         expect(r.toneSkin == 1.0f && r.structureSkin == 0.0f && near(r.toneRest, 2.0f / 3.0f) && r.structureRest == 1.0f,
                "multipliers are clamped inside the maths");
     }
     {
         // skin raised above the rest with multipliers above 1; 1.2 x 2.5 = 3.0 exactly at the cap, 2.0 x 3.0 stops there
-        const Ratios r = MakeRatios(1.2f, 2.0f, 2.5f, 3.0f, 1.0f, 1.0f);
+        const Ratios r = MakeRatios(1.2f, 2.0f, 2.5f, 3.0f, 1.0f, 1.0f, kCap);
         expect(near(r.toneSkin, 1.0f) && r.toneSkin > r.toneRest && r.structureSkin == 1.0f && r.structureSkin > r.structureRest,
                "skin above the rest, product capped at 3");
     }
 
     // The texel: R = A = 1, G / B = lerp(rest, skin, mask)
     {
-        const Ratios r = MakeRatios(2.0f, 2.0f, 0.5f, 0.25f, 1.0f, 1.0f); // rest 2/3, skin 1/3 and 1/6
+        const Ratios r = MakeRatios(2.0f, 2.0f, 0.5f, 0.25f, 1.0f, 1.0f, kCap); // rest 2/3, skin 1/3 and 1/6
         const Texel none = TexelFor(r, 0.0f), all = TexelFor(r, 1.0f), half = TexelFor(r, 0.5f);
         expect(none.r == 1.0f && none.a == 1.0f && all.r == 1.0f && all.a == 1.0f, "R and A stay at 1");
         expect(near(none.g, 2.0f / 3.0f) && near(none.b, 2.0f / 3.0f), "no mask: the rest values");
@@ -92,6 +92,56 @@ int main()
         const Texel outside = TexelFor(r, 3.0f), bad = TexelFor(r, nan), below = TexelFor(r, -2.0f);
         expect(near(outside.g, 1.0f / 3.0f) && near(bad.g, 2.0f / 3.0f) && near(below.g, 2.0f / 3.0f),
                "the mask is clamped, not-a-number = none");
+    }
+
+    // The skin / rest gap limit (RegionLookMaxGap): both values move towards each other around their midpoint
+    {
+        expect(ClampMaxGap(nan) == kMaxGapDefault && kMaxGapDefault == 1.0f, "gap: not a number reads the default 1");
+        expect(ClampMaxGap(-2.0f) == 0.0f && ClampMaxGap(9.0f) == 3.0f && ClampMaxGap(0.5f) == 0.5f, "gap: clamped to 0..3");
+        // tone: slider 2, skin x0.25 = 0.5, rest x1 = 2.0 (gap 1.5). Structure equal on both sides.
+        const auto tone = [&](float gap) { return MakeRatios(2.0f, 1.0f, 0.25f, 1.0f, 1.0f, 1.0f, gap); };
+        {
+            const Ratios r = tone(3.0f);
+            expect(near(r.toneSkinValue, 0.5f) && near(r.toneRestValue, 2.0f) && !r.limited, "gap 3: no change");
+        }
+        {
+            const Ratios r = tone(1.0f); // midpoint 1.25 stays, gap 1.0
+            expect(near(r.toneSkinValue, 0.75f) && near(r.toneRestValue, 1.75f) && r.limited, "gap 1: both move, midpoint kept");
+            expect(near(r.toneSkin, 0.75f / 3.0f) && near(r.toneRest, 1.75f / 3.0f), "gap 1: ratios follow the limited values");
+            expect(near(r.structureSkinValue, 1.0f) && near(r.structureRestValue, 1.0f), "gap: structure that is equal is untouched");
+        }
+        {
+            const Ratios r = tone(0.5f);
+            expect(near(r.toneSkinValue, 1.0f) && near(r.toneRestValue, 1.5f), "gap 0.5");
+        }
+        {
+            const Ratios r = tone(0.0f);
+            expect(near(r.toneSkinValue, 1.25f) && near(r.toneRestValue, 1.25f), "gap 0: both equal the midpoint");
+        }
+        {
+            // exactly at the limit is not limited
+            const Ratios r = MakeRatios(2.0f, 1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f);
+            expect(near(r.toneSkinValue, 1.0f) && near(r.toneRestValue, 2.0f) && !r.limited, "a gap equal to the limit stays");
+        }
+        {
+            // skin above rest works the same way; structure is limited on its own
+            const Ratios r = MakeRatios(1.0f, 1.0f, 3.0f, 3.0f, 0.0f, 1.0f, 1.0f);
+            expect(near(r.toneSkinValue, 2.0f) && near(r.toneRestValue, 1.0f), "skin above rest: midpoint 1.5 kept, gap 1");
+            expect(near(r.structureSkinValue, 2.5f) && near(r.structureRestValue, 1.5f), "structure limited separately (3 and 1 -> 2.5 and 1.5)");
+        }
+        {
+            // range edges: 0 and 3 stay inside 0..3 after the move
+            const Ratios r = MakeRatios(1.0f, 1.0f, 3.0f, 0.0f, 0.0f, 3.0f, 1.0f);
+            expect(near(r.toneSkinValue, 2.0f) && near(r.toneRestValue, 1.0f), "edge: 3 and 0 -> 2 and 1");
+            expect(near(r.structureSkinValue, 1.0f) && near(r.structureRestValue, 2.0f), "edge: 0 and 3 -> 1 and 2");
+            for (float v : { r.toneSkin, r.toneRest, r.structureSkin, r.structureRest })
+                expect(v >= 0.0f && v <= 1.0f, "edge: ratios inside 0..1");
+        }
+        {
+            float skin = 3.0f, rest = 0.0f;
+            LimitGap(skin, rest, nan); // the default 1
+            expect(near(skin - rest, 1.0f) && near(skin + rest, 3.0f), "not-a-number limit reads 1");
+        }
     }
 
     // A texel as stored: 8-bit, round to nearest

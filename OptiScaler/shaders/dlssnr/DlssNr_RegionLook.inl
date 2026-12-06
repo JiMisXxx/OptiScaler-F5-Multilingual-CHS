@@ -60,6 +60,13 @@ ID3D12Resource* RegionLookPrepare(const RegionFrame& f)
     if (f.pass == nullptr || f.cmd == nullptr || f.device == nullptr || f.width == 0 || f.height == 0)
         return nullptr;
 
+    // What the gap limit left, for the menu (cheap, every call)
+    DlssNrRegionLook::gStatusValues[0] = f.ratios.toneSkinValue;
+    DlssNrRegionLook::gStatusValues[1] = f.ratios.toneRestValue;
+    DlssNrRegionLook::gStatusValues[2] = f.ratios.structureSkinValue;
+    DlssNrRegionLook::gStatusValues[3] = f.ratios.structureRestValue;
+    DlssNrRegionLook::gStatusLimited = f.ratios.limited;
+
     try
     {
         if (!RegionLookEnsureTextures(f.device, f.width, f.height) || !f.pass->SkinMaskReady())
@@ -107,11 +114,14 @@ ID3D12Resource* RegionLookPrepare(const RegionFrame& f)
             loggedHeld = held != nullptr ? 1 : 0;
             LOG_INFO("DLSS-NR per-region look: DLSSNR.ControlMask = {}x{} R8G8B8A8_UNORM, resource {:p}, GPU address "
                      "0x{:X}; model created at tone (what reached the runtime; whether it honours > 2 is untested) {} structure {} skin -1 (mode B); held skin mask {}; G tone {:.3f} "
-                     "(rest) .. {:.3f} (skin), B structure {:.3f} (rest) .. {:.3f} (skin)",
+                     "(rest) .. {:.3f} (skin), B structure {:.3f} (rest) .. {:.3f} (skin); values after the skin / rest gap limit "
+                     "(gap limit {}): tone rest {:.3f} skin {:.3f}, structure rest {:.3f} skin {:.3f}",
                      f.width, f.height, (void*) tex, (unsigned long long) tex->GetGPUVirtualAddress(),
                      DlssNrRegionLook::kCap, DlssNrRegionLook::kCap,
                      held != nullptr ? "used" : "none (flat at the Rest values)", f.ratios.toneRest,
-                     f.ratios.toneSkin, f.ratios.structureRest, f.ratios.structureSkin);
+                     f.ratios.toneSkin, f.ratios.structureRest, f.ratios.structureSkin,
+                     f.ratios.limited ? "changed them" : "left them", f.ratios.toneRestValue, f.ratios.toneSkinValue,
+                     f.ratios.structureRestValue, f.ratios.structureSkinValue);
         }
         return tex;
     }

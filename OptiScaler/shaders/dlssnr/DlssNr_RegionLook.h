@@ -13,7 +13,8 @@
 // How the values are carried: the multiplier cannot exceed 1 (UNORM8), so the feature is created with Local tone and
 // Local structure at kCap (the model's own upper limit), and the texture carries value / kCap per pixel. The user's
 // Local tone / Local structure sliders are the values for the region the multipliers leave at 1; RegionTone* /
-// RegionStructure* (0..3) scale them per region (the product is capped at kCap). Skin pixels take the Skin values, the
+// RegionStructure* (0..3) scale them per region (the product is capped at kCap), and RegionLookMaxGap limits how far
+// apart the skin and rest values of tone, and of structure, may sit (LimitGap). Skin pixels take the Skin values, the
 // rest the Rest values, blended by the skin mask. Changing a slider moves the texture, not the feature, so nothing is
 // rebuilt.
 //
@@ -50,21 +51,58 @@ inline float ClampMultiplier(float value)
 // A slider value as the multiplier the texture carries
 inline float Ratio(float value) { return std::isfinite(value) ? std::clamp(value / kCap, 0.0f, 1.0f) : 0.0f; }
 
+// [DlssNr] RegionLookMaxGap: the largest difference allowed between the skin value and the rest value of tone, and of
+// structure (model units, 0..kCap; kCap = no limit in effect). Not a number reads as the default. A wrong mask
+// then shows as at most this much difference.
+constexpr float kMaxGapDefault = 1.0f;
+inline float ClampMaxGap(float value) { return std::isfinite(value) ? std::clamp(value, 0.0f, kCap) : kMaxGapDefault; }
+
+// The gap rule, for one of tone / structure. Both values are in 0..kCap. If |skin - rest| is above the limit, BOTH move
+// towards each other, symmetrically around their midpoint, until the gap equals the limit (the midpoint stays: skin is
+// not simply clamped to rest). Moving towards each other cannot leave 0..kCap, so no shift to fit is ever needed.
+inline void LimitGap(float& skin, float& rest, float maxGap)
+{
+    const float limit = ClampMaxGap(maxGap);
+    if (std::fabs(skin - rest) <= limit)
+        return;
+    const float mid = 0.5f * (skin + rest);
+    const float half = 0.5f * limit;
+    const bool skinHigher = skin > rest;
+    skin = skinHigher ? mid + half : mid - half;
+    rest = skinHigher ? mid - half : mid + half;
+}
+
 struct Ratios
 {
     float toneRest = 0.5f, toneSkin = 0.5f;
     float structureRest = 0.5f, structureSkin = 0.5f;
+    // The values the ratios stand for (model units), after the gap limit; limited = the limit changed any of them
+    float toneRestValue = 1.5f, toneSkinValue = 1.5f, structureRestValue = 1.5f, structureSkinValue = 1.5f;
+    bool limited = false;
 };
 
-// localTone / localStructure: the user's sliders; the four multipliers as set (clamped here)
+// localTone / localStructure: the user's sliders; the four multipliers as set (clamped here); maxGap =
+// RegionLookMaxGap. Per channel: value = slider x multiplier, clamped to 0..kCap; then the gap rule (LimitGap); then
+// value / kCap.
 inline Ratios MakeRatios(float localTone, float localStructure, float toneSkin, float structureSkin, float toneRest,
-                         float structureRest)
+                         float structureRest, float maxGap)
 {
+    const auto value = [](float slider, float multiplier)
+    { return std::isfinite(slider) ? std::clamp(slider * ClampMultiplier(multiplier), 0.0f, kCap) : 0.0f; };
     Ratios r;
-    r.toneSkin = Ratio(localTone * ClampMultiplier(toneSkin));
-    r.toneRest = Ratio(localTone * ClampMultiplier(toneRest));
-    r.structureSkin = Ratio(localStructure * ClampMultiplier(structureSkin));
-    r.structureRest = Ratio(localStructure * ClampMultiplier(structureRest));
+    r.toneSkinValue = value(localTone, toneSkin);
+    r.toneRestValue = value(localTone, toneRest);
+    r.structureSkinValue = value(localStructure, structureSkin);
+    r.structureRestValue = value(localStructure, structureRest);
+    const Ratios before = r;
+    LimitGap(r.toneSkinValue, r.toneRestValue, maxGap);
+    LimitGap(r.structureSkinValue, r.structureRestValue, maxGap);
+    r.limited = r.toneSkinValue != before.toneSkinValue || r.toneRestValue != before.toneRestValue ||
+                r.structureSkinValue != before.structureSkinValue || r.structureRestValue != before.structureRestValue;
+    r.toneSkin = Ratio(r.toneSkinValue);
+    r.toneRest = Ratio(r.toneRestValue);
+    r.structureSkin = Ratio(r.structureSkinValue);
+    r.structureRest = Ratio(r.structureRestValue);
     return r;
 }
 
@@ -158,6 +196,10 @@ inline Why Decide(const Facts& f)
 
 // What the latest call decided, for the menu (written by the renderer, read by the menu thread)
 inline std::atomic<uint32_t> gStatusWhy { (uint32_t) Why::Off };
+// The values in use after the gap limit, for the menu: tone skin / rest, structure skin / rest; gStatusLimited =
+// changed
+inline std::atomic<float> gStatusValues[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+inline std::atomic<bool> gStatusLimited { false };
 
 inline const char* WhyText(Why why)
 {

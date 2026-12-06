@@ -5662,6 +5662,23 @@ static void RenderPassesPage(Config* config, float menuResScale)
         multiplier("Structure on skin", config->DlssNrRegionStructureSkin);
         multiplier("Tone elsewhere", config->DlssNrRegionToneRest);
         multiplier("Structure elsewhere", config->DlssNrRegionStructureRest);
+        {
+            float gap = DlssNrRegionLook::ClampMaxGap(config->DlssNrRegionLookMaxGap.value_or_default());
+            if (ImGui::SliderFloat("Max skin / non-skin gap", &gap, 0.0f, DlssNrRegionLook::kCap, "%.2f"))
+                config->DlssNrRegionLookMaxGap = DlssNrRegionLook::ClampMaxGap(gap);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset##regiongap"))
+                config->DlssNrRegionLookMaxGap = DlssNrRegionLook::kMaxGapDefault;
+            HelpMarker("Limits how far the skin value may sit from the non-skin value, so mask mistakes stay hard to "
+                       "see; 0 forces them equal. Tone and structure are limited separately, in model values 0 to 3 "
+                       "after the multipliers; when the gap is too wide both values move towards each other around "
+                       "their midpoint.");
+            if (DlssNrRegionLook::gStatusLimited.load())
+                ImGui::TextDisabled(
+                    "Limited to: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f",
+                    DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
+                    DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load());
+        }
         ImGui::EndDisabled();
         ImGui::EndDisabled();
         const auto regionWhy = (DlssNrRegionLook::Why) DlssNrRegionLook::gStatusWhy.load();

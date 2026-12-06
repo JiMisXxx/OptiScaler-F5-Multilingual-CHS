@@ -178,7 +178,7 @@ int main()
     expect(ClampStability(0.3f) == 0.3f && ClampStability(0.0f) == 0.0f && ClampStability(1.0f) == 1.0f, "in range");
     expect(ClampStability(-1.0f) == 0.0f && ClampStability(5.0f) == 1.0f, "clamped");
     expect(ClampStability(std::nanf("")) == kDefaultStability, "not a number reads as the default");
-    expect(kDefaultStability == 0.6f, "default 0.6");
+    expect(kDefaultStability == 0.9f, "default 0.9");
     expect(StabilityMemory(0.0f) == 0.0f, "stability 0 has no memory");
     expect(near(StabilityMemory(1.0f), kMaxMemory), "stability 1 is the longest memory");
     expect(near(StabilityMemory(0.6f), 0.95f * (1.0f - 0.16f)), "memory at 0.6");

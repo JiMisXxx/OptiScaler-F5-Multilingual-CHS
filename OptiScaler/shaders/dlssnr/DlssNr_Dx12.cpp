@@ -6295,7 +6295,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         region.ratios = DlssNrRegionLook::MakeRatios(
             base.tone, base.structure, cfg.DlssNrRegionToneSkin.value_or_default(),
             cfg.DlssNrRegionStructureSkin.value_or_default(), cfg.DlssNrRegionToneRest.value_or_default(),
-            cfg.DlssNrRegionStructureRest.value_or_default());
+            cfg.DlssNrRegionStructureRest.value_or_default(), cfg.DlssNrRegionLookMaxGap.value_or_default());
         regionTexture = RegionLookPrepare(region);
         if (regionTexture == nullptr)
         {

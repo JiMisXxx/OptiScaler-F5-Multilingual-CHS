@@ -111,13 +111,13 @@ constexpr float kMoveLo = 0.5f;     // motion at the token's centre, in pixels o
 constexpr float kMoveHi = 2.0f;
 
 // Out of range reads as the default; not a number too (clamped at every reader)
-constexpr float kDefaultStability = 0.6f;
+constexpr float kDefaultStability = 0.9f;
 inline float ClampStability(float value)
 {
     return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : kDefaultStability;
 }
 
-// The steady-token memory for a setting: 0 for 0, kMaxMemory for 1, quickly rising (0.8 at 0.6)
+// The steady-token memory for a setting: 0 for 0, kMaxMemory for 1, quickly rising (0.8 at 0.6, 0.94 at 0.9)
 inline float StabilityMemory(float stability)
 {
     const float s = ClampStability(stability);

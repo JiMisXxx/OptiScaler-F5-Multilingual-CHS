@@ -434,8 +434,8 @@ class Config
     CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
     // How steady the model's skin mask is held on a still picture: 0 = off (the raw scores, exactly as before), 1 = the
     // steadiest. A running average of each token's score before the ramp; a moving or changing token takes the raw
-    // score at once. Out of range or not a number reads as 0.6. See shaders/dlssnr/DlssNr_SkinMask.h.
-    CustomOptional<float> DlssNrSkinMaskStability { 0.6f };
+    // score at once. Out of range or not a number reads as 0.9. See shaders/dlssnr/DlssNr_SkinMask.h.
+    CustomOptional<float> DlssNrSkinMaskStability { 0.9f };
     // Per-region Local tone / Local structure through the model's own per-pixel control texture (test, Direct3D 12,
     // needs ModelSkinMask=true and the forwarder from the same release): 0 off, 1 on. On, the model runs in its mode B
     // (Skin structure no longer applies) and the skin mask of the call before drives the texture (one frame of lag).
@@ -447,6 +447,9 @@ class Config
     CustomOptional<float> DlssNrRegionStructureSkin { 1.0f };
     CustomOptional<float> DlssNrRegionToneRest { 1.0f };
     CustomOptional<float> DlssNrRegionStructureRest { 1.0f };
+    // Largest difference between the skin value and the rest value of tone, and of structure, in the per-region look
+    // (model units, 0..3, 3 = no limit in effect). Not a number reads as 1. See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<float> DlssNrRegionLookMaxGap { 1.0f };
     // Depth fade: the final resolve keeps less of NR's result on faraway surfaces, very near ones and sky, from the
     // game's depth (off by default, and a no-op on a frame without depth). Distances are 0..1 on a log scale from the
     // near plane (see shaders/dlssnr/precompile/dlssnr_depthfade.hlsli); strengths are the share of NR's result kept,

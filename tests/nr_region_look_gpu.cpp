@@ -294,7 +294,7 @@ int main()
     }
 
     // The user's sliders: tone 1.4, structure 1.0; skin takes half the tone and a quarter of the structure, the rest all
-    const Ratios r = MakeRatios(1.4f, 1.0f, 0.5f, 0.25f, 1.0f, 1.0f);
+    const Ratios r = MakeRatios(1.4f, 1.0f, 0.5f, 0.25f, 1.0f, 1.0f, kCap);
 
     // 1. No held mask: flat at the Rest values
     {
