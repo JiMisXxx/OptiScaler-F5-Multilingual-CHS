@@ -306,7 +306,7 @@ int main()
                  Within1(px[i * 4 + 2], Quantize(r.structureRest));
         Check(ok, "no held mask: every texel is R=A=255 with G / B at the Rest values");
         // the user's slider survives the trip: stored G times the cap is the slider within one 8-bit step
-        Check(std::fabs(Effective(px[1]) - 1.4f) < 0.01f && std::fabs(Effective(px[2]) - 1.0f) < 0.01f,
+        Check(std::fabs(Effective(px[1]) - 1.4f) <= 0.0125f && std::fabs(Effective(px[2]) - 1.0f) <= 0.0125f,
               "the stored values give the sliders back (tone 1.4, structure 1.0) within one 8-bit step");
     }
 

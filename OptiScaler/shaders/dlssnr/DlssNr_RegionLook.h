@@ -13,8 +13,9 @@
 // How the values are carried: the multiplier cannot exceed 1 (UNORM8), so the feature is created with Local tone and
 // Local structure at kCap (the model's own upper limit), and the texture carries value / kCap per pixel. The user's
 // Local tone / Local structure sliders are the values for the region the multipliers leave at 1; RegionTone* /
-// RegionStructure* (0..1) scale them per region. Skin pixels take the Skin values, the rest the Rest values, blended by
-// the skin mask. Changing a slider moves the texture, not the feature, so nothing is rebuilt.
+// RegionStructure* (0..3) scale them per region (the product is capped at kCap). Skin pixels take the Skin values, the
+// rest the Rest values, blended by the skin mask. Changing a slider moves the texture, not the feature, so nothing is
+// rebuilt.
 //
 // One frame of lag: the skin mask comes from the model's OWN evaluation, which runs after the first block that reads
 // the control texture. The texture for call N is therefore made from the mask of call N-1 (the held mask, with the
@@ -27,16 +28,24 @@
 
 namespace DlssNrRegionLook
 {
-// The model's own upper limit for Local tone / Local structure (the same bound PassProfiles.h applies)
-constexpr float kCap = 2.0f;
+// The value the model is created with for Local tone and Local structure, and the largest value the texture can carry
+// (the texture holds value / kCap). PassProfiles.h clamps the ordinary sliders to 2.0; this path sets 3.0 after that
+// clamp (TunedPass), so the region look reaches 3.0 on the model's side only if the runtime does not clamp it itself:
+// the creation line in the log says what was handed over, the tracer says what reached the kernel.
+constexpr float kCap = 3.0f;
+// The largest RegionTone* / RegionStructure* multiplier. The product slider x multiplier is capped at kCap.
+constexpr float kMultiplierMax = 3.0f;
 
 // [DlssNr] RegionLookMode: 0 off, 1 on. Out of range reads as off (clamped at every reader).
 constexpr uint32_t kModeOff = 0;
 constexpr uint32_t kModeOn = 1;
 inline uint32_t ClampMode(uint32_t value) { return value == kModeOn ? kModeOn : kModeOff; }
 
-// RegionToneSkin etc.: a 0..1 multiplier. Not a number reads as 1 (no change).
-inline float ClampMultiplier(float value) { return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 1.0f; }
+// RegionToneSkin etc.: a 0..kMultiplierMax multiplier. Not a number reads as 1 (no change).
+inline float ClampMultiplier(float value)
+{
+    return std::isfinite(value) ? std::clamp(value, 0.0f, kMultiplierMax) : 1.0f;
+}
 
 // A slider value as the multiplier the texture carries
 inline float Ratio(float value) { return std::isfinite(value) ? std::clamp(value / kCap, 0.0f, 1.0f) : 0.0f; }

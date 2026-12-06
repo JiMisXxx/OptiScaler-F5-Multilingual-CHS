@@ -106,7 +106,7 @@ ID3D12Resource* RegionLookPrepare(const RegionFrame& f)
             loggedTexture = tex;
             loggedHeld = held != nullptr ? 1 : 0;
             LOG_INFO("DLSS-NR per-region look: DLSSNR.ControlMask = {}x{} R8G8B8A8_UNORM, resource {:p}, GPU address "
-                     "0x{:X}; model built at tone {} structure {} skin -1 (mode B); held skin mask {}; G tone {:.3f} "
+                     "0x{:X}; model created at tone (what reached the runtime; whether it honours > 2 is untested) {} structure {} skin -1 (mode B); held skin mask {}; G tone {:.3f} "
                      "(rest) .. {:.3f} (skin), B structure {:.3f} (rest) .. {:.3f} (skin)",
                      f.width, f.height, (void*) tex, (unsigned long long) tex->GetGPUVirtualAddress(),
                      DlssNrRegionLook::kCap, DlssNrRegionLook::kCap,

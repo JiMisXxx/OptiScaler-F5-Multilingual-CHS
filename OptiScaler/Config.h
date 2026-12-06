@@ -435,7 +435,8 @@ class Config
     // Per-region Local tone / Local structure through the model's own per-pixel control texture (test, Direct3D 12,
     // needs ModelSkinMask=true and the forwarder from the same release): 0 off, 1 on. On, the model runs in its mode B
     // (Skin structure no longer applies) and the skin mask of the call before drives the texture (one frame of lag).
-    // The four multipliers scale the Local tone / Local structure sliders for skin and for the rest, 0..1.
+    // The four multipliers scale the Local tone / Local structure sliders for skin and for the rest, 0..3 (the
+    // product is capped at 3).
     // See shaders/dlssnr/DlssNr_RegionLook.h.
     CustomOptional<uint32_t> DlssNrRegionLookMode { 0 };
     CustomOptional<float> DlssNrRegionToneSkin { 1.0f };

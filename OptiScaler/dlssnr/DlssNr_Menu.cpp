@@ -5632,13 +5632,14 @@ static void RenderPassesPage(Config* config, float menuResScale)
             "The model gets a per-pixel texture instead of two global numbers. The skin mask comes from the model's "
             "own evaluation of the frame before, so the region edges are one frame late on fast movement. "
             "Before the first mask, and when the mask source is the colour test, the whole picture takes the "
-            "Rest values. One model pass only. The sliders below scale Local tone and Local structure "
-            "per region, 0 to 1 (the model's own sliders set the full value), and need no rebuild.");
+            "Rest values. One model pass only. The sliders below multiply Local tone and Local structure "
+            "per region, 0 to 3; the product value x multiplier is capped at 3, so skin can be raised above "
+            "the rest with a multiplier above 1. Values above 2 are untested in the model. No rebuild.");
         ImGui::BeginDisabled(!on);
         const auto multiplier = [](const char* label, CustomOptional<float>& option)
         {
             float v = DlssNrRegionLook::ClampMultiplier(option.value_or_default());
-            if (ImGui::SliderFloat(label, &v, 0.0f, 1.0f, "%.2f"))
+            if (ImGui::SliderFloat(label, &v, 0.0f, DlssNrRegionLook::kMultiplierMax, "%.2f"))
                 option = DlssNrRegionLook::ClampMultiplier(v);
             ImGui::SameLine();
             const std::string resetId = std::string("Reset##region") + label;

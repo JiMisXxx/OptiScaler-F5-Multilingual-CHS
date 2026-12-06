@@ -41,46 +41,57 @@ int main()
     expect(ClampMode(0) == kModeOff && ClampMode(1) == kModeOn, "in-range modes");
     expect(ClampMode(2) == kModeOff && ClampMode(0xFFFFFFFFu) == kModeOff, "out-of-range mode reads as off");
 
-    // The multipliers are 0..1, not-a-number reads as 1 (no change)
+    // The multipliers are 0..3, not-a-number reads as 1 (no change)
     expect(ClampMultiplier(0.4f) == 0.4f && ClampMultiplier(0.0f) == 0.0f && ClampMultiplier(1.0f) == 1.0f, "in range");
-    expect(ClampMultiplier(-3.0f) == 0.0f && ClampMultiplier(7.0f) == 1.0f, "clamped");
+    expect(ClampMultiplier(-3.0f) == 0.0f && ClampMultiplier(7.0f) == kMultiplierMax && ClampMultiplier(2.5f) == 2.5f,
+           "clamped to 0..3");
+    expect(kCap == 3.0f && kMultiplierMax == 3.0f, "the cap and the multiplier limit are 3");
     expect(ClampMultiplier(nan) == 1.0f, "nan reads as 1");
 
     // Ratios: value / cap, so the user's slider is what the model ends up with at multiplier 1
-    expect(near(Ratio(1.0f), 0.5f) && near(Ratio(2.0f), 1.0f) && near(Ratio(0.0f), 0.0f), "ratio of a slider value");
-    expect(Ratio(5.0f) == 1.0f && Ratio(-1.0f) == 0.0f && Ratio(nan) == 0.0f, "ratio clamps");
-    expect(std::fabs(Effective(Quantize(Ratio(1.4f))) - 1.4f) < 0.01f, "1.4 survives the 8-bit round trip within 0.01");
-    expect(std::fabs(Effective(Quantize(Ratio(1.0f))) - 1.0f) < 0.01f, "1.0 survives the 8-bit round trip");
+    expect(near(Ratio(1.0f), 1.0f / 3.0f) && near(Ratio(3.0f), 1.0f) && near(Ratio(0.0f), 0.0f), "ratio of a slider value");
+    expect(Ratio(5.0f) == 1.0f && Ratio(-1.0f) == 0.0f && Ratio(nan) == 0.0f, "ratio clamps at the cap");
+    // one 8-bit step is now 3 / 255 = 0.0118
+    expect(std::fabs(Effective(Quantize(Ratio(1.4f))) - 1.4f) <= 0.0125f, "1.4 survives the 8-bit round trip within one step");
+    expect(std::fabs(Effective(Quantize(Ratio(1.0f))) - 1.0f) <= 0.0125f, "1.0 survives the 8-bit round trip");
+    expect(std::fabs(Effective(Quantize(Ratio(2.6f))) - 2.6f) <= 0.0125f, "2.6 survives the 8-bit round trip");
 
     // Ratios from the sliders and the four multipliers (all 1: skin = rest = the slider)
     {
         const Ratios r = MakeRatios(1.4f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-        expect(near(r.toneRest, 0.7f) && near(r.toneSkin, 0.7f), "tone at multiplier 1");
-        expect(near(r.structureRest, 0.5f) && near(r.structureSkin, 0.5f), "structure at multiplier 1");
+        expect(near(r.toneRest, 1.4f / 3.0f) && near(r.toneSkin, 1.4f / 3.0f), "tone at multiplier 1");
+        expect(near(r.structureRest, 1.0f / 3.0f) && near(r.structureSkin, 1.0f / 3.0f), "structure at multiplier 1");
     }
     {
         // skin softened to 0.25 of the tone, the rest untouched; structure the other way round
         const Ratios r = MakeRatios(1.4f, 1.0f, 0.25f, 1.0f, 1.0f, 0.5f);
-        expect(near(r.toneSkin, 0.175f) && near(r.toneRest, 0.7f), "tone skin / rest multipliers");
-        expect(near(r.structureSkin, 0.5f) && near(r.structureRest, 0.25f), "structure skin / rest multipliers");
+        expect(near(r.toneSkin, 0.35f / 3.0f) && near(r.toneRest, 1.4f / 3.0f), "tone skin / rest multipliers");
+        expect(near(r.structureSkin, 1.0f / 3.0f) && near(r.structureRest, 0.5f / 3.0f), "structure skin / rest multipliers");
     }
     {
-        // a bad multiplier cannot push a ratio out of 0..1
+        // a bad multiplier cannot push a ratio out of 0..1; not-a-number is 1; the product stops at the cap
         const Ratios r = MakeRatios(2.0f, 2.0f, 9.0f, -4.0f, nan, 2.0f);
-        expect(r.toneSkin == 1.0f && r.structureSkin == 0.0f && r.toneRest == 1.0f && r.structureRest == 1.0f,
+        expect(r.toneSkin == 1.0f && r.structureSkin == 0.0f && near(r.toneRest, 2.0f / 3.0f) && r.structureRest == 1.0f,
                "multipliers are clamped inside the maths");
+    }
+    {
+        // skin raised above the rest with multipliers above 1; 1.2 x 2.5 = 3.0 exactly at the cap, 2.0 x 3.0 stops there
+        const Ratios r = MakeRatios(1.2f, 2.0f, 2.5f, 3.0f, 1.0f, 1.0f);
+        expect(near(r.toneSkin, 1.0f) && r.toneSkin > r.toneRest && r.structureSkin == 1.0f && r.structureSkin > r.structureRest,
+               "skin above the rest, product capped at 3");
     }
 
     // The texel: R = A = 1, G / B = lerp(rest, skin, mask)
     {
-        const Ratios r = MakeRatios(2.0f, 2.0f, 0.5f, 0.25f, 1.0f, 1.0f);
+        const Ratios r = MakeRatios(2.0f, 2.0f, 0.5f, 0.25f, 1.0f, 1.0f); // rest 2/3, skin 1/3 and 1/6
         const Texel none = TexelFor(r, 0.0f), all = TexelFor(r, 1.0f), half = TexelFor(r, 0.5f);
         expect(none.r == 1.0f && none.a == 1.0f && all.r == 1.0f && all.a == 1.0f, "R and A stay at 1");
-        expect(near(none.g, 1.0f) && near(none.b, 1.0f), "no mask: the rest values");
-        expect(near(all.g, 0.5f) && near(all.b, 0.25f), "full mask: the skin values");
-        expect(near(half.g, 0.75f) && near(half.b, 0.625f), "half mask: halfway");
+        expect(near(none.g, 2.0f / 3.0f) && near(none.b, 2.0f / 3.0f), "no mask: the rest values");
+        expect(near(all.g, 1.0f / 3.0f) && near(all.b, 1.0f / 6.0f), "full mask: the skin values");
+        expect(near(half.g, 0.5f) && near(half.b, 5.0f / 12.0f), "half mask: halfway");
         const Texel outside = TexelFor(r, 3.0f), bad = TexelFor(r, nan), below = TexelFor(r, -2.0f);
-        expect(near(outside.g, 0.5f) && near(bad.g, 1.0f) && near(below.g, 1.0f), "the mask is clamped, not-a-number = none");
+        expect(near(outside.g, 1.0f / 3.0f) && near(bad.g, 2.0f / 3.0f) && near(below.g, 2.0f / 3.0f),
+               "the mask is clamped, not-a-number = none");
     }
 
     // A texel as stored: 8-bit, round to nearest
