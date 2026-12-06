@@ -15,6 +15,7 @@ inline std::mutex g_logMutex;
 inline std::vector<std::string> g_log;
 inline bool g_verbose = false;
 inline bool g_skinMask = true; // [DlssNr] ModelSkinMask
+inline bool g_anyModel = true; // [DlssNr] ModelSkinMaskAnyModel
 inline void Add(const char* level, std::string s)
 {
     std::lock_guard<std::mutex> g(g_logMutex);
@@ -32,9 +33,14 @@ struct TapTestOption
 {
     bool value_or_default() const { return TapTestStub::g_skinMask; }
 };
+struct TapTestOptionAny
+{
+    bool value_or_default() const { return TapTestStub::g_anyModel; }
+};
 struct Config
 {
     TapTestOption DlssNrModelSkinMask;
+    TapTestOptionAny DlssNrModelSkinMaskAnyModel;
     static Config* Instance()
     {
         static Config c;

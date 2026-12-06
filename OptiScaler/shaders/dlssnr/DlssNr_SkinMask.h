@@ -150,6 +150,7 @@ enum class Why : uint32_t
     Stale,          // the model did not run this call and the last mask is too old
     WrongGrid,      // the token grid does not fit the model's picture
     PassFailed,     // the mask pass could not be built or recorded
+    Implausible,    // the model's scores look like noise for this model (DlssNr_SkinPlausible.h): the colour test
 };
 
 struct Decision
@@ -168,6 +169,7 @@ struct Facts
     bool freshMap = false;          // the model ran in this call and the pass's counter moved
     bool gridFits = false;          // the grid covers the model's picture
     bool pass = true;               // the mask pass is available
+    bool implausible = false;       // the scores were judged implausible (DlssNr_SkinPlausible.h)
     uint32_t heldAge = 0xFFFFFFFFu; // calls since the last produced mask (0xFFFFFFFF: none)
     bool heldSize = false;          // the held mask has the size this resolve needs
 };
@@ -181,6 +183,8 @@ inline Decision Decide(const Facts& f)
         d.why = Why::UnsupportedApi;
     else if (!f.tapRunning)
         d.why = f.tapEnabled ? Why::NoReading : Why::TapOff;
+    else if (f.implausible)
+        d.why = Why::Implausible;
     else if (!f.pass)
         d.why = Why::PassFailed;
     else if (f.freshMap && !f.gridFits)
@@ -218,6 +222,8 @@ inline const char* WhyText(Why why)
         return "colour (the model's token grid does not fit the picture)";
     case Why::PassFailed:
         return "colour (the mask pass failed)";
+    case Why::Implausible:
+        return "colour (the model's mask looks wrong for this model)";
     }
     return "colour";
 }

@@ -297,8 +297,9 @@ struct Action
 {
     bool read = false; // launch our kernel now
     int mod = 0, pass = 0;
-    int net = 0;  // which network's readout: 0 = the main network (Model A), 1 = the small one (Model B)
-    int elem = 1; // bytes per value of the tensor: 1 = fp8 (stock kernels), 2 = fp16 (plain fp16 kernels)
+    int net = 0;           // which network's readout: 0 = the main network (Model A), 1 = the small one (Model B)
+    bool verified = false; // a kernel set on the table AND the stock weight records: the read is of a verified model
+    int elem = 1;          // bytes per value of the tensor: 1 = fp8 (stock kernels), 2 = fp16 (plain fp16 kernels)
     unsigned long long src = 0;
     unsigned ntok = 0, rows = 0, cols = 0;
 };
@@ -378,6 +379,8 @@ class Tracker
         long long slotSkipped = 0; // reads skipped while the tensor address kept changing (self-healing, not off)
         int lastNet = -1;          // the network of the latest read: 0 = Model A, 1 = Model B, -1 = none yet
         unsigned unlistedNets = 0; // bit n: a shape of network n was learned whose kernel set is not on its tested list
+        bool lastVerified = true;  // the latest read was of a verified model (table kernel set and stock weights)
+        bool unknownLayout = false; // a network was met whose block count the reader does not know (see the hash line)
     };
     Summary Snapshot() const
     {
@@ -399,6 +402,8 @@ class Tracker
         s.slotSkipped = slotSkipped_;
         s.lastNet = lastNet_;
         s.unlistedNets = unlistedNets_;
+        s.lastVerified = lastVerified_;
+        s.unknownLayout = unknownLayout_;
         return s;
     }
     static const char* TextOf(Reason r) { return ReasonText(r); }
@@ -426,10 +431,11 @@ class Tracker
             const char* who = sum.lastNet == 1 ? "Model B" : "Model A";
             if (sum.networksSkipped > 0)
                 std::snprintf(text, sizeof text,
-                              "reading %s (%lld evaluations of a network with no readout passed over)", who,
-                              sum.networksSkipped);
+                              "reading %s (%s; %lld evaluations of a network with no readout passed over)", who,
+                              sum.lastVerified ? "stock" : "unverified model", sum.networksSkipped);
             else
-                std::snprintf(text, sizeof text, "reading %s", who);
+                std::snprintf(text, sizeof text, "reading %s (%s)", who,
+                              sum.lastVerified ? "stock" : "unverified model");
             std::string s = text;
             if (!unlisted.empty())
                 s += "; " + unlisted;
@@ -452,6 +458,8 @@ class Tracker
             return "our kernel or buffers could not be made on this GPU (see log)";
         if (!unlisted.empty())
             return "no reading yet: " + unlisted + " (see log)";
+        if (sum.unknownLayout)
+            return "no reading yet: a network with an unknown layout was met (the log has its hash line)";
         if (sum.networksSkipped > 0)
             return "no reading yet: the networks seen so far have no readout";
         return any ? "ready, not reading yet (see log)" : "waiting for the model";
@@ -467,6 +475,10 @@ class Tracker
     unsigned long long LastKernelSet() const { return lastSet_; }
     void AllowKernelSet(unsigned long long h) { extraAllowed_.push_back(h); }
     void AllowAnyKernelSet(bool on) { allowAny_ = on; }
+    // [DlssNr] ModelSkinMaskAnyModel: read any model that passes the structural checks (default), or only models on the
+    // table with the stock weight records
+    void TryAnyModel(bool on) { tryAny_ = on; }
+    bool TriesAnyModel() const { return tryAny_; }
 
   private:
     struct Shape
@@ -474,7 +486,9 @@ class Tracker
         unsigned long long hash = 0;
         unsigned long long setHash = 0;
         int good = 0; // how often the follower was right (-1 = never use)
-        int net = 0;  // 0 = main network, 1 = small network
+        int net = 0;  // 0 = main network, 1 = small network, -1 = a block count the reader does not know
+        int elem = 1;
+        bool verified = false; // the kernel set is on the table
         unsigned launches =
             0; // launches of the whole evaluation (counter clear to post block), 0 = not seen to the end
     };
@@ -495,7 +509,8 @@ class Tracker
         bool active = false, writerSeen = false, awaitFollower = false, acted = false, namesOverflow = false,
              readAsked = false, failed = false;
         unsigned ordinal = 0, epoch = 0, writerParams = 0;
-        int mod = 0, pass = 0, net = 0, chained256 = -1, nameN = 0;
+        int mod = 0, pass = 0, net = 0, elem = 1, chained256 = -1, nameN = 0;
+        bool stockWeights = false;
         unsigned long long hash = 0, writerPtr = 0, writerHash = 0, lastTick = 0;
         unsigned long long names[kNames] = {};
     };
@@ -531,11 +546,12 @@ class Tracker
         else
             e->names[e->nameN++] = h;
     }
-    bool SetAllowed(unsigned long long h, int net) const
+    // On the table (or widened by a test): the kernel set is one the reader was tested with
+    bool SetVerified(unsigned long long h, int net) const
     {
         if (allowAny_)
             return true;
-        if (!h)
+        if (!h || net < 0)
             return false;
         if (ProfileForSet(h, net) != nullptr)
             return true;
@@ -544,6 +560,8 @@ class Tracker
                 return true;
         return false;
     }
+    // May the reader read with this kernel set: a verified one, or any structurally sound one when trying any model
+    bool SetAllowed(unsigned long long h, int net) const { return SetVerified(h, net) || (tryAny_ && net >= 0 && h); }
     void Say(const char* text);
     void Fail(int mod, Reason r, const char* detail = "");
     // a failure of this very evaluation: its (right) follower must not clear the run it just counted
@@ -564,10 +582,11 @@ class Tracker
     unsigned shapeEpoch_ = 0;
     long long reads_ = 0, networksSkipped_ = 0, slotSkipped_ = 0;
     int lastNet_ = -1;
+    bool lastVerified_ = true, unknownLayout_ = false, tryAny_ = true;
     unsigned unlistedNets_ = 0;
     unsigned reasonLogged_ = 0;
-    unsigned long long lastSet_ = 0, setSaid_[8] = {};
-    int setSaidN_ = 0;
+    unsigned long long lastSet_ = 0, setSaid_[8] = {}, hashSaid_[8] = {};
+    int setSaidN_ = 0, hashSaidN_ = 0;
     bool allowAny_ = false;
     std::vector<unsigned long long> extraAllowed_;
 };
@@ -663,6 +682,7 @@ inline void Tracker::ReadResult(void* cl, const Action& act, int status)
     if (Eval* e = EvalFor(cl, false))
         e->acted = true;
     lastNet_ = act.net;
+    lastVerified_ = act.verified;
     ++reads_;
 }
 
@@ -749,7 +769,10 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         const bool right = have && fi.kind == Kind::Reader && q0 == e->writerPtr;
         Shape* s = FindShape(m, e->writerHash, true);
         if (s)
+        {
             s->net = e->net;
+            s->elem = e->elem;
+        }
         if (s)
         {
             if (right)
@@ -763,13 +786,37 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                     {
                         lastSet_ = s->setHash;
                         char line[320];
+                        s->verified = SetVerified(s->setHash, s->net);
+                        if (!s->verified)
+                        { // not on the table: the line to add (once per kernel set and storage), learned before
+                          // anything is skipped
+                            const unsigned long long key = s->setHash ^ ((unsigned long long) s->elem << 60);
+                            bool said = false;
+                            for (int i = 0; i < hashSaidN_; i++)
+                                said |= hashSaid_[i] == key;
+                            if (!said)
+                            {
+                                if (hashSaidN_ < 8)
+                                    hashSaid_[hashSaidN_++] = key;
+                                std::snprintf(line, sizeof line,
+                                              "hash line: net=%c elem=%d launches=%u writer=%u set=0x%016llx file=%s",
+                                              s->net == 1 ? 'B' : (s->net == 0 ? 'A' : '?'), s->elem, s->launches,
+                                              e->ordinal - 1, s->setHash, host_->ModId(mi));
+                                host_->Log(line);
+                            }
+                        }
                         if (m.disabled && SetAllowed(s->setHash, s->net))
                         { // a shape of a known kernel set was learned after the reader gave up: it starts again
                             m.disabled = false;
                             m.failRun = 0;
                             Say("reader starts again: an evaluation shape was learned");
                         }
-                        if (!SetAllowed(s->setHash, s->net))
+                        if (s->net < 0)
+                        { // a block count the reader has no readout for: nothing to read, but the hash line is out
+                            s->good = -1;
+                            unknownLayout_ = true;
+                        }
+                        else if (!SetAllowed(s->setHash, s->net))
                         { // learned, but never read: the barrier has not been tested with these kernels
                             s->good = -1;
                             unlistedNets_ |= 1u << (s->net & 1);
@@ -792,10 +839,10 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                         else
                         {
                             std::snprintf(line, sizeof line,
-                                          "evaluation shape learned for model file %s (%s, profile %s, writer is "
+                                          "evaluation shape learned for model file %s (%s, profile %s%s, writer is "
                                           "launch %u of the evaluation, kernel set %016llx): reading starts",
                                           host_->ModId(mi), s->net == 1 ? "Model B" : "Model A", ProfileName(s->net),
-                                          e->ordinal - 1, s->setHash);
+                                          s->verified ? "" : ", unverified model", e->ordinal - 1, s->setHash);
                             host_->Log(line);
                         }
                     }
@@ -850,7 +897,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             break;
         }
         const int w = host_->Weights(mi);
-        if (w == -1)
+        if (w == -1 && !tryAny_)
         {
             if (!m.noWeightsSaid)
             {
@@ -895,8 +942,10 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             FailE(e, mi, R_GRIDLAUNCH, t);
             break;
         }
-        if (w != 1)
+        if (w == 0)
             break; // readout not looked up yet: only watch
+        e->elem = fi.elem;
+        e->stockWeights = w == 1; // the stock weight records are an informational tag when trying any model
         // Which network this is, from its block count: the main one (Model A) or the small one (Model B)
         int net = -1;
         if (e->chained256 == (int) stageBlocks_)
@@ -911,6 +960,12 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             // its evaluations come between the ones we do read. Said once, counted, never counted toward switching off.
             Note(R_BLOCKS, t);
             ++networksSkipped_;
+            if (tryAny_)
+            { // still followed, so the shape and its kernel set are learned and the hash line is printed
+                e->writerPtr = ptr;
+                e->net = -1;
+                e->awaitFollower = true;
+            }
             break;
         }
         e->writerPtr = ptr;
@@ -971,6 +1026,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         act.pass = ps;
         act.net = net;
         act.elem = fi.elem;
+        act.verified = s->verified && e->stockWeights;
         act.src = ptr;
         act.ntok = ntok;
         act.rows = rows;

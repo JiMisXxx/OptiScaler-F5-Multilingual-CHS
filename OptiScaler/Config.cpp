@@ -1334,6 +1334,7 @@ void Config::ReadDlssNr()
     DlssNrFrameStats.set_from_config(readBool("DlssNr", "FrameStats"));
     DlssNrKernelProfile.set_from_config(readBool("DlssNr", "KernelProfile"));
     DlssNrModelSkinMask.set_from_config(readBool("DlssNr", "ModelSkinMask"));
+    DlssNrModelSkinMaskAnyModel.set_from_config(readBool("DlssNr", "ModelSkinMaskAnyModel"));
     DlssNrDebugView.set_from_config(readUInt("DlssNr", "DebugView"));
     DlssNrCompare.set_from_config(readUInt("DlssNr", "Compare"));
     DlssNrCompareSplit.set_from_config(readFloat("DlssNr", "CompareSplit"));
@@ -1659,6 +1660,8 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "KernelProfile",
                  GetBoolValue(c.DlssNrKernelProfile.value_for_config()).c_str());
     out.SetValue("DlssNr", "ModelSkinMask", GetBoolValue(c.DlssNrModelSkinMask.value_for_config()).c_str());
+    out.SetValue("DlssNr", "ModelSkinMaskAnyModel",
+                 GetBoolValue(c.DlssNrModelSkinMaskAnyModel.value_for_config()).c_str());
     out.SetValue("DlssNr", "WhitePointFromExposure",
                  GetBoolValue(c.DlssNrWhitePointFromExposure.value_for_config()).c_str());
     out.SetValue("DlssNr", "DebugView", GetIntValue(c.DlssNrDebugView.value_for_config()).c_str());

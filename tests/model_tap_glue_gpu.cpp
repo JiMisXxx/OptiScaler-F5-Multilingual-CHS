@@ -667,7 +667,7 @@ static bool Exact(unsigned rows, unsigned cols, const char* label)
     Check(LogHas("evaluation shape learned") && LogHas("ready: our kernel"), "shape learned, kernel and buffers made");
     std::printf("    setup: %s\n", LogLine("ready: our kernel").c_str());
     Check(OnceEach() && !LogHas("switched off"), "nothing skipped twice, nothing switched off");
-    Check(std::string(ModelTap::Status()) == "reading Model A", "status says reading Model A");
+    Check(std::string(ModelTap::Status()) == "reading Model A (stock)", "status says reading Model A (stock): " + ModelTap::Status());
     {
         Output od;
         Check(GetOutput(od, 0, dev) && od.device == dev, "asked for our device: its read");
@@ -1092,6 +1092,27 @@ static bool CaseUntestedSet()
     Check(!LogHas("evaluation shape learned"), "not reported as learned");
     return true;
 }
+static bool CaseUntestedSetTried()
+{ // the option on (default): an unlisted kernel set is read all the same, tagged unverified, with its hash line
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape s; // (not allowed on purpose)
+    Arena a = MakeArena();
+    auto ten = RandomTensor(s.ntok(), 12346);
+    PutTensor(a, s.tensorOffset, ten);
+    Play(in, s, a, 8);
+    unsigned long long evals = 0;
+    const double mx = CompareScores(0, ten, s.ntok(), s.cols, s.rows, &evals);
+    Check(mx >= 0 && mx < 1e-4 && evals == 6, "read, exactly (" + std::to_string(mx) + ", " + std::to_string(evals) + ")");
+    Check(LogCount("hash line: net=A elem=1") == 1 && !LogHas("kernel set not tested yet"), "one hash line, no refusal line");
+    char want[40];
+    std::snprintf(want, sizeof want, "set=0x%016llx", ExpectedSet(s));
+    Check(LogHas(want), "the hash line names the set");
+    Check(std::string(ModelTap::Status()) == "reading Model A (unverified model)", "status: " + ModelTap::Status());
+    Check(!LogHas("switched off"), "nothing switched off");
+    return true;
+}
 static bool CaseNegParamSize()
 {
     Shape s;
@@ -1367,7 +1388,7 @@ static bool CaseModelB()
     Check(mx >= 0 && mx < 1e-4, "Model B: scores equal the CPU reference with its own weights (max relative difference " + std::to_string(mx) + ")");
     Check(evals == 6, "Model B: reading starts at the third evaluation (" + std::to_string(evals) + ")");
     Check(LogHas("Model B") && LogHas("reading starts"), "the learned line names Model B");
-    Check(std::string(ModelTap::Status()) == "reading Model B", "status says reading Model B: " + ModelTap::Status());
+    Check(std::string(ModelTap::Status()) == "reading Model B (stock)", "status says reading Model B (stock): " + ModelTap::Status());
     Check(OnceEach() && !LogHas("switched off") && !LogHas("block count"), "nothing skipped, nothing switched off");
     return true;
 }
@@ -1390,6 +1411,41 @@ static bool CaseModelBUnlisted()
     Check(!LogHas("switched off") && !LogHas("reading starts"), "not switched off, not reported as learned");
     const std::string st = ModelTap::Status();
     Check(st.find("Model B: kernel set not recognised yet") != std::string::npos, "status says it in words: " + st);
+    return true;
+}
+static bool CaseModelBUnlistedTried()
+{ // the option on: Model B with an unlisted kernel set is read, tagged unverified
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape b = ModelBShape();
+    Arena a = MakeArena();
+    auto ten = RandomTensor(b.ntok(), 79);
+    PutTensor(a, b.tensorOffset, ten);
+    Play(in, b, a, 8);
+    unsigned long long evals = 0;
+    const double mx = CompareScores(0, ten, b.ntok(), b.cols, b.rows, &evals, true);
+    Check(mx >= 0 && mx < 1e-4 && evals == 6, "Model B read with its own weights (" + std::to_string(mx) + ", " + std::to_string(evals) + ")");
+    Check(LogCount("hash line: net=B elem=1") == 1, "the hash line names Model B");
+    Check(std::string(ModelTap::Status()) == "reading Model B (unverified model)", "status: " + ModelTap::Status());
+    return true;
+}
+static bool CaseUnknownLayoutTried()
+{ // a block count the reader has no readout for: learned, hash line, never read, nothing switched off
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape s;
+    s.chained = 2;
+    Arena a = MakeArena();
+    auto ten = RandomTensor(s.ntok(), 80);
+    PutTensor(a, s.tensorOffset, ten);
+    Play(in, s, a, 10);
+    Output o;
+    Check(!GetOutput(o, 0), "no read");
+    Check(LogCount("hash line: net=?") == 1, "the hash line is printed although no readout exists");
+    Check(!LogHas("switched off"), "nothing switched off");
+    Check(ModelTap::Status().find("unknown layout") != std::string::npos, "status names it: " + ModelTap::Status());
     return true;
 }
 static bool CaseModelBInTurn()
@@ -1559,6 +1615,24 @@ static bool CaseTwoModelsOneUnweighted()
     Check(ma >= 0 && ma < 1e-4, "the file with the records is read, exactly");
     Check(LogHas("no readout for it") && LogHas("other model files are not affected"), "the other file is skipped alone, with one line");
     Check(!LogHas("switched off"), "nothing is switched off");
+    return true;
+}
+static bool CaseUnweightedFileTried()
+{ // the option on: the file with other weight records is read too, tagged unverified
+    Prepare(false, true);
+    Inst ic;
+    ic.dll = &g_modC;
+    Shape s;
+    Allow(s);
+    Arena c = MakeArena();
+    auto tc = RandomTensor(s.ntok(), 43);
+    PutTensor(c, s.tensorOffset, tc);
+    Play(ic, s, c, 8);
+    unsigned long long e = 0;
+    const double mc = CompareScores(0, tc, s.ntok(), s.cols, s.rows, &e);
+    Check(mc >= 0 && mc < 1e-4 && e == 6, "the file without the stock records is read, exactly (" + std::to_string(mc) + ")");
+    Check(!LogHas("no readout for it"), "no refusal line");
+    Check(std::string(ModelTap::Status()) == "reading Model A (unverified model)", "status: " + ModelTap::Status());
     return true;
 }
 static bool CaseNoModelFile()
@@ -1735,6 +1809,7 @@ static const Case kCases[] = {
     { "view_hook_reenter", CaseViewReenter },
     { "view_hook_install_window", CaseViewInstallWindow },
     { "untested_kernel_set", CaseUntestedSet },
+    { "untested_kernel_set_tried", CaseUntestedSetTried },
     { "neg_param_size", CaseNegParamSize },
     { "neg_pointer_outside", CaseNegOutside },
     { "neg_follower", CaseNegFollower },
@@ -1754,12 +1829,15 @@ static const Case kCases[] = {
     { "recreate_cycles_pass_from_renderer", CaseRecreate },
     { "model_b_exact", CaseModelB },
     { "model_b_unlisted_placeholder", CaseModelBUnlisted },
+    { "model_b_unlisted_tried", CaseModelBUnlistedTried },
+    { "unknown_layout_tried", CaseUnknownLayoutTried },
     { "model_b_in_turn_with_main", CaseModelBInTurn },
     { "fault_in_the_tap", CaseFault },
     { "foreign_launches", CaseForeign },
     { "two_model_files", CaseTwoModels },
     { "second_model_file_alone", CaseSecondFileAlone },
     { "two_model_files_one_without_readout", CaseTwoModelsOneUnweighted },
+    { "unweighted_file_tried", CaseUnweightedFileTried },
     { "no_model_file", CaseNoModelFile },
     { "unknown_caller_not_credited", CaseOnlyModelFile },
     { "other_module_kernels", CaseOtherModuleKernels },
@@ -1783,6 +1861,8 @@ static int RunOne(const std::string& name, bool verbose)
     }
     TapTestStub::g_verbose = verbose;
     TapTestStub::g_skinMask = name != "option_off";
+    // [DlssNr] ModelSkinMaskAnyModel: on, except in the cases that test the old rules (only listed models, stock weights)
+    TapTestStub::g_anyModel = !(name == "untested_kernel_set" || name == "model_b_unlisted_placeholder" || name == "two_model_files_one_without_readout");
     std::printf("case %s\n", c->name);
     HMODULE nvapi = LoadLibraryA("nvapi64.dll");
     QI qi = nvapi ? (QI) GetProcAddress(nvapi, "nvapi_QueryInterface") : nullptr;

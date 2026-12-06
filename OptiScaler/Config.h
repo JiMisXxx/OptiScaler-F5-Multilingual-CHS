@@ -622,6 +622,10 @@ class Config
     // run there yet): read a skin score per token from inside NVIDIA's Neural Rendering model while it runs
     // (dlssnr/ModelTap.h). Read once at start. Nothing uses the scores yet; off by default.
     CustomOptional<bool> DlssNrModelSkinMask { false };
+    // The model tap's reader tries any model whose launches pass its structural checks (default), tagged "unverified
+    // model" when it is not on the table of tested ones or has other weights; false reads only tested models with the
+    // stock weights, as before. Read once at start.
+    CustomOptional<bool> DlssNrModelSkinMaskAnyModel { true };
 
     // 0 off, 1 the picture the model was shown, 2 its raw answer, 3 what it changed, amplified.
     CustomOptional<uint32_t> DlssNrDebugView { 0 };

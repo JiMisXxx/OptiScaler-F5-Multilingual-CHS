@@ -106,6 +106,7 @@
 #include "precompile/dlssnr_skinscore_Shader.h"
 #include "precompile/dlssnr_skinscatter_Shader.h"
 #include "DlssNr_SkinMask.h"
+#include "DlssNr_SkinPlausible.h"
 #include "DlssNr_RegionLook.h"
 #include <dlssnr/ModelTap.h>
 #include "../output_scaling/OS_Dx12.h"
@@ -383,6 +384,13 @@ struct NrState
     D3D12_RESOURCE_STATES skinScoresState[2] = {};
     int skinScoresCurrent = 0;
     bool skinScoresValid = false;
+    // Is the model's map believable (DlssNr_SkinPlausible.h): now and then a copy of the raw scores goes into one of
+    // these readback buffers, and is looked at a few samples later. skinPlausCount: tokens in the copy (0 = none).
+    ID3D12Resource* skinPlausBuf[4] = {};
+    uint32_t skinPlausCount[4] = {}, skinPlausStamp[4] = {};
+    uint32_t skinPlausFresh = 0, skinPlausSamples = 0;
+    float skinPlausLast = 0.0f;
+    DlssNrSkinMask::Plausibility skinPlaus;
 
     // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control texture handed to the model as
     // DLSSNR.ControlMask (RGBA8 at the model's picture size, at rest as a shader resource between its writes), and a
@@ -2734,13 +2742,14 @@ void ParkLoadedView()
         ParkNrFeature(g_nr.passFeature[i]);
 
     for (ID3D12Resource** r :
-         { &g_nr.output,        &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
-           &g_nr.colorCopy,     &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
-           &g_nr.activeColor,   &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
-           &g_nr.heldColor,     &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
-           &g_nr.hdrCopySpare,  &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
-           &g_nr.skinMask[1],   &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
-           &g_nr.regionTexture, &g_nr.regionDummy })
+         { &g_nr.output,          &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
+           &g_nr.colorCopy,       &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
+           &g_nr.activeColor,     &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
+           &g_nr.heldColor,       &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
+           &g_nr.hdrCopySpare,    &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
+           &g_nr.skinMask[1],     &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
+           &g_nr.regionTexture,   &g_nr.regionDummy,      &g_nr.skinPlausBuf[0],  &g_nr.skinPlausBuf[1],
+           &g_nr.skinPlausBuf[2], &g_nr.skinPlausBuf[3] })
         ParkNrResource(*r);
 
     // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
@@ -8623,7 +8632,8 @@ void Shutdown()
     }
 
     for (ID3D12Resource** r : { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens, &g_nr.skinScores[0],
-                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy })
+                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy, &g_nr.skinPlausBuf[0],
+                                &g_nr.skinPlausBuf[1], &g_nr.skinPlausBuf[2], &g_nr.skinPlausBuf[3] })
         if (*r != nullptr)
         {
             (*r)->Release();

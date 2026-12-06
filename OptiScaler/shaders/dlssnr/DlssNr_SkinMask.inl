@@ -146,6 +146,79 @@ bool SkinScoresEnsure(ID3D12Device* device, unsigned int count)
     return true;
 }
 
+// The plausibility rule's sampling (DlssNr_SkinPlausible.h). Every kSampleEvery-th fresh map the raw scores are copied
+// into a readback buffer of ours; a copy is looked at kSamplesBehind samples later (32 fresh maps, long after the GPU
+// finished it; the copy is of the model's own score buffer, which no fence of ours covers), its share of tokens above
+// the ramp's midpoint goes to the rule. The buffers are made again when the grid changes (the old ones are parked until
+// the GPU is done with them). Any failure here leaves the rule as it was: it never stops the mask.
+void SkinPlausibilityStep(const SkinMaskFrame& f, const ModelTap::Output& tap, bool fresh)
+{
+    using namespace DlssNrSkinMask;
+    try
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            if (g_nr.skinPlausCount[i] == 0 || g_nr.skinPlausSamples < g_nr.skinPlausStamp[i] + kSamplesBehind ||
+                g_nr.skinPlausBuf[i] == nullptr)
+                continue;
+            const uint32_t count = g_nr.skinPlausCount[i];
+            g_nr.skinPlausCount[i] = 0;
+            const D3D12_RANGE range { 0, (SIZE_T) count * sizeof(float) };
+            void* mapped = nullptr;
+            if (FAILED(g_nr.skinPlausBuf[i]->Map(0, &range, &mapped)) || mapped == nullptr)
+                continue;
+            bool finite = true;
+            const float fraction = FractionAbove((const float*) mapped, count, finite);
+            const D3D12_RANGE none { 0, 0 };
+            g_nr.skinPlausBuf[i]->Unmap(0, &none);
+            g_nr.skinPlausLast = fraction;
+            if (Feed(g_nr.skinPlaus, fraction, finite) && !g_nr.skinPlaus.said)
+            {
+                g_nr.skinPlaus.said = true;
+                LOG_WARN("DLSS-NR skin mask: the model's scores look wrong for this model ({:.1f}% of the tokens marked "
+                         "as skin, {} samples in a row{}): the skin controls use the colour test until they look right "
+                         "again",
+                         fraction * 100.0f, kBadRun, finite ? "" : ", not all finite");
+            }
+        }
+        if (!fresh || ++g_nr.skinPlausFresh % kSampleEvery != 0)
+            return;
+        const uint32_t count = tap.cols * tap.rows;
+        if (count == 0 || count > kMaxSampleTokens || tap.scores == nullptr || f.cmd == nullptr)
+            return;
+        const int slot = (int) (g_nr.skinPlausSamples % 4);
+        if (g_nr.skinPlausBuf[slot] != nullptr && g_nr.skinPlausBuf[slot]->GetDesc().Width < (UINT64) count * sizeof(float))
+            ParkNrResource(g_nr.skinPlausBuf[slot]);
+        if (g_nr.skinPlausBuf[slot] == nullptr)
+        {
+            D3D12_HEAP_PROPERTIES heap {};
+            heap.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC desc {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = (UINT64) count * sizeof(float);
+            desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(f.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&g_nr.skinPlausBuf[slot]))))
+                return;
+        }
+        // The model's CUDA kernel wrote the scores on this list: order the copy after them (null UAV barrier, see the
+        // note at the mask pass)
+        D3D12_RESOURCE_BARRIER uav {};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        f.cmd->ResourceBarrier(1, &uav);
+        f.cmd->CopyBufferRegion(g_nr.skinPlausBuf[slot], 0, tap.scores, 0, (UINT64) count * sizeof(float));
+        g_nr.skinPlausCount[slot] = count;
+        g_nr.skinPlausStamp[slot] = g_nr.skinPlausSamples;
+        ++g_nr.skinPlausSamples;
+    }
+    catch (...)
+    {
+    }
+}
+
 // The mask for this call's resolve: the made one (or one held over a call without the model), or null for the colour test
 ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
 {
@@ -165,6 +238,9 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
     facts.freshMap = tapRunning && f.modelRan && tap.evaluation > f.evalBefore;
     facts.gridFits = tapRunning && GridFits(tap.cols, tap.rows, f.modelW, f.modelH);
     facts.pass = f.pass != nullptr && f.picture != nullptr && f.width != 0 && f.height != 0;
+    if (tapRunning)
+        SkinPlausibilityStep(f, tap, facts.freshMap);
+    facts.implausible = tapRunning && g_nr.skinPlaus.bad;
     facts.heldAge = g_nr.skinMaskAge > 0 ? g_nr.skinMaskAge : 0xFFFFFFFFu;
     facts.heldSize = g_nr.skinMask[g_nr.skinMaskCurrent] != nullptr &&
                      g_nr.skinMask[g_nr.skinMaskCurrent]->GetDesc().Width == f.width &&

@@ -144,10 +144,11 @@ struct Rig
     int reads = 0, readsRefused = 0;
     int launchStatus = 0;
     Action last;
-    Rig(bool allowAny = true, unsigned stage = ModelTapData::kStageBlocks, int failLimit = 5, int learn = 2)
+    Rig(bool allowAny = true, unsigned stage = ModelTapData::kStageBlocks, int failLimit = 5, int learn = 2, bool tryAny = false)
         : t(&host, stage, failLimit, learn, (int) ModelTapDataB::kStageBlocks)
     {
         t.AllowAnyKernelSet(allowAny);
+        t.TryAnyModel(tryAny); // the old rules unless a test asks for the try-any-model behaviour
     }
     // plays one evaluation on command list `cl`; returns whether our read was asked for
     bool Play(const Shape& s, void* cl = (void*) 0x10) { return PlayWithFollowerSize(s, 16, cl); }
@@ -359,6 +360,73 @@ static void Negative(const char* label, Shape s, const char* text, int evals = 1
             distinct.insert(l);
         }
     Check((int) distinct.size() == skipped, std::string(label) + ": one 'skipped' line per reason");
+}
+
+// Trying any model: the structural checks decide, the kernel set table and the stock weight records only tag the read
+static void AnyModel()
+{
+    Shape s;
+    {   // a kernel set that is not on the table: read, tagged "unverified model", one hash line
+        Rig r(false, ModelTapData::kStageBlocks, 5, 2, true);
+        for (int i = 0; i < 12; i++)
+            r.Play(s);
+        Check(r.reads == 10 && !r.last.verified, "unlisted kernel set: read, not verified (" + std::to_string(r.reads) + ")");
+        Check(r.host.Count("hash line: net=A elem=1 launches=") == 1 && r.host.Count("kernel set not tested yet") == 0, "one hash line, no 'not tested yet' line");
+        Check(r.host.Count("unverified model") == 1 && r.host.Count("reading starts") == 1, "the learned line says unverified model");
+        const std::string st = Tracker::StatusLine(r.t.Snapshot(), true, true);
+        Check(st == "reading Model A (unverified model)", "status: " + st);
+    }
+    {   // the same with the option off: the old rule (stays off, the old line)
+        Rig r(false, ModelTapData::kStageBlocks, 5, 2, false);
+        for (int i = 0; i < 12; i++)
+            r.Play(s);
+        Check(r.reads == 0 && r.host.Count("kernel set not tested yet") == 1, "option off: unlisted kernel set stays off, as before");
+    }
+    {   // a listed set but no stock weight records: read when trying any model, tagged unverified; not read with the option off
+        Rig r(true, ModelTapData::kStageBlocks, 5, 2, true);
+        r.host.weights = -1;
+        for (int i = 0; i < 8; i++)
+            r.Play(s);
+        Check(r.reads == 6 && !r.last.verified, "no stock weight records: read, not verified");
+        Check(r.host.Count("no readout for it") == 0, "no 'no readout' refusal while trying any model");
+        Rig r2(true, ModelTapData::kStageBlocks, 5, 2, true);
+        for (int i = 0; i < 8; i++)
+            r2.Play(s);
+        Check(r2.reads == 6 && r2.last.verified, "table set and stock records: verified");
+        Check(Tracker::StatusLine(r2.t.Snapshot(), true, true) == "reading Model A (stock)", "status: stock");
+        Rig r3(true, ModelTapData::kStageBlocks, 5, 2, true);
+        r3.host.weights = 0;
+        for (int i = 0; i < 8; i++)
+            r3.Play(s);
+        Check(r3.reads == 0, "the records not looked up yet: only watching");
+    }
+    {   // plain fp16 kernels of an unknown model: learned, hash line with elem=2, read
+        Rig r(false, ModelTapData::kStageBlocks, 5, 2, true);
+        Shape x = s;
+        x.fp8 = false;
+        for (int i = 0; i < 8; i++)
+            r.Play(x);
+        Check(r.reads == 6 && r.last.elem == 2, "fp16 unknown model: read as 2 bytes per value");
+        Check(r.host.Count("hash line: net=A elem=2") == 1, "hash line says elem=2");
+    }
+    {   // a block count the reader has no readout for: learned and printed before it is skipped, never read
+        Rig r(false, ModelTapData::kStageBlocks, 5, 2, true);
+        Shape x = s;
+        x.chained = 2;
+        for (int i = 0; i < 12; i++)
+            r.Play(x);
+        Check(r.reads == 0, "unknown block count: no read");
+        Check(r.host.Count("hash line: net=? elem=1") == 1, "unknown block count: the hash line is printed (learned before skipping)");
+        Check(r.host.Count("block count") >= 1 && r.t.Snapshot().unknownLayout, "unknown block count: says why");
+        Check(Tracker::StatusLine(r.t.Snapshot(), false, true).find("unknown layout") != std::string::npos, "status names the unknown layout");
+        Check(!r.t.Disabled(1), "the file is not switched off");
+    }
+    {   // a hash line is printed once per kernel set and storage, not per evaluation
+        Rig r(false, ModelTapData::kStageBlocks, 5, 2, true);
+        for (int i = 0; i < 40; i++)
+            r.Play(s);
+        Check(r.host.Count("hash line:") == 1, "one hash line for 40 evaluations");
+    }
 }
 
 // The plain fp16 form: read like the fp8 one, asked for with elem 2, range check covers twice the bytes
@@ -628,7 +696,7 @@ static void KernelSets()
     Check(r.t.LastKernelSet() != 0, "the set number is known");
     char want[32];
     std::snprintf(want, sizeof want, "%016llx", r.t.LastKernelSet());
-    Check(r.host.Count(want) == 1, "the log line names the set");
+    Check(r.host.Count(want) == 2 && r.host.Count("hash line: net=A elem=1") == 1, "the hash line and the log line name the set");
     // the same evaluations with that set added to the list are read
     Rig w(false);
     w.t.AllowKernelSet(r.t.LastKernelSet());
@@ -953,7 +1021,7 @@ static void ModelB()
         Check(r.host.Count("Model B") >= 1 && r.host.Count("reading starts") == 1, "the learned line names Model B");
         Check(r.host.Count("profile stock Model B") == 1, "the learned line names the profile");
         const std::string st = Tracker::StatusLine(r.t.Snapshot(), true, true);
-        Check(st == "reading Model B", "status names the model: " + st);
+        Check(st == "reading Model B (stock)", "status names the model: " + st);
         Check(r.t.Snapshot().networksSkipped == 0, "Model B evaluations are not 'skipped networks'");
     }
     {   // a kernel set that is not listed: learned, never read, one log line with the hash and the launch counts, the file stays on
@@ -964,8 +1032,8 @@ static void ModelB()
         Check(r.host.Count("kernel set not tested yet") == 1 && r.host.Count("Model B") == 1, "one line, naming Model B");
         char want[32];
         std::snprintf(want, sizeof want, "%016llx", r.t.LastKernelSet());
-        Check(r.t.LastKernelSet() != 0 && r.host.Count(want) == 1, "the line gives the hash");
-        Check(r.host.Count("launches") == 1 && r.host.Count("the writer is launch") == 1, "the line gives the launch counts");
+        Check(r.t.LastKernelSet() != 0 && r.host.Count(want) == 2 && r.host.Count("hash line: net=B elem=1") == 1, "the lines give the hash");
+        Check(r.host.Count("launches") == 2 && r.host.Count("the writer is launch") == 1, "the lines give the launch counts");
         Check(!r.t.Disabled(1) && !r.t.Snapshot().off, "the file is not switched off by it");
         const std::string st = Tracker::StatusLine(r.t.Snapshot(), false, true);
         Check(st.find("Model B: kernel set not recognised yet") != std::string::npos, "status says it in words: " + st);
@@ -1082,6 +1150,7 @@ int main()
     RecordKey();
     Positives();
     Fp16();
+    AnyModel();
     Negatives();
     SkipsAndRearm();
     if (fails)

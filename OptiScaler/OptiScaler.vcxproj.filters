@@ -2274,6 +2274,7 @@
     <ClInclude Include="dlssnr\DlssNr_GpuLifetime.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\ModelTap.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_SkinMask.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinPlausible.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_RegionLook.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_SkinScatter.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\ModelTapCore.h"><Filter>Header Files</Filter></ClInclude>

@@ -252,6 +252,7 @@ class Impl final : public Host
   public:
     Impl() : tracker_(this, ProfileForNet(0)->stageBlocks, 5, 2, (int) ProfileForNet(1)->stageBlocks)
     {
+        tracker_.TryAnyModel(Config::Instance()->DlssNrModelSkinMaskAnyModel.value_or_default());
         for (int k = 0; k < 256; k++)
         {
             weightsBuffer_[k] = ProfileForNet(0)->weights[LogicalOf(k)];
@@ -374,6 +375,10 @@ class Impl final : public Host
                     if (r == 1)
                         LOG_INFO("[ModelTap] model file {}: the readout belongs to it (all {} weight records found)",
                                  id, recs.size());
+                    else if (tracker_.TriesAnyModel())
+                        LOG_INFO("[ModelTap] model file {}: not the stock weights ({}): its evaluations are tried "
+                                 "all the same and tagged unverified model",
+                                 id, r == 0 ? "weight records not all found" : "file could not be read");
                     else
                         LOG_INFO("[ModelTap] model file {}: no readout for it ({}): its evaluations are skipped", id,
                                  r == 0 ? "weight records not all found" : "file could not be read");
@@ -383,7 +388,9 @@ class Impl final : public Host
         catch (...)
         {
             mods_[idx].weights.store(-1);
-            LOG_INFO("[ModelTap] model file {}: could not start the file check: the tap stays off for it", id);
+            LOG_INFO("[ModelTap] model file {}: could not start the file check: {}", id,
+                     tracker_.TriesAnyModel() ? "its evaluations are tried, tagged unverified model"
+                                              : "the tap stays off for it");
         }
     }
     // 1 = every listed record found, 0 = not all, -1 = file not readable. Plain ReadFile in pieces: a read error is a
@@ -805,7 +812,9 @@ class Impl final : public Host
         l.pass = PassOf(c.list);
         Action act;
         tracker_.OnLaunch(c.list, l, fi, epoch_, act);
-        if (fi.kind == Kind::Post && mods_[fi.mod].weights.load() == 1 && !tracker_.Disabled(fi.mod))
+        const int weightsAnswer = mods_[fi.mod].weights.load();
+        if (fi.kind == Kind::Post && (weightsAnswer == 1 || (weightsAnswer == -1 && tracker_.TriesAnyModel())) &&
+            !tracker_.Disabled(fi.mod))
             c.plan->setup = ReserveOwn(c.dev);
         if (act.read)
         {

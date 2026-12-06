@@ -5567,7 +5567,10 @@ static void RenderPassesPage(Config* config, float menuResScale)
         if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
                                vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
-        ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
+        if (!vulkanApi && seen && why == DlssNrSkinMask::Why::Implausible)
+            ImGui::TextColored(kWarnAmber, "Model mask reader: mask looks wrong for this model: using the colour test");
+        else
+            ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
 
         float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
         if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))

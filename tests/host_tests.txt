@@ -127,6 +127,7 @@ nr_native_blend_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
 # nr_skin_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
 nr_detail_stats_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr_detail_stats.hlsl
 nr_skin_mask_smoke
+nr_skin_plausible_smoke
 nr_skin_mask_gpu
 nr_region_look_smoke
 nr_region_look_gpu
