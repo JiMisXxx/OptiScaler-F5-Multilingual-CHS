@@ -174,6 +174,10 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     uint32_t _skinHeapIndex = 0;
     ID3D12Resource* _skinMaskSrv = nullptr;
     bool SkinMaskPipelineReady();
+    // The score filter (dlssnr_skinscore.hlsl, DlssNr_SkinMask.h): its own pipeline on the same root signature.
+    ID3D12PipelineState* _scorePipeline = nullptr;
+    bool _scorePipelineFailed = false;
+    bool ScoreFilterPipelineReady();
     // The per-region look's control texture pass (dlssnr_controlmask.hlsl, DlssNr_RegionLook.h, DlssNr_RegionLook.inl):
     // the skin mask pass's root signature and descriptor heaps, its own pipeline.
     ID3D12PipelineState* _controlPipeline = nullptr;
@@ -385,6 +389,10 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // DlssNr_RegionLook.inl.
     bool DispatchControlMask(ID3D12GraphicsCommandList* cmd, const DlssNrRegionLook::Constants& constants,
                              ID3D12Resource* heldMask, ID3D12Resource* dummyMask, ID3D12Resource* out);
+    // Filters the token scores into `out` (a float buffer of cols x rows, unordered-access state): raw and old are
+    // buffers readable as shader resources (old may be null when constants.HasOld is 0), motion a texture or null.
+    bool DispatchScoreFilter(ID3D12GraphicsCommandList* cmd, const DlssNrSkinMask::ScoreConstants& constants,
+                             ID3D12Resource* raw, ID3D12Resource* old, ID3D12Resource* motion, ID3D12Resource* out);
     // Frees the stack's parsed layers and texture (an emptied stack holds nothing).
     void ReleasePostLut();
     const DlssNr_LutChainState& PostLut() const { return _postLut; }

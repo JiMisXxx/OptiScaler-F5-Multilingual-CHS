@@ -130,6 +130,8 @@ nr_skin_mask_smoke
 nr_skin_mask_gpu
 nr_region_look_smoke
 nr_region_look_gpu
+nr_skin_stability_smoke
+nr_skin_stability_gpu
 nr_skin_mask_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl --host
 
 # Not run yet (follow-ups):

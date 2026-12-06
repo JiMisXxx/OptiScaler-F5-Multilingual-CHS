@@ -93,6 +93,50 @@ inline float BlendHistory(float current, float moved)
     return std::clamp(current + (old - current) * kHistoryWeight, 0.0f, 1.0f);
 }
 
+// Score stability ([DlssNr] SkinMaskStability). The model's score of a token wobbles from frame to frame on a steady
+// picture (it is recurrent and runs in fp8), and the ramp above turns the wobble into mask flicker where a score hovers
+// near the ramp. The wobble is removed at the SCORE, before the ramp, with one running average per token:
+//   new = raw + (old - raw) * w,  w = memory * (1 - jump) * (1 - move)
+//  - memory comes from the setting (0 = off: the raw score, exactly the old behaviour; 1 = the longest, kMaxMemory),
+//  - jump gates it by how far the raw score is from the old average: a real change (an edge arriving, a face turning)
+//  is
+//    far bigger than the wobble, so the token takes the raw score at once and an edge does not smear,
+//  - move gates it by the motion vector at the token's centre: a token that moves takes the raw score (no ghost trail).
+// A running average of the score is cheaper and cleaner than a deadband on the mask: it needs one value per token and
+// no extra state, and it is what the ramp needs (a stable input). The per-pixel mask blend above stays as it was.
+constexpr float kMaxMemory = 0.95f; // share of the old average at stability 1 on a steady token
+constexpr float kJumpLo = 0.15f;    // score difference where the average starts to give way
+constexpr float kJumpHi = 0.40f;    // ... and where it is gone
+constexpr float kMoveLo = 0.5f;     // motion at the token's centre, in pixels of the model's picture
+constexpr float kMoveHi = 2.0f;
+
+// Out of range reads as the default; not a number too (clamped at every reader)
+constexpr float kDefaultStability = 0.6f;
+inline float ClampStability(float value)
+{
+    return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : kDefaultStability;
+}
+
+// The steady-token memory for a setting: 0 for 0, kMaxMemory for 1, quickly rising (0.8 at 0.6)
+inline float StabilityMemory(float stability)
+{
+    const float s = ClampStability(stability);
+    const float rest = 1.0f - s;
+    return kMaxMemory * (1.0f - rest * rest);
+}
+
+// One token's filtered score. old = the average of the call before (valid only when hasOld), movePx = the motion at the
+// token's centre in pixels (0 when there is no motion texture)
+inline float FilterScore(float raw, float old, bool hasOld, float memory, float movePx)
+{
+    if (!hasOld || !(memory > 0.0f) || !std::isfinite(raw) || !std::isfinite(old))
+        return raw;
+    const float jump = SmoothStep(kJumpLo, kJumpHi, std::fabs(raw - old));
+    const float move = std::isfinite(movePx) ? SmoothStep(kMoveLo, kMoveHi, movePx) : 1.0f;
+    const float w = memory * (1.0f - jump) * (1.0f - move);
+    return raw + (old - raw) * w;
+}
+
 // Why the model's mask is not used for a frame (the menu and the log say it in words)
 enum class Why : uint32_t
 {
@@ -213,6 +257,20 @@ struct alignas(256) Constants
         WorkScale[4];
 };
 static_assert(sizeof(Constants) == 256);
+
+// The score filter's constants (dlssnr_skinscore.hlsl cbuffer, same order, flat 4-byte scalars)
+struct alignas(256) ScoreConstants
+{
+    uint32_t Cols, Rows;
+    uint32_t HasOld;    // the old average is valid (the call before made a mask, same grid, no reset)
+    uint32_t HasMotion; // a motion texture to read at the token centres
+    uint32_t MotionW, MotionH, MotionBaseX, MotionBaseY;
+    float ModelW, ModelH;
+    float MvToUvX, MvToUvY; // vector units -> uv displacement
+    float Memory;           // StabilityMemory(setting)
+    float JumpLo, JumpHi, MoveLo, MoveHi;
+};
+static_assert(sizeof(ScoreConstants) == 256);
 
 // The packed layout's mapping (a pw::ShaderConstants, DlssNr::Spatial::MakeConstants(layout, ...).warp)
 template <class WarpConstants> inline void SetWarp(Constants& c, const WarpConstants& w)

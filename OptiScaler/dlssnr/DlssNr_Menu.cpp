@@ -5603,6 +5603,18 @@ static void RenderPassesPage(Config* config, float menuResScale)
 
             ImGui::EndTabBar();
         }
+        {
+            float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
+            if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))
+                config->DlssNrSkinMaskStability = DlssNrSkinMask::ClampStability(stability);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset##maskstability"))
+                config->DlssNrSkinMaskStability = DlssNrSkinMask::kDefaultStability;
+            HelpMarker("How steady the model's skin mask is on a still picture. The model's skin score wobbles a "
+                       "little from frame to frame, and the mask flickers where it hovers near its threshold. Higher: "
+                       "more stable on a still picture, slightly slower to follow slow changes (a moving or "
+                       "quickly changing area follows at once). 0 = off. Only the model's mask is steadied.");
+        }
         // A fixed id: the checkbox keeps its state when the mask in use changes
         bool preview = config->DlssNrShowSkinMask.value_or_default();
         if (ImGui::Checkbox("Preview mask##skinpreview", &preview))

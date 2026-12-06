@@ -102,6 +102,7 @@
 #include "precompile/dlssnr_skinmask_tokens_Shader.h"
 #include "precompile/dlssnr_skinmask_up_Shader.h"
 #include "precompile/dlssnr_controlmask_Shader.h"
+#include "precompile/dlssnr_skinscore_Shader.h"
 #include "DlssNr_SkinMask.h"
 #include "DlssNr_RegionLook.h"
 #include <dlssnr/ModelTap.h>
@@ -374,6 +375,12 @@ struct NrState
     uint64_t skinMaskTickMs = 0; // when the age last moved (a long gap forgets the mask)
     ID3D12Resource* skinTokens = nullptr;
     D3D12_RESOURCE_STATES skinTokensState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // The filtered token scores (SkinMaskStability): two float buffers of cols x rows, the latest and the one before.
+    // skinScoresValid: the latest holds the filtered scores of the mask now held (so it may be the old average).
+    ID3D12Resource* skinScores[2] = {};
+    D3D12_RESOURCE_STATES skinScoresState[2] = {};
+    int skinScoresCurrent = 0;
+    bool skinScoresValid = false;
 
     // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control texture handed to the model as
     // DLSSNR.ControlMask (RGBA8 at the model's picture size, at rest as a shader resource between its writes), and a
@@ -2617,6 +2624,10 @@ void SwapView(ViewState& v)
     NR_VIEW_SWAP(skinMaskTickMs);
     NR_VIEW_SWAP(skinTokens);
     NR_VIEW_SWAP(skinTokensState);
+    NR_VIEW_SWAP(skinScores);
+    NR_VIEW_SWAP(skinScoresState);
+    NR_VIEW_SWAP(skinScoresCurrent);
+    NR_VIEW_SWAP(skinScoresValid);
     NR_VIEW_SWAP(regionTexture);
     NR_VIEW_SWAP(regionState);
     NR_VIEW_SWAP(regionDummy);
@@ -2721,11 +2732,13 @@ void ParkLoadedView()
         ParkNrFeature(g_nr.passFeature[i]);
 
     for (ID3D12Resource** r :
-         { &g_nr.output,        &g_nr.passScratch,  &g_nr.passClampScratch, &g_nr.passClampScratch2, &g_nr.colorCopy,
-           &g_nr.hdrCopy,       &g_nr.colorSmall,   &g_nr.outputNative,     &g_nr.activeColor,       &g_nr.lutScratch,
-           &g_nr.styled,        &g_nr.styledB,      &g_nr.heldColor,        &g_nr.depthClone,        &g_nr.motionClone,
-           &g_nr.depthConstant, &g_nr.hdrCopySpare, &g_nr.activeColorSpare, &g_nr.lutScratchSpare,   &g_nr.skinMask[0],
-           &g_nr.skinMask[1],   &g_nr.skinTokens,   &g_nr.regionTexture,    &g_nr.regionDummy })
+         { &g_nr.output,        &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
+           &g_nr.colorCopy,     &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
+           &g_nr.activeColor,   &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
+           &g_nr.heldColor,     &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
+           &g_nr.hdrCopySpare,  &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
+           &g_nr.skinMask[1],   &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
+           &g_nr.regionTexture, &g_nr.regionDummy })
         ParkNrResource(*r);
 
     // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
@@ -3065,6 +3078,8 @@ DlssNr_Dx12::~DlssNr_Dx12()
         _skinUpPipeline->Release();
     if (_controlPipeline)
         _controlPipeline->Release();
+    if (_scorePipeline)
+        _scorePipeline->Release();
     if (_skinRootSignature)
         _skinRootSignature->Release();
     for (auto& buffer : _skinConstantBuffers)
@@ -6912,6 +6927,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 skin.cmd = cmdList;
                 skin.device = device;
                 skin.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
+                skin.stability = DlssNrSkinMask::ClampStability(cfg.DlssNrSkinMaskStability.value_or_default());
                 skin.width = width;
                 skin.height = height;
                 skin.modelW = modelWidth;
@@ -8498,8 +8514,8 @@ void Shutdown()
         g_nr.colorSmall = nullptr;
     }
 
-    for (ID3D12Resource** r :
-         { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens, &g_nr.regionTexture, &g_nr.regionDummy })
+    for (ID3D12Resource** r : { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens, &g_nr.skinScores[0],
+                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy })
         if (*r != nullptr)
         {
             (*r)->Release();

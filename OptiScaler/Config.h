@@ -432,6 +432,10 @@ class Config
     // The model's mask needs [DlssNr] ModelSkinMask=true (restart) and Direct3D 12. See
     // shaders/dlssnr/DlssNr_SkinMask.h.
     CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
+    // How steady the model's skin mask is held on a still picture: 0 = off (the raw scores, exactly as before), 1 = the
+    // steadiest. A running average of each token's score before the ramp; a moving or changing token takes the raw
+    // score at once. Out of range or not a number reads as 0.6. See shaders/dlssnr/DlssNr_SkinMask.h.
+    CustomOptional<float> DlssNrSkinMaskStability { 0.6f };
     // Per-region Local tone / Local structure through the model's own per-pixel control texture (test, Direct3D 12,
     // needs ModelSkinMask=true and the forwarder from the same release): 0 off, 1 on. On, the model runs in its mode B
     // (Skin structure no longer applies) and the skin mask of the call before drives the texture (one frame of lag).

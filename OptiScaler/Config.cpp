@@ -1491,6 +1491,7 @@ void Config::ReadDlssNr()
     DlssNrEnvironmentColour.set_from_config(readFloat("DlssNr", "EnvironmentColour"));
     DlssNrShowSkinMask.set_from_config(readBool("DlssNr", "ShowSkinMask"));
     DlssNrSkinMaskSource.set_from_config(readUInt("DlssNr", "SkinMaskSource"));
+    DlssNrSkinMaskStability.set_from_config(readFloat("DlssNr", "SkinMaskStability"));
     DlssNrRegionLookMode.set_from_config(readUInt("DlssNr", "RegionLookMode"));
     DlssNrRegionToneSkin.set_from_config(readFloat("DlssNr", "RegionToneSkin"));
     DlssNrRegionStructureSkin.set_from_config(readFloat("DlssNr", "RegionStructureSkin"));
@@ -1819,6 +1820,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "EnvironmentColour", GetFloatValue(c.DlssNrEnvironmentColour.value_for_config()).c_str());
     out.SetValue("DlssNr", "ShowSkinMask", GetBoolValue(c.DlssNrShowSkinMask.value_for_config()).c_str());
     out.SetValue("DlssNr", "SkinMaskSource", GetIntValue(c.DlssNrSkinMaskSource.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinMaskStability", GetFloatValue(c.DlssNrSkinMaskStability.value_for_config()).c_str());
     out.SetValue("DlssNr", "RegionLookMode", GetIntValue(c.DlssNrRegionLookMode.value_for_config()).c_str());
     out.SetValue("DlssNr", "RegionToneSkin", GetFloatValue(c.DlssNrRegionToneSkin.value_for_config()).c_str());
     out.SetValue("DlssNr", "RegionStructureSkin",
@@ -2155,6 +2157,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("Pass3AutoMask", DlssNrPass3AutoMask),
         NR_PROFILE_FIELD("SkinProtection", DlssNrSkinProtection),
         NR_PROFILE_FIELD("SkinMaskSource", DlssNrSkinMaskSource),
+        NR_PROFILE_FIELD("SkinMaskStability", DlssNrSkinMaskStability),
         NR_PROFILE_FIELD("RegionLookMode", DlssNrRegionLookMode),
         NR_PROFILE_FIELD("RegionToneSkin", DlssNrRegionToneSkin),
         NR_PROFILE_FIELD("RegionStructureSkin", DlssNrRegionStructureSkin),
