@@ -5676,7 +5676,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         if (!filter)
             ImGui::TextDisabled("Turn on Separate skin / non-skin controls to use these");
 
-        if (ImGui::BeginTabBar("##skintabs"))
+        // One list, skin first, then non-skin (no tabs)
         {
             const auto slider = [](const char* label, auto& option)
             {
@@ -5695,8 +5695,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
                     "model's output; per-region tone and structure above change what the model does.");
             };
 
-            // The tabs stay usable; only the sliders are greyed while the switch above is off
-            if (ImGui::BeginTabItem("Skin"))
+            // Only the strength sliders are greyed while the switch above is off
             {
                 ImGui::BeginDisabled(!filter);
                 bool tone = config->DlssNrSkinToneEnabled.value_or_default();
@@ -5790,19 +5789,15 @@ static void RenderPassesPage(Config* config, float menuResScale)
                                   "edges). 0: all colours scatter alike. Default: 1.");
                     ImGui::EndDisabled();
                 }
-                ImGui::EndTabItem();
             }
 
-            if (ImGui::BeginTabItem("Non-skin"))
+            ImGui::Separator();
             {
                 ImGui::BeginDisabled(!filter);
                 slider("Non-skin detail / lighting", config->DlssNrEnvironmentDetail);
                 slider("Non-skin colour", config->DlssNrEnvironmentColour);
                 ImGui::EndDisabled();
-                ImGui::EndTabItem();
             }
-
-            ImGui::EndTabBar();
         }
     }
 
