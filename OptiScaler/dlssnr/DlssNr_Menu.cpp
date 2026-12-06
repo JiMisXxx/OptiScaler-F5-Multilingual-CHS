@@ -5592,66 +5592,6 @@ static void RenderPassesPage(Config* config, float menuResScale)
             ImGui::TextDisabled("Preview shows: %s", inUse ? "the model's mask" : "the colour-based mask");
     }
 
-    if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
-    {
-        ImGui::TextWrapped("Adjust the final NR effect separately on skin and on everything else, split by the mask "
-                           "above. Check the preview: no mask is perfect.");
-        bool filter = config->DlssNrSkinProtection.value_or_default();
-        if (ImGui::Checkbox("Separate skin / non-skin controls", &filter))
-            config->DlssNrSkinProtection = filter;
-        if (!filter)
-            ImGui::TextDisabled("Turn on Separate skin / non-skin controls to use these");
-
-        if (ImGui::BeginTabBar("##skintabs"))
-        {
-            const auto slider = [](const char* label, auto& option)
-            {
-                float v = option.value_or_default();
-                if (ImGui::SliderFloat(label, &v, 0.0f, kSkinStrengthMax, "%.2f"))
-                    option = SkinStrength(v);
-                ImGui::SameLine();
-                const std::string resetId = std::string("Reset##") + label;
-                if (ImGui::SmallButton(resetId.c_str()))
-                    option = 1.0f;
-                HelpMarker(
-                    "NR strength in this region. Higher: more effect. 0: none. Default: 1 (full). Above 1 pushes "
-                    "the model's own change further, up to 2 (detail above about 1.5 tends to overshoot). Detail / "
-                    "lighting is what shows; colour above 1 "
-                    "adds little, because the model changes colour little (it fades out in dark areas).");
-            };
-
-            // The tabs stay usable; only the sliders are greyed while the switch above is off
-            if (ImGui::BeginTabItem("Skin"))
-            {
-                ImGui::BeginDisabled(!filter);
-                bool tone = config->DlssNrSkinToneEnabled.value_or_default();
-                if (ImGui::Checkbox("Allow skin tone / colour changes", &tone))
-                    config->DlssNrSkinToneEnabled = tone;
-                HelpMarker("Allow NR colour changes on skin. Turn off to preserve its colour; detail can still "
-                           "change.");
-                slider("Skin detail / lighting", config->DlssNrSkinDetail);
-                ImGui::BeginDisabled(!tone);
-                slider("Skin colour", config->DlssNrSkinColour);
-                ImGui::EndDisabled();
-                if (filter && !tone)
-                    ImGui::TextDisabled("Skin colour is off while Allow skin tone / colour changes is off");
-                ImGui::EndDisabled();
-                ImGui::EndTabItem();
-            }
-
-            if (ImGui::BeginTabItem("Non-skin"))
-            {
-                ImGui::BeginDisabled(!filter);
-                slider("Non-skin detail / lighting", config->DlssNrEnvironmentDetail);
-                slider("Non-skin colour", config->DlssNrEnvironmentColour);
-                ImGui::EndDisabled();
-                ImGui::EndTabItem();
-            }
-
-            ImGui::EndTabBar();
-        }
-    }
-
     // Tone and structure per region through the model's own control texture (S7.1 test, DlssNr_RegionLook.h)
     if (NrCard card("Tone and structure per region", menuResScale, false); card.IsOpen())
     {
@@ -5668,15 +5608,15 @@ static void RenderPassesPage(Config* config, float menuResScale)
             DlssNrRegionLook::ClampMode(config->DlssNrRegionLookMode.value_or_default()) == DlssNrRegionLook::kModeOn;
         if (ImGui::Checkbox("Separate tone / structure for skin", &on))
             config->DlssNrRegionLookMode = on ? DlssNrRegionLook::kModeOn : DlssNrRegionLook::kModeOff;
-        HelpMarker(
-            "Skin and the rest get their own Local tone and Local structure, inside the model.\n"
-            "The sliders below multiply your Local values per region (0 to 3, product capped at 3).\n"
-            "Direct3D 12, one model pass only.\n"
-            "The model runs in its second mode: the Skin structure control no longer applies and the picture "
-            "differs slightly even at equal values.\n"
-            "Skin edges follow the previous frame, so they lag on fast movement. Without a model mask, "
-            "everything takes the non-skin values.\n"
-            "Values above 2 are untested.");
+        HelpMarker("Skin and the rest get their own Local tone and Local structure, inside the model.\n"
+                   "The sliders below multiply your Local values per region (0 to 3, product capped at 3).\n"
+                   "Direct3D 12, one model pass only.\n"
+                   "The model runs in its second mode: the Skin structure control no longer applies and the picture "
+                   "differs slightly even at equal values.\n"
+                   "Skin edges follow the previous frame, so they lag on fast movement. Without a model mask, "
+                   "everything takes the non-skin values.\n"
+                   "Values above 2 are untested.\n"
+                   "Works inside the model. The strength sliders further down scale its output.");
         ImGui::EndDisabled();
 
         ImGui::BeginDisabled(unavailable || !on);
@@ -5723,6 +5663,67 @@ static void RenderPassesPage(Config* config, float menuResScale)
         else if (on && !unavailable)
             ImGui::TextDisabled("Model gets: waiting for the look to run");
         ImGui::TextDisabled("Per-region look: %s", DlssNrRegionLook::WhyText(regionWhy));
+    }
+
+    if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
+    {
+        ImGui::TextWrapped("Adjust the final NR effect separately on skin and on everything else, split by the mask "
+                           "above. Check the preview: no mask is perfect.");
+        bool filter = config->DlssNrSkinProtection.value_or_default();
+        if (ImGui::Checkbox("Separate skin / non-skin controls", &filter))
+            config->DlssNrSkinProtection = filter;
+        if (!filter)
+            ImGui::TextDisabled("Turn on Separate skin / non-skin controls to use these");
+
+        if (ImGui::BeginTabBar("##skintabs"))
+        {
+            const auto slider = [](const char* label, auto& option)
+            {
+                float v = option.value_or_default();
+                if (ImGui::SliderFloat(label, &v, 0.0f, kSkinStrengthMax, "%.2f"))
+                    option = SkinStrength(v);
+                ImGui::SameLine();
+                const std::string resetId = std::string("Reset##") + label;
+                if (ImGui::SmallButton(resetId.c_str()))
+                    option = 1.0f;
+                HelpMarker(
+                    "NR strength in this region. Higher: more effect. 0: none. Default: 1 (full). Above 1 pushes "
+                    "the model's own change further, up to 2 (detail above about 1.5 tends to overshoot). Detail / "
+                    "lighting is what shows; colour above 1 "
+                    "adds little, because the model changes colour little (it fades out in dark areas). Works on the "
+                    "model's output; per-region tone and structure above change what the model does.");
+            };
+
+            // The tabs stay usable; only the sliders are greyed while the switch above is off
+            if (ImGui::BeginTabItem("Skin"))
+            {
+                ImGui::BeginDisabled(!filter);
+                bool tone = config->DlssNrSkinToneEnabled.value_or_default();
+                if (ImGui::Checkbox("Allow skin tone / colour changes", &tone))
+                    config->DlssNrSkinToneEnabled = tone;
+                HelpMarker("Allow NR colour changes on skin. Turn off to preserve its colour; detail can still "
+                           "change.");
+                slider("Skin detail / lighting", config->DlssNrSkinDetail);
+                ImGui::BeginDisabled(!tone);
+                slider("Skin colour", config->DlssNrSkinColour);
+                ImGui::EndDisabled();
+                if (filter && !tone)
+                    ImGui::TextDisabled("Skin colour is off while Allow skin tone / colour changes is off");
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Non-skin"))
+            {
+                ImGui::BeginDisabled(!filter);
+                slider("Non-skin detail / lighting", config->DlssNrEnvironmentDetail);
+                slider("Non-skin colour", config->DlssNrEnvironmentColour);
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+
+            ImGui::EndTabBar();
+        }
     }
 
     ImGui::PopItemWidth();
