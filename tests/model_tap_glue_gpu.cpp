@@ -564,7 +564,7 @@ static const float* WBuffer(bool modelB = false)
     return w[modelB ? 1 : 0];
 }
 // max relative difference to the CPU reference; -1 if the tap has nothing for this pass
-static double CompareScores(int pass, const std::vector<unsigned char>& ten, unsigned ntok, unsigned cols, unsigned rows, unsigned long long* evalOut = nullptr, bool modelB = false)
+static double CompareScores(int pass, const std::vector<unsigned char>& ten, unsigned ntok, unsigned cols, unsigned rows, unsigned long long* evalOut = nullptr, bool modelB = false, bool fp16 = false)
 {
     Output o;
     if (!GetOutput(o, pass))
@@ -577,12 +577,31 @@ static double CompareScores(int pass, const std::vector<unsigned char>& ten, uns
     double mx = 0;
     for (unsigned t = 0; t < ntok; t++)
     {
-        const double ref = modelB ? ReferenceScore(ten.data(), ntok, t, WBuffer(true), ModelTapDataB::kBias, ModelTapDataB::kGain)
+        const double ref = fp16 ? ReferenceScore16(ten.data(), ntok, t, WBuffer(modelB), modelB ? ModelTapDataB::kBias : ModelTapData::kBias,
+                                                   modelB ? ModelTapDataB::kGain : ModelTapData::kGain)
+                         : modelB ? ReferenceScore(ten.data(), ntok, t, WBuffer(true), ModelTapDataB::kBias, ModelTapDataB::kGain)
                                   : ReferenceScore(ten.data(), ntok, t, WBuffer(), ModelTapData::kBias, ModelTapData::kGain);
         const double d = std::fabs(got[t] - ref) / (std::max)(1.0, std::fabs(ref));
         mx = (!(d == d)) ? 1e9 : (std::max)(mx, d);
     }
     return mx;
+}
+
+// fp16 values with moderate exponents (about 2^-7 .. 2^6), some subnormals, both signs; two bytes per value, 512 per token
+static std::vector<unsigned char> RandomTensor16(unsigned ntok, unsigned seed)
+{
+    std::vector<unsigned char> ten((size_t) ntok * 512);
+    unsigned x = seed;
+    for (size_t i = 0; i + 1 < ten.size(); i += 2)
+    {
+        x = x * 1664525u + 1013904223u;
+        unsigned h = ((x >> 16) & 0x8000u) | ((8u + ((x >> 8) % 14u)) << 10) | (x & 1023u);
+        if (((x >> 20) & 15u) == 0)
+            h = (h & 0x8000u) | (x & 1023u); // a subnormal or zero
+        ten[i] = (unsigned char) h;
+        ten[i + 1] = (unsigned char) (h >> 8);
+    }
+    return ten;
 }
 
 // ---- the environment of one case ----
@@ -1106,14 +1125,30 @@ static bool CaseNegSmallNet()
     Check(LogHas("block count"), "small network");
     return true;
 }
-static bool CaseNegFp16()
-{
-    Shape s;
+static Shape ModelBShape();
+static bool Fp16Exact(bool modelB, unsigned rows, unsigned cols)
+{ // plain fp16 kernels: tensor of 2-byte values in the assumed layout, scores equal the CPU reference with the same weights
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape s = modelB ? ModelBShape() : Shape();
     s.fp8 = false;
-    Negative(s, true, 10);
-    Check(LogHas("2 bytes per value"), "plain fp16 kernels");
+    s.rows = rows;
+    s.cols = cols;
+    Allow(s);
+    Arena a = MakeArena();
+    auto ten = RandomTensor16(s.ntok(), modelB ? 777 : 4242);
+    PutTensor(a, s.tensorOffset, ten);
+    Play(in, s, a, 8);
+    unsigned long long evals = 0;
+    const double mx = CompareScores(0, ten, s.ntok(), s.cols, s.rows, &evals, modelB, true);
+    Check(mx >= 0 && mx < 1e-4, "fp16 tensor: scores equal the CPU reference (max relative difference " + std::to_string(mx) + ")");
+    Check(evals == 6, "fp16 tensor: 6 reads of 8 (" + std::to_string(evals) + ")");
+    Check(!LogHas("switched off") && !LogHas("2 bytes per value"), "fp16 tensor: nothing refused, nothing switched off");
     return true;
 }
+static bool CaseFp16ModelA() { return Fp16Exact(false, 72, 128); }
+static bool CaseFp16ModelB() { return Fp16Exact(true, 96, 168); }
 static bool CaseNegGrid()
 {
     Shape s;
@@ -1704,7 +1739,8 @@ static const Case kCases[] = {
     { "neg_pointer_outside", CaseNegOutside },
     { "neg_follower", CaseNegFollower },
     { "neg_small_network", CaseNegSmallNet },
-    { "neg_fp16", CaseNegFp16 },
+    { "fp16_exact_model_a", CaseFp16ModelA },
+    { "fp16_exact_model_b", CaseFp16ModelB },
     { "neg_grid_zero", CaseNegGrid },
     { "neg_grid_absurd", CaseNegGridAbsurd },
     { "neg_token_count", CaseNegTokens },

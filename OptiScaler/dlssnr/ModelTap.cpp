@@ -209,8 +209,8 @@ struct Own
     Microsoft::WRL::ComPtr<ID3D12Device> dev;
     Microsoft::WRL::ComPtr<ID3D12Resource> scores[kPass];
     unsigned long long va[kPass] = {};
-    Handle module = nullptr, fn = nullptr;
-    int state = 0; // 0 free, 1 ready, 2 being made, -1 failed
+    Handle module = nullptr, fn = nullptr, fn16 = nullptr; // fn16: the same readout for plain fp16 tensors
+    int state = 0;                                         // 0 free, 1 ready, 2 being made, -1 failed
     unsigned cols[kPass] = {}, rows[kPass] = {};
     unsigned long long evaluation[kPass] = {};
 };
@@ -669,7 +669,7 @@ class Impl final : public Host
         int idx;
         Microsoft::WRL::ComPtr<ID3D12Resource>* scores;
         unsigned long long* va;
-        Handle module, fn;
+        Handle module, fn, fn16;
         Reason fail;
         char detail[64];
         double ms;
@@ -692,6 +692,7 @@ class Impl final : public Host
         }
         o.module = c.module;
         o.fn = c.fn;
+        o.fn16 = c.fn16;
         o.state = 1;
         LOG_INFO("[ModelTap] ready: our kernel and {} score buffers exist (first at 0x{:X}); set up in {:.1f} ms",
                  kPass, o.va[0], c.ms);
@@ -747,10 +748,12 @@ class Impl final : public Host
             auto createFunction = (CreateFunctionFn) api.createFunction;
             const int r1 = createModule ? createModule(dev, ptx.data(), (unsigned) ptx.size(), &c.module) : -999;
             const int r2 = (r1 == 0 && createFunction) ? createFunction(dev, c.module, "model_tap_read", &c.fn) : -999;
-            if (r1 != 0 || r2 != 0 || !c.fn)
+            const int r3 =
+                (r2 == 0 && createFunction) ? createFunction(dev, c.module, "model_tap_read_f16", &c.fn16) : -999;
+            if (r1 != 0 || r2 != 0 || r3 != 0 || !c.fn || !c.fn16)
             {
                 c.fail = R_MODULE;
-                snprintf(c.detail, sizeof c.detail, "module %d, function %d", r1, r2);
+                snprintf(c.detail, sizeof c.detail, "module %d, functions %d / %d", r1, r2, r3);
             }
         }
         QueryPerformanceCounter(&t1);
@@ -814,7 +817,7 @@ class Impl final : public Host
                 c.plan->read = true;
                 c.plan->ownIndex = oi;
                 c.plan->act = act;
-                c.plan->fn = own_[oi].fn;
+                c.plan->fn = act.elem == 2 ? own_[oi].fn16 : own_[oi].fn;
                 c.plan->dst = own_[oi].va[act.pass];
             }
         }

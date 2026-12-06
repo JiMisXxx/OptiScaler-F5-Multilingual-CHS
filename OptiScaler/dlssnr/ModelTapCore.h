@@ -23,6 +23,7 @@
 // of every launch; the address, the slot check and the score buffer are kept per pass.
 #include <string>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -125,6 +126,29 @@ inline size_t ByteIndex(unsigned ntok, unsigned t, unsigned bufferChannel)
     return (ct * nfrag + (t >> 5)) * 512 + (size_t) (t & 31) * 16 + j;
 }
 
+// The plain fp16 form of the same tensor (kernels without the _fp8 suffix), ASSUMED, not seen on a capture: the same
+// tile scheme with 8 two-byte values per 16-byte tile, so 32 channel tiles per token, and the same channel permutation
+// applied to the buffer channel index. A model that lays it out differently shows up as an implausible mask (the
+// plausibility rule falls back to the colour test).
+inline size_t ByteIndex16(unsigned ntok, unsigned t, unsigned bufferChannel)
+{
+    const size_t nfrag = ntok / 32, ct = bufferChannel >> 3, j = bufferChannel & 7;
+    return (ct * nfrag + (t >> 5)) * 512 + (size_t) (t & 31) * 16 + j * 2;
+}
+
+inline float DecodeF16(unsigned short h)
+{
+    const unsigned s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    float v;
+    if (e == 0)
+        v = std::ldexp((float) m, -24);
+    else if (e == 31)
+        v = m ? 0.f : 65504.f; // the kernel's cvt gives inf/NaN; the readout never sees them from a model
+    else
+        v = std::ldexp((float) (m + 1024), (int) e - 25);
+    return s ? -v : v;
+}
+
 // Buffer channel index -> logical channel (the readout weights are stored in logical order, the kernel gets them in
 // buffer order)
 inline int LogicalOf(int k)
@@ -158,6 +182,20 @@ inline float ReferenceScore(const unsigned char* tensor, unsigned ntok, unsigned
     float acc = 0.f;
     for (unsigned k = 0; k < 256; k++)
         acc += DecodeE4M3(tensor[ByteIndex(ntok, t, k)]) * wBuffer[k];
+    return acc * gain + bias;
+}
+
+// The same for the fp16 form
+inline float ReferenceScore16(const unsigned char* tensor, unsigned ntok, unsigned t, const float* wBuffer, float bias,
+                              float gain)
+{
+    float acc = 0.f;
+    for (unsigned k = 0; k < 256; k++)
+    {
+        unsigned short h;
+        std::memcpy(&h, tensor + ByteIndex16(ntok, t, k), 2);
+        acc += DecodeF16(h) * wBuffer[k];
+    }
     return acc * gain + bias;
 }
 
@@ -200,7 +238,7 @@ inline const char* ReasonText(Reason r)
         "token grid in the writer's parameters is out of bounds",
         "writer's launch grid does not agree with its token grid",
         "tensor does not lie inside an address range the model was seen to obtain",
-        "the model stores 2 bytes per value (plain fp16 kernels): this reader only knows 1-byte fp8",
+        "(unused since the fp16 reader: the model stores 2 bytes per value)",
         "several kernels in one NvAPI call: the reader needs one launch per call",
         "no readout for a loaded model file",
         "our kernel module could not be created on this GPU / driver",
@@ -259,7 +297,8 @@ struct Action
 {
     bool read = false; // launch our kernel now
     int mod = 0, pass = 0;
-    int net = 0; // which network's readout: 0 = the main network (Model A), 1 = the small one (Model B)
+    int net = 0;  // which network's readout: 0 = the main network (Model A), 1 = the small one (Model B)
+    int elem = 1; // bytes per value of the tensor: 1 = fp8 (stock kernels), 2 = fp16 (plain fp16 kernels)
     unsigned long long src = 0;
     unsigned ntok = 0, rows = 0, cols = 0;
 };
@@ -825,11 +864,6 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             }
             break;
         }
-        if (fi.elem != 1)
-        {
-            FailE(e, mi, R_FP16);
-            break;
-        }
         char t[160];
         unsigned char pb[88];
         if (k.paramSize != 88 || !k.params || !host_->Copy(pb, k.params, 88))
@@ -900,7 +934,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             FailE(e, mi, R_ALIGN, t);
             break;
         }
-        const unsigned long long bytes = (unsigned long long) ntok * 256;
+        const unsigned long long bytes = (unsigned long long) ntok * 256 * fi.elem;
         if (!host_->InKnownRange(ptr, bytes))
         {
             if (!host_->ViewHookUp())
@@ -936,6 +970,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         act.mod = mi;
         act.pass = ps;
         act.net = net;
+        act.elem = fi.elem;
         act.src = ptr;
         act.ntok = ntok;
         act.rows = rows;

@@ -40,7 +40,8 @@ struct FakeHost : Host
         std::memcpy(dst, src, n);
         return true;
     }
-    bool InKnownRange(unsigned long long, unsigned long long) override { return inRange; }
+    unsigned long long rangeLimit = ~0ull; // the longest tensor that lies inside the known range
+    bool InKnownRange(unsigned long long, unsigned long long bytes) override { return inRange && bytes <= rangeLimit; }
     bool ViewHookUp() override { return hookUp; }
     int Weights(int) override { return weights; }
     bool OwnReady() override { return own; }
@@ -360,6 +361,58 @@ static void Negative(const char* label, Shape s, const char* text, int evals = 1
     Check((int) distinct.size() == skipped, std::string(label) + ": one 'skipped' line per reason");
 }
 
+// The plain fp16 form: read like the fp8 one, asked for with elem 2, range check covers twice the bytes
+static void Fp16()
+{
+    {
+        Rig r;
+        Shape s;
+        s.fp8 = false;
+        for (int i = 0; i < 8; i++)
+            r.Play(s);
+        Check(r.reads == 6 && r.last.elem == 2, "fp16 kernel names: read from the third evaluation, asked for as 2 bytes per value");
+        Check(r.host.Count("2 bytes per value") == 0, "no fp16 refusal text");
+        Rig r8;
+        Shape s8;
+        for (int i = 0; i < 4; i++)
+            r8.Play(s8);
+        Check(r8.last.elem == 1, "fp8 kernel names: 1 byte per value");
+    }
+    {
+        // the tensor must lie in the known range for twice the bytes
+        Rig r;
+        r.host.rangeLimit = 72ull * 128 * 256; // enough for fp8, too small for fp16
+        Shape s;
+        s.fp8 = false;
+        for (int i = 0; i < 6; i++)
+            r.Play(s);
+        Check(r.reads == 0 && r.host.Count("does not lie inside an address range") >= 1, "fp16 tensor longer than the known range: no read, says why");
+    }
+    // layout and decode, against hand-made values
+    Check(DecodeF16(0x3C00) == 1.f && DecodeF16(0xBC00) == -1.f && DecodeF16(0x0001) == std::ldexp(1.f, -24) && DecodeF16(0x0400) == std::ldexp(1.f, -14),
+          "fp16 decode: one, minus one, smallest subnormal, smallest normal");
+    Check(DecodeF16(0x7BFF) == 65504.f && DecodeF16(0x3555) > 0.333f && DecodeF16(0x3555) < 0.3334f, "fp16 decode: largest, one third");
+    const unsigned grid = 128;
+    std::vector<unsigned char> ten((size_t) grid * 256 * 2, 0);
+    bool distinct = true;
+    std::set<size_t> seen;
+    for (unsigned t = 0; t < grid; t += 7)
+        for (unsigned k = 0; k < 256; k++)
+        {
+            const size_t i = ByteIndex16(grid, t, k);
+            distinct &= i + 2 <= ten.size() && (i & 1) == 0 && seen.insert(i).second;
+        }
+    Check(distinct, "fp16 layout: every (token, channel) has its own aligned 2-byte slot inside 2 * ntok * 256 bytes");
+    float w[256] = {};
+    for (int k = 0; k < 256; k++)
+        w[k] = 0.001f * (float) (k + 1);
+    const unsigned short one = 0x3C00;
+    std::memcpy(&ten[ByteIndex16(grid, 5, 7)], &one, 2);
+    Check(std::fabs(ReferenceScore16(ten.data(), grid, 5, w, 0.f, 1.f) - w[7]) < 1e-7f, "fp16: one value reads its own weight");
+    Check(ReferenceScore16(ten.data(), grid, 6, w, 0.f, 1.f) == 0.f, "fp16: other tokens do not see it");
+    Check(ByteIndex16(grid, 3, 8) == ByteIndex16(grid, 3, 0) + (size_t) (grid / 32) * 512, "fp16: 8 channels per tile, the next tile is one tile stride on");
+}
+
 static void Negatives()
 {
     Shape s;
@@ -404,9 +457,6 @@ static void Negatives()
     Negative("our objects do not exist", s, "", 12, [](Rig& r) { r.host.own = false; });
     {
         Shape x = s;
-        x.fp8 = false;
-        Negative("plain fp16 storage", x, "2 bytes per value");
-        x = s;
         x.chained = 2;
         Negative("small network (other block count)", x, "block count");
         x = s;
@@ -1031,6 +1081,7 @@ int main()
     Data();
     RecordKey();
     Positives();
+    Fp16();
     Negatives();
     SkipsAndRearm();
     if (fails)
