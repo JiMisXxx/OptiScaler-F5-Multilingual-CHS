@@ -570,6 +570,9 @@
     <ClInclude Include="native\DepthFinderCore.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="native\DxvkSwapchainRule.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="native\FrameContract.h">
       <Filter>Header Files</Filter>
     </ClInclude>
