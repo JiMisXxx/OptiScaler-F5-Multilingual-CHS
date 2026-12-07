@@ -667,6 +667,8 @@ inline void QueryHwInfo(GpuMetrics* gpu, CpuMetrics* cpu, const std::string& gpu
 
     const bool hadGpuTemp = gpu != nullptr && gpu->tempC.has_value();
     const bool hadCpuTemp = cpu != nullptr && cpu->tempC.has_value();
+    const bool hadGpuHotspot = gpu != nullptr && gpu->hotspotC.has_value();
+    const bool hadCpuHotspot = cpu != nullptr && cpu->hotspotC.has_value();
     const bool hadGpuClock = gpu != nullptr && gpu->clockMhz.has_value();
     const bool hadCpuClock = cpu != nullptr && cpu->clockMhz.has_value();
 
@@ -678,6 +680,12 @@ inline void QueryHwInfo(GpuMetrics* gpu, CpuMetrics* cpu, const std::string& gpu
 
     if (gpu != nullptr && !hadGpuTemp && gpu->tempC.has_value())
         LogSource("GPU temperature", "HWiNFO");
+
+    if (cpu != nullptr && !hadCpuHotspot && cpu->hotspotC.has_value())
+        LogSource("CPU hot spot", "HWiNFO");
+
+    if (gpu != nullptr && !hadGpuHotspot && gpu->hotspotC.has_value())
+        LogSource("GPU hot spot", "HWiNFO");
 
     if (cpu != nullptr && !hadCpuClock && cpu->clockMhz.has_value())
         LogSource("CPU clock", "HWiNFO");
@@ -698,6 +706,8 @@ inline void QueryAfterburner(GpuMetrics* gpu, CpuMetrics* cpu, bool wantClock = 
 
     const bool hadGpuTemp = gpu != nullptr && gpu->tempC.has_value();
     const bool hadCpuTemp = cpu != nullptr && cpu->tempC.has_value();
+    const bool hadGpuHotspot = gpu != nullptr && gpu->hotspotC.has_value();
+    const bool hadCpuHotspot = cpu != nullptr && cpu->hotspotC.has_value();
     const bool hadGpuClock = gpu != nullptr && gpu->clockMhz.has_value();
     const bool hadCpuClock = cpu != nullptr && cpu->clockMhz.has_value();
 
@@ -708,6 +718,12 @@ inline void QueryAfterburner(GpuMetrics* gpu, CpuMetrics* cpu, bool wantClock = 
 
     if (gpu != nullptr && !hadGpuTemp && gpu->tempC.has_value())
         LogSource("GPU temperature", "MSI Afterburner");
+
+    if (cpu != nullptr && !hadCpuHotspot && cpu->hotspotC.has_value())
+        LogSource("CPU hot spot", "MSI Afterburner");
+
+    if (gpu != nullptr && !hadGpuHotspot && gpu->hotspotC.has_value())
+        LogSource("GPU hot spot", "MSI Afterburner");
 
     if (cpu != nullptr && !hadCpuClock && cpu->clockMhz.has_value())
         LogSource("CPU clock", "MSI Afterburner");
@@ -762,7 +778,10 @@ inline void QueryCoreTemp(CpuMetrics& cpu, bool wantClock = false)
 
         // Core Temp's cpuSpeed is the whole CPU's clock
         if (wantClock && !cpu.clockMhz.has_value() && data->cpuSpeed > 100.0f && data->cpuSpeed < 10000.0f)
+        {
             cpu.clockMhz = data->cpuSpeed;
+            LogSource("CPU clock", "Core Temp");
+        }
 
         UnmapViewOfFile(data);
     }
@@ -978,30 +997,9 @@ inline void QueryCpu(CpuMetrics& out, bool wantClock)
     if (!text.has_value())
         return;
 
-    double sum = 0.0;
-    int count = 0;
-    size_t pos = 0;
-
-    while ((pos = text->find("cpu MHz", pos)) != std::string::npos)
+    if (auto mhz = Parsers::ParseCpuInfoMhz(*text); mhz.has_value())
     {
-        const auto colon = text->find(':', pos);
-        if (colon == std::string::npos)
-            break;
-
-        char* end = nullptr;
-        const double mhz = std::strtod(text->c_str() + colon + 1, &end);
-        pos = colon + 1;
-
-        if (end == text->c_str() + colon + 1 || !std::isfinite(mhz) || mhz <= 0.0 || mhz > 100000.0)
-            continue;
-
-        sum += mhz;
-        count++;
-    }
-
-    if (count > 0)
-    {
-        out.clockMhz = sum / count;
+        out.clockMhz = mhz;
         LogSource("CPU clock", "/proc/cpuinfo");
     }
 }
@@ -1109,7 +1107,20 @@ inline std::optional<double> QueryUsagePercent()
 // The whole CPU's effective clock in MHz: \Processor Information(_Total)\Processor Frequency scaled by
 // \% Processor Performance, as Task Manager's "Speed" shows it. Universal on Windows (Intel and AMD), and unlike
 // per-core clocks it says how fast the CPU is actually running, boost included.
-inline std::optional<double> QueryClockMhz()
+enum class ClockStatus : uint8_t
+{
+    Unavailable, // No PDH at all, or a counter failed: let the sensor apps fill in
+    NotReady,    // The counters were just opened: a second collect now spans no time and the value is noise
+    Ready,
+};
+
+struct ClockReading
+{
+    ClockStatus status = ClockStatus::Unavailable;
+    double mhz = 0.0;
+};
+
+inline ClockReading QueryClock()
 {
     static bool initialized = false;
     static HANDLE query = nullptr;
@@ -1117,6 +1128,9 @@ inline std::optional<double> QueryClockMhz()
     static HANDLE cPerf = nullptr;
     static PFN_PdhCollectQueryData collect = nullptr;
     static PFN_PdhGetFormattedCounterValue getFormatted = nullptr;
+    static uint64_t lastCollectTick = 0;
+
+    constexpr uint64_t kMinSampleMs = 250;
 
     if (!initialized)
     {
@@ -1141,13 +1155,26 @@ inline std::optional<double> QueryClockMhz()
             {
                 addCounter(query, L"\\Processor Information(_Total)\\Processor Frequency", 0, &cFreq);
                 addCounter(query, L"\\Processor Information(_Total)\\% Processor Performance", 0, &cPerf);
-                collect(query);
+
+                // The first collect only seeds the counters. Reading them here against this one gives a sample over
+                // microseconds, which on a Ryzen 7 varied from 2970 to 5670 MHz across identical starts.
+                if (collect(query) == 0)
+                    lastCollectTick = GetTickCount64();
             }
         }
     }
 
-    if (query == nullptr || collect == nullptr || getFormatted == nullptr || cFreq == nullptr || collect(query) != 0)
-        return std::nullopt;
+    if (query == nullptr || collect == nullptr || getFormatted == nullptr || cFreq == nullptr)
+        return {};
+
+    const uint64_t nowTick = GetTickCount64();
+    if (lastCollectTick == 0 || nowTick - lastCollectTick < kMinSampleMs)
+        return { ClockStatus::NotReady, 0.0 };
+
+    if (collect(query) != 0)
+        return {};
+
+    lastCollectTick = nowTick;
 
     DWORD type = 0;
     PdhCounterValue vFreq {};
@@ -1156,22 +1183,23 @@ inline std::optional<double> QueryClockMhz()
     if (getFormatted(cFreq, 0x00000200 /*PDH_FMT_DOUBLE*/, &type, &vFreq) != 0 || vFreq.doubleValue <= 100.0 ||
         vFreq.doubleValue > 100000.0)
     {
-        return std::nullopt;
+        return {};
     }
 
     // NOCAP100: otherwise PDH caps the performance counter at 100 and a boosted CPU reads at its base clock
-    double mhz = vFreq.doubleValue;
-    if (cPerf != nullptr &&
-        getFormatted(cPerf, 0x00000200 /*PDH_FMT_DOUBLE*/ | 0x00008000 /*PDH_FMT_NOCAP100*/, &type, &vPerf) == 0 &&
-        vPerf.doubleValue > 1.0 && vPerf.doubleValue < 1000.0)
+    if (cPerf == nullptr ||
+        getFormatted(cPerf, 0x00000200 /*PDH_FMT_DOUBLE*/ | 0x00008000 /*PDH_FMT_NOCAP100*/, &type, &vPerf) != 0 ||
+        vPerf.doubleValue <= 1.0 || vPerf.doubleValue >= 1000.0)
     {
-        mhz *= vPerf.doubleValue / 100.0;
+        // Without a performance sample the base clock alone is not the effective clock: let the apps fill in
+        return {};
     }
 
+    const double mhz = vFreq.doubleValue * (vPerf.doubleValue / 100.0);
     if (mhz <= 0.0 || mhz > 100000.0)
-        return std::nullopt;
+        return {};
 
-    return mhz;
+    return { ClockStatus::Ready, mhz };
 }
 } // namespace PdhCpu
 
@@ -1371,43 +1399,50 @@ inline CpuMetrics PollCpu(const GpuInformation& gpuInfo, bool wantClock)
     if (State::Instance().isRunningOnLinux)
         Hwmon::QueryCpu(out, wantClock);
 
-    // 2. An AMD APU's CPU temperature and clock through ADL2
-    if ((!out.tempC.has_value() || (wantClock && !out.clockMhz.has_value())) && gpuInfo.vendorId == VendorId::AMD)
+    // 2. An AMD APU's CPU temperature through ADL2. The clock is read below, after PDH has had its say.
+    if (!out.tempC.has_value() && gpuInfo.vendorId == VendorId::AMD)
     {
         Adl::ADLPMLogDataOutput pmLog {};
         if (Adl::PollPmLog(gpuInfo.deviceId, pmLog))
         {
-            if (!out.tempC.has_value())
-            {
-                if (auto t = Adl::ReadSensor(pmLog, Adl::SENSOR_TEMP_CPU); t && *t > 0)
-                    out.tempC = static_cast<double>(*t);
-            }
-
-            if (wantClock && !out.clockMhz.has_value())
-            {
-                if (auto c = Adl::ReadSensor(pmLog, Adl::SENSOR_CLK_CPUCLK); c && *c > 0)
-                {
-                    out.clockMhz = static_cast<double>(*c);
-                    LogSource("CPU clock", "ADL");
-                }
-            }
+            if (auto t = Adl::ReadSensor(pmLog, Adl::SENSOR_TEMP_CPU); t && *t > 0)
+                out.tempC = static_cast<double>(*t);
         }
     }
 
     // 3. On Windows, PDH's processor frequency counters: the general metric. Every Intel and AMD CPU has it and no
     // sensor app is needed. Asked before the sensor apps, whose CPU clock is one core's or the base clock.
     // Under Proton the kernel has no such counter; Hwmon::QueryCpu already took /proc/cpuinfo's mean.
+    bool pdhNotReady = false;
     if (wantClock && !out.clockMhz.has_value() && !State::Instance().isRunningOnLinux)
     {
-        if (auto mhz = PdhCpu::QueryClockMhz(); mhz.has_value())
+        const auto reading = PdhCpu::QueryClock();
+
+        if (reading.status == PdhCpu::ClockStatus::Ready)
         {
-            out.clockMhz = mhz;
+            out.clockMhz = reading.mhz;
             LogSource("CPU clock", "PDH");
+        }
+        else if (reading.status == PdhCpu::ClockStatus::NotReady)
+            pdhNotReady = true; // A value now would be noise: don't let another source briefly fill the row
+    }
+
+    // 4. An AMD APU's clock through ADL2, only when PDH had nothing. PollPmLog's 250 ms cache makes this cheap.
+    if (wantClock && !out.clockMhz.has_value() && gpuInfo.vendorId == VendorId::AMD)
+    {
+        Adl::ADLPMLogDataOutput pmLog {};
+        if (Adl::PollPmLog(gpuInfo.deviceId, pmLog))
+        {
+            if (auto c = Adl::ReadSensor(pmLog, Adl::SENSOR_CLK_CPUCLK); c && *c > 0)
+            {
+                out.clockMhz = static_cast<double>(*c);
+                LogSource("CPU clock", "ADL");
+            }
         }
     }
 
-    // 4. HWiNFO64 / MSI Afterburner / CoreTemp shared memory fallback (Intel & AMD)
-    const bool clockPending = wantClock && !out.clockMhz.has_value();
+    // 5. HWiNFO64 / MSI Afterburner / CoreTemp shared memory fallback (Intel & AMD)
+    const bool clockPending = wantClock && !out.clockMhz.has_value() && !pdhNotReady;
     if (!out.tempC.has_value() || !out.hotspotC.has_value() || clockPending)
     {
         SharedSensors::QueryHwInfo(nullptr, &out, {}, clockPending);

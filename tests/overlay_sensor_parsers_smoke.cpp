@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace OverlayTelemetry;
@@ -148,6 +149,52 @@ static void TestHwInfo()
         ParseHwInfo(block.view, &g, &c, "NVIDIA GeForce RTX 5070 Ti", true);
         Check(g.clockMhz == 2850.0, "HWiNFO: the named GPU's core clock");
         Check(c.clockMhz == 4875.0, "HWiNFO: the CPU's core clocks, not a single core's");
+    }
+
+    // The bus clock is ~100 MHz and must never win, whatever order the readings come in
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Core 0 Clock", 4850.0);
+        b2.Reading(s, 6, "Bus Clock", 100.0);
+        b2.Reading(s, 6, "Average Effective Clock", 4700.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(c.clockMhz == 4700.0, "HWiNFO: the average effective clock, not the 100 MHz bus clock");
+    }
+
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Bus Clock", 100.0);
+        b2.Reading(s, 6, "Core Clocks", 4800.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(c.clockMhz == 4800.0, "HWiNFO: Core Clocks after a bus clock, not the bus clock");
+    }
+
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Core 0 Clock", 4850.0);
+        b2.Reading(s, 6, "Average Effective Clock", 4700.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(c.clockMhz == 4700.0, "HWiNFO: the effective clock, not one core's");
+    }
+
+    // Implausibly low clock readings are not the CPU's clock
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Core Clocks", 100.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(!c.clockMhz.has_value(), "HWiNFO: a 100 MHz clock is rejected");
     }
 
     // Cut short: the header claims more readings than the view holds
@@ -361,6 +408,27 @@ static void TestAfterburner()
     }
 }
 
+static void TestCpuInfo()
+{
+    const std::string normal =
+        "processor\t: 0\n"
+        "cpu MHz\t\t: 3600.250\n"
+        "processor\t: 1\n"
+        "cpu MHz\t\t: 4200.750\n";
+    Check(ParseCpuInfoMhz(normal) == 3900.5, "/proc/cpuinfo: the mean of the logical CPUs");
+
+    // A line cut mid-number cannot be trusted; the other line still reads
+    Check(ParseCpuInfoMhz("cpu MHz : 3600\ncpu MHz : 42") == 3600.0,
+          "/proc/cpuinfo: a cut mid-line number is skipped");
+
+    Check(!ParseCpuInfoMhz("processor : 0\nmodel name : ARM\n").has_value(),
+          "/proc/cpuinfo: no cpu MHz lines (ARM) reads nothing");
+
+    Check(!ParseCpuInfoMhz("cpu MHz : nope\n").has_value(), "/proc/cpuinfo: a bad number reads nothing");
+
+    Check(!ParseCpuInfoMhz("").has_value(), "/proc/cpuinfo: empty text reads nothing");
+}
+
 static void TestFields()
 {
     char field[8];
@@ -384,6 +452,7 @@ int main()
     TestFields();
     TestHwInfo();
     TestAfterburner();
+    TestCpuInfo();
 
     if (failures == 0)
         std::printf("overlay_sensor_parsers_smoke: PASS\n");

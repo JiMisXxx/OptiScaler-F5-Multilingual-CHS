@@ -8,11 +8,13 @@
 #include "overlay_telemetry.h"
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string_view>
 
 namespace OverlayTelemetry::Parsers
 {
@@ -75,6 +77,51 @@ inline void KeepHottest(std::optional<double>& hottest, double value)
 {
     if (value > 0.0 && value < 150.0 && (!hottest.has_value() || value > hottest.value()))
         hottest = value;
+}
+
+// The mean of /proc/cpuinfo's per-CPU "cpu MHz" lines, or nothing. A line cut short or an unparsable number is
+// skipped; the kernel has no single effective-frequency counter like Windows' PDH. Text parsing is here so the host
+// test can feed it without Wine or a real /proc.
+inline std::optional<double> ParseCpuInfoMhz(std::string_view text)
+{
+    double sum = 0.0;
+    int count = 0;
+    size_t pos = 0;
+
+    while ((pos = text.find("cpu MHz", pos)) != std::string_view::npos)
+    {
+        const size_t lineEnd = text.find('\n', pos);
+        const auto line = text.substr(pos, lineEnd == std::string_view::npos ? std::string_view::npos : lineEnd - pos);
+        const size_t colon = line.find(':');
+
+        if (colon != std::string_view::npos)
+        {
+            const char* first = line.data() + colon + 1;
+            const char* last = line.data() + line.size();
+
+            while (first < last && std::isspace(static_cast<unsigned char>(*first)) != 0)
+                ++first;
+
+            double mhz = 0.0;
+            const auto [end, error] = std::from_chars(first, last, mhz);
+
+            if (error == std::errc {} && end != first && std::isfinite(mhz) && mhz >= 200.0 && mhz < 100000.0)
+            {
+                sum += mhz;
+                count++;
+            }
+        }
+
+        if (lineEnd == std::string_view::npos)
+            break;
+
+        pos = lineEnd + 1;
+    }
+
+    if (count == 0)
+        return std::nullopt;
+
+    return sum / count;
 }
 
 #pragma pack(push, 1)
@@ -187,6 +234,11 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
     const bool named = gpu != nullptr && gpuName != nullptr && *gpuName != '\0';
     bool gpuSensorFound = false;
 
+    // The CPU's clock: "Bus Clock" is the ~100 MHz reference, "Core 0 Clock" is one core, "Core Clocks" is their mean
+    // and "Average Effective Clock" is the whole CPU's including boost. Keep the best one, whatever order they arrive.
+    double cpuClock = 0.0;
+    int cpuClockRank = 0;
+
     if (named)
     {
         for (uint32_t i = 0; i < hdr->sensorElementCount && !gpuSensorFound; ++i)
@@ -228,12 +280,19 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
                 }
             }
 
-            // One core's clock is not the CPU's: the bus clock is the base, the effective clock the whole CPU's
-            if (wantClock && r->readingType == 6 && !cpu->clockMhz.has_value() && r->value < 100000.0 &&
-                (Contains(label, "Core Clocks") || Contains(label, "Bus Clock") || Contains(label, "CPU Core Clock")))
+            // A 100 MHz bus clock is not the CPU's clock, and it would also stop the other sources filling in
+            if (wantClock && r->readingType == 6 && r->value >= 200.0 && r->value < 100000.0)
             {
-                cpu->clockMhz = r->value;
-                found.cpu = true;
+                const int rank = Contains(label, "Average Effective Clock")                            ? 3
+                                 : Contains(label, "Core Clocks")                                      ? 2
+                                 : Contains(label, "Core 0 Clock") || Contains(label, "Core #0 Clock") ? 1
+                                                                                                       : 0;
+
+                if (rank > cpuClockRank)
+                {
+                    cpuClockRank = rank;
+                    cpuClock = r->value;
+                }
             }
         }
 
@@ -264,6 +323,12 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
                 found.gpu = true;
             }
         }
+    }
+
+    if (cpu != nullptr && cpuClockRank > 0 && !cpu->clockMhz.has_value())
+    {
+        cpu->clockMhz = cpuClock;
+        found.cpu = true;
     }
 
     return found;
