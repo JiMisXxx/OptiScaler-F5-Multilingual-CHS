@@ -3,12 +3,8 @@
 #define NOMINMAX
 #endif
 
-#include <Config.h>
-
 #include "GpuMarker.h"
 #include "NativeProducer.h"
-
-#include <shaders/fakehdr/FakeHdr_Dx12.h>
 
 #include <algorithm>
 #include <iterator>
@@ -86,8 +82,6 @@ bool NativeProducer::Init(ID3D12Device* device)
         _trust.reset();
         return false;
     }
-
-    _fakeHdr = std::make_unique<FakeHdr_Dx12>("FakeHDR", device);
 
     for (auto& allocator : _allocators)
         if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
@@ -548,61 +542,11 @@ NativeProducer::Result NativeProducer::Run(ID3D12CommandQueue* queue, const Fram
         list->ResourceBarrier(1, &barrier);
     }
 
-    // Fake HDR on the finished native F5Low picture, once per frame, before the consumer takes it.
-    // The game's picture can be read but not written as a UAV, so the look is rendered into our
-    // buffer and copied back; the picture is given back in the state the caller expects.
-    if (_fakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default() && input.picture != nullptr)
-    {
-        GpuMarkers::Mark(list, L"F5Low: Fake HDR");
-
-        const auto transitionPicture = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
-        {
-            if (before == after)
-                return;
-
-            D3D12_RESOURCE_BARRIER b {};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = input.picture;
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b.Transition.StateBefore = before;
-            b.Transition.StateAfter = after;
-            list->ResourceBarrier(1, &b);
-        };
-
-        bool created = _fakeHdr->CreateBufferResource(_device, input.picture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-        if (!created || !_fakeHdr->CanRender())
-        {
-            static bool said = false;
-            if (!std::exchange(said, true))
-                LOG_WARN("[FakeHDR] native F5Low: could not prepare the intermediate buffer, the look is skipped");
-        }
-        else
-        {
-            auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
-                                                 Config::Instance()->FakeHdrRadius1.value_or_default(),
-                                                 Config::Instance()->FakeHdrRadius2.value_or_default());
-            settings.LinearInput = input.colorSpace == ColorSpace::Pq;
-
-            transitionPicture(input.pictureState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-            const bool dispatched = _fakeHdr->Dispatch(list, input.picture, _fakeHdr->Buffer(), settings);
-
-            if (dispatched)
-            {
-                _fakeHdr->SetBufferState(list, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                transitionPicture(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyResource(input.picture, _fakeHdr->Buffer());
-                transitionPicture(D3D12_RESOURCE_STATE_COPY_DEST, input.pictureState);
-                _fakeHdr->SetBufferState(list, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            }
-            else
-            {
-                Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
-                transitionPicture(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, input.pictureState);
-            }
-        }
-    }
+    // The look on the finished native picture, when this producer is the one presenting it: the caller decides
+    // (NativeDriver passes it only then), after the picture is back in the state the adapter expects and before
+    // the consumer runs on it.
+    if (options.fakeHdr && input.picture != nullptr)
+        options.fakeHdr(list, input.picture, input.pictureState, input.colorSpace);
 
     if (nativeReady && options.apply && apply)
     {
