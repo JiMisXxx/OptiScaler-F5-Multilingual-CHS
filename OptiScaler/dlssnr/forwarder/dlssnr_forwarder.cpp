@@ -14,21 +14,30 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
+#include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <new>
+
+#include "../DlssNr_WeightsUnpack.h"
 
 // Model weights selector. The model reads its weights when a feature is
 // created: FindResourceA(module, "WEIGHTS_...", RT_RCDATA), LoadResource, LockResource, SizeofResource. Only this
 // module's import table is patched (no global hook); when the host has selected a weight set folder, a resource
 // is answered from <folder>\<name>.<CRC32 of the stock resource, 8 hex>.bin. The CRC ties a file to the exact
 // stock data it was made from (some modified DLSS-NR DLLs keep the names but store the records in another layout), and
-// the file must be the stock size. Anything else -> the stock weights and a log line. The DLL on disk is never changed.
+// the file must be the stock size. When there is no usable .bin, a <name>.<CRC>.diff is tried: only what the set
+// changed, added in memory to the resource of the DLL being read (DlssNr_WeightsDiff.h). Anything else -> the stock
+// weights and a log line; the last outcome per model is kept for the menu (dlssnr_weights_outcome). The DLL on disk is
+// never changed.
 // The patch is on the loaded module: in a game that loads the same nvngx_dlssnr.dll for its own Neural Rendering,
 // features the game creates after a set is chosen get the set too.
 namespace nrweights
@@ -45,6 +54,11 @@ std::map<std::pair<HMODULE, std::string>, unsigned> g_stockCrc;
 std::map<std::wstring, std::vector<unsigned char>> g_files;
 std::unordered_map<HGLOBAL, const unsigned char*> g_served; // the model's LoadResource handle -> our copy
 unsigned g_reads = 0;
+// What the last read of each model's set got (A, B), for dlssnr_weights_outcome
+// atomic: the menu asks from its own thread while a read may be unpacking
+std::atomic<int> g_outcome[2] {};
+// Preset B sets already reported as unusable on a DLL without a Preset B model, once per module and folder
+std::set<std::pair<HMODULE, std::wstring>> g_noModelLogged;
 
 using PFN_FindResourceA = HRSRC(WINAPI*)(HMODULE, LPCSTR, LPCSTR);
 using PFN_LockResource = LPVOID(WINAPI*)(HGLOBAL);
@@ -55,26 +69,7 @@ void log(const std::string& line)
         g_log += line + "\n";
 }
 
-unsigned crc32(const unsigned char* data, size_t size)
-{
-    static unsigned table[256];
-    static std::once_flag once;
-    std::call_once(once,
-                   []
-                   {
-                       for (unsigned i = 0; i < 256; i++)
-                       {
-                           unsigned c = i;
-                           for (int k = 0; k < 8; k++)
-                               c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-                           table[i] = c;
-                       }
-                   });
-    unsigned c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < size; i++)
-        c = table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
+unsigned crc32(const unsigned char* data, size_t size) { return DlssNr::WeightsDiff::Crc32(data, size); }
 
 std::string narrow(const std::wstring& w)
 {
@@ -87,53 +82,255 @@ std::string narrow(const std::wstring& w)
 enum class Read
 {
     Ok,
-    Missing,
+    Missing, // the file is not there (file or path not found, and only that)
     WrongSize,
     Failed
 };
 
+using OutcomeKind = DlssNr::WeightsOutcome::Kind;
+
+// A file closed when it goes out of scope, whichever way the function leaves
+struct FileHandle
+{
+    HANDLE h = INVALID_HANDLE_VALUE;
+    FileHandle() = default;
+    FileHandle(const FileHandle&) = delete;
+    FileHandle& operator=(const FileHandle&) = delete;
+    ~FileHandle()
+    {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+    }
+};
+
+// What one try at one file came to. `osError` is the Windows error when there was one.
+struct Attempt
+{
+    Read result = Read::Missing;
+    OutcomeKind kind = OutcomeKind::NoFile;
+    std::string why; // after the file's path in the log line
+    long long onDisk = -1;
+    DWORD osError = 0;
+    bool cached = false; // answered from memory: nothing was read or rebuilt
+    long long ms = 0;    // time to rebuild, when it was
+};
+
+std::string withError(const std::string& why, DWORD osError)
+{
+    return osError != 0 ? why + " (Windows error " + std::to_string(osError) + ")" : why;
+}
+
+// Only a missing file counts as missing: a file that is there but cannot be opened (sharing, access) is a failure
+bool openFile(const std::wstring& path, FileHandle& file, Attempt& a)
+{
+    file.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file.h != INVALID_HANDLE_VALUE)
+        return true;
+    a.osError = GetLastError();
+    const bool missing = a.osError == ERROR_FILE_NOT_FOUND || a.osError == ERROR_PATH_NOT_FOUND;
+    a.result = missing ? Read::Missing : Read::Failed;
+    a.kind = missing ? OutcomeKind::NoFile : OutcomeKind::Unreadable;
+    a.why = withError("could not be opened", missing ? 0 : a.osError);
+    return false;
+}
+
+bool readExactly(HANDLE file, unsigned char* to, size_t size, DWORD& osError)
+{
+    DWORD got = 0;
+    if (ReadFile(file, to, (DWORD) size, &got, nullptr) && got == size)
+        return true;
+    osError = GetLastError();
+    return false;
+}
+
 // Only a file of the stock size is read and kept (a wrong one is left on disk and asked again next time).
-const std::vector<unsigned char>* readFile(const std::wstring& path, DWORD expected, Read& result, long long& onDisk)
+const std::vector<unsigned char>* readFile(const std::wstring& path, DWORD expected, Attempt& a)
 {
     auto found = g_files.find(path);
     if (found != g_files.end())
     {
-        result = Read::Ok;
+        a.result = Read::Ok;
+        a.cached = true;
         return &found->second;
     }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-    {
-        result = Read::Missing;
+    FileHandle file;
+    if (!openFile(path, file, a))
         return nullptr;
-    }
     LARGE_INTEGER size {};
-    std::vector<unsigned char> data;
-    bool ok = GetFileSizeEx(file, &size) != 0;
-    onDisk = ok ? size.QuadPart : -1;
-    if (ok && size.QuadPart != (long long) expected)
+    if (!GetFileSizeEx(file.h, &size))
     {
-        CloseHandle(file);
-        result = Read::WrongSize;
+        a.osError = GetLastError();
+        a.result = Read::Failed;
+        a.kind = OutcomeKind::Unreadable;
+        a.why = withError("could not be read", a.osError);
         return nullptr;
     }
-    if (ok)
+    a.onDisk = size.QuadPart;
+    if (size.QuadPart != (long long) expected)
+    {
+        a.result = Read::WrongSize;
+        a.kind = OutcomeKind::OtherDll;
+        return nullptr;
+    }
+    std::vector<unsigned char> data;
+    try
     {
         data.resize((size_t) size.QuadPart);
-        DWORD got = 0;
-        ok = ReadFile(file, data.data(), (DWORD) data.size(), &got, nullptr) && got == data.size();
     }
-    CloseHandle(file);
-    if (!ok)
+    catch (const std::bad_alloc&)
     {
-        result = Read::Failed;
+        a.result = Read::Failed;
+        a.kind = OutcomeKind::OutOfMemory;
+        a.why = "could not be loaded, not enough memory";
         return nullptr;
     }
-    result = Read::Ok;
+    if (!readExactly(file.h, data.data(), data.size(), a.osError))
+    {
+        a.result = Read::Failed;
+        a.kind = OutcomeKind::Unreadable;
+        a.why = withError("could not be read", a.osError);
+        return nullptr;
+    }
+    a.result = Read::Ok;
     return &(g_files[path] = std::move(data));
 }
 
+// A difference file that failed, remembered by path, size and last write time: the next create does not unpack it
+// again, and a replaced file (other size or time) is tried afresh. Out-of-memory and read errors are not remembered,
+// they may pass.
+struct KnownBad
+{
+    long long size = 0;
+    unsigned long long written = 0;
+    OutcomeKind kind = OutcomeKind::Damaged;
+    std::string why;
+};
+std::map<std::wstring, KnownBad> g_knownBad;
+
+// A difference file: read, checked and added to the model's own weights. Same contract as readFile (kept for the
+// process, keyed by path).
+const std::vector<unsigned char>* readDiff(const std::wstring& path, const unsigned char* stock, DWORD size,
+                                           unsigned stockCrc, Attempt& a)
+{
+    namespace WD = DlssNr::WeightsDiff;
+    auto found = g_files.find(path);
+    if (found != g_files.end())
+    {
+        a.result = Read::Ok;
+        a.cached = true;
+        return &found->second;
+    }
+    FileHandle file;
+    if (!openFile(path, file, a))
+        return nullptr;
+    a.result = Read::Failed;
+    BY_HANDLE_FILE_INFORMATION info {};
+    if (!GetFileInformationByHandle(file.h, &info))
+    {
+        a.osError = GetLastError();
+        a.kind = OutcomeKind::Unreadable;
+        a.why = withError("could not be read", a.osError);
+        return nullptr;
+    }
+    const long long onDisk = ((long long) info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    const unsigned long long written =
+        ((unsigned long long) info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
+    a.onDisk = onDisk;
+    const auto bad = g_knownBad.find(path);
+    if (bad != g_knownBad.end() && bad->second.size == onDisk && bad->second.written == written)
+    {
+        a.cached = true;
+        a.kind = bad->second.kind;
+        a.why = bad->second.why + "; checked before, not read again";
+        return nullptr;
+    }
+    const auto fail = [&](OutcomeKind kind, const std::string& why, bool remember)
+    {
+        a.kind = kind;
+        a.why = why;
+        if (remember)
+            g_knownBad[path] = { onDisk, written, kind, why };
+        return nullptr;
+    };
+
+    // The size is bounded by the model's real resource, and the header checked, before the payload is read
+    if ((unsigned long long) onDisk > WD::MaxFileSize(size))
+        return fail(OutcomeKind::OtherDll, "is too large for the model's weights", true);
+    unsigned char header[WD::kHeaderSize] {};
+    if (onDisk >= (long long) WD::kHeaderSize && !readExactly(file.h, header, sizeof(header), a.osError))
+        return fail(OutcomeKind::Unreadable, withError("could not be read", a.osError), false);
+    const auto headerStatus = WD::CheckHeader(header, (unsigned long long) onDisk, size, stockCrc);
+    if (headerStatus != WD::Status::Ok)
+        return fail(WD::OutcomeOf(headerStatus), WD::Reason(headerStatus), true);
+
+    try
+    {
+        std::vector<unsigned char> packed((size_t) onDisk);
+        memcpy(packed.data(), header, sizeof(header));
+        if (!readExactly(file.h, packed.data() + sizeof(header), packed.size() - sizeof(header), a.osError))
+            return fail(OutcomeKind::Unreadable, withError("could not be read", a.osError), false);
+        std::vector<unsigned char> rebuilt;
+        unsigned long unpackError = 0;
+        const auto started = std::chrono::steady_clock::now();
+        const auto status =
+            WD::Rebuild(packed.data(), packed.size(), stock, size, stockCrc, WD::UnpackLzms, rebuilt, &unpackError);
+        if (status != WD::Status::Ok)
+        {
+            a.osError = unpackError;
+            return fail(WD::OutcomeOf(status), withError(WD::Reason(status), unpackError),
+                        status != WD::Status::OutOfMemory);
+        }
+        a.ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        a.result = Read::Ok;
+        return &(g_files[path] = std::move(rebuilt));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail(OutcomeKind::OutOfMemory, "could not be loaded, not enough memory", false);
+    }
+}
+
+HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type);
+
+int modelIndex(LPCSTR name) { return strcmp(name, "WEIGHTS_CC_SMALL_FP8") == 0 ? 1 : 0; }
+
+// No exception may leave this hook: it runs inside the model DLL's own frames. Out of memory while reading or
+// rebuilding a set (or anything else unexpected) means the model's own weights and a log line.
+// A failure on the way: the model's own weights, the outcome and one log line (itself guarded, it may need memory)
+void failedRead(HMODULE module, LPCSTR name, OutcomeKind kind, const char* what)
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_served.erase(LoadResource(module, FindResourceA(module, name, MAKEINTRESOURCEA(10))));
+        if (!IS_INTRESOURCE(name))
+            g_outcome[modelIndex(name)] = (int) kind;
+        log(std::string("weights, read ") + (IS_INTRESOURCE(name) ? "?" : name) + ": stock (" + what + ")");
+    }
+    catch (...)
+    {
+    }
+}
+
 HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
+{
+    try
+    {
+        return hookFindResource(module, name, type);
+    }
+    catch (const std::bad_alloc&)
+    {
+        failedRead(module, name, OutcomeKind::OutOfMemory, "not enough memory to read the set");
+    }
+    catch (...)
+    {
+        failedRead(module, name, OutcomeKind::Unreadable, "an unexpected error while reading the set");
+    }
+    return FindResourceA(module, name, type);
+}
+
+HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
 {
     HRSRC resource = FindResourceA(module, name, type);
     if (resource == nullptr || IS_INTRESOURCE(name) || type != MAKEINTRESOURCEA(10) ||
@@ -143,7 +340,7 @@ HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
     std::lock_guard<std::mutex> lock(g_mutex);
     HGLOBAL handle = LoadResource(module, resource); // the same handle the model's own LoadResource gets
     g_served.erase(handle);
-    // The resource name exactly (a set's files are <name>.<CRC32>.bin, which is what OptiScaler lists them by)
+    // The resource name exactly (a set's files are <name>.<CRC32>.bin or .diff, which is what OptiScaler lists them by)
     // WEIGHTS_PL is Model A under that name in some modified DLSS-NR DLLs
     const bool isA = strcmp(name, "WEIGHTS_HT") == 0 || strcmp(name, "WEIGHTS_PL") == 0;
     const bool isB = strcmp(name, "WEIGHTS_CC_SMALL_FP8") == 0;
@@ -154,8 +351,19 @@ HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
             log("read " + std::string(name) + ": stock (not a Model A or Model B weights resource)");
         return resource;
     }
+    // A Preset B set on a DLL that has no Preset B model: the model reads only Model A's weights, so this read is the
+    // one place to say the set is not in use. Once per DLL and folder.
+    if (isA && !g_dirB.empty() && FindResourceA(module, "WEIGHTS_CC_SMALL_FP8", MAKEINTRESOURCEA(10)) == nullptr)
+    {
+        g_outcome[1] = (int) OutcomeKind::NoModel;
+        if (g_noModelLogged.insert({ module, g_dirB }).second)
+            log("Model B weights: stock (this model DLL has no WEIGHTS_CC_SMALL_FP8, so no Preset B model; the set "
+                "in " +
+                narrow(g_dirB) + " is not used)");
+    }
     if (setDir.empty()) // the DLL's own weights: nothing to say, most players never pick a set
         return resource;
+    const auto setOutcome = [&](OutcomeKind kind) { g_outcome[isA ? 0 : 1] = (int) kind; };
     g_reads++;
     const std::string head = std::string(isA ? "Model A" : "Model B") + " weights, read " + std::string(name) + " #" +
                              std::to_string(g_reads) + ": ";
@@ -164,6 +372,7 @@ HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
     const DWORD size = SizeofResource(module, resource);
     if (stock == nullptr || size == 0)
     {
+        setOutcome(OutcomeKind::Unreadable);
         log(head + "stock (the model's own resource could not be read)");
         return resource;
     }
@@ -173,29 +382,64 @@ HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
     if (crc == g_stockCrc.end())
         crc = g_stockCrc.emplace(key, crc32(stock, size)).first;
 
-    char file[96];
-    snprintf(file, sizeof(file), "%s.%08X.bin", name, crc->second);
-    const std::wstring path = setDir + L"\\" + std::wstring(file, file + strlen(file));
-    Read result = Read::Failed;
-    long long onDisk = -1;
-    const auto* data = readFile(path, size, result, onDisk);
-    if (data != nullptr)
+    const auto pathFor = [&](const char* extension)
+    {
+        char file[96];
+        snprintf(file, sizeof(file), "%s.%08X.%s", name, crc->second, extension);
+        return setDir + L"\\" + std::wstring(file, file + strlen(file));
+    };
+    const std::wstring binPath = pathFor("bin");
+    const std::wstring diffPath = pathFor("diff");
+
+    // A full file first; when it is missing, wrong or unreadable, a difference file for the same resource and DLL
+    Attempt bin;
+    if (const auto* data = readFile(binPath, size, bin); data != nullptr)
     {
         g_served[handle] = data->data();
-        log(head + "served " + narrow(path));
+        setOutcome(OutcomeKind::Served);
+        log(head + "served " + narrow(binPath));
+        return resource;
     }
-    else if (result == Read::Missing)
+    Attempt diff;
+    if (const auto* rebuilt = readDiff(diffPath, stock, size, crc->second, diff); rebuilt != nullptr)
     {
-        log(head + "stock (no " + narrow(path) + ")");
+        g_served[handle] = rebuilt->data();
+        setOutcome(OutcomeKind::Served);
+        std::string line =
+            head + "served " + narrow(diffPath) +
+            (diff.cached ? " (already rebuilt)"
+                         : " (rebuilt from the model's own weights, " + std::to_string(diff.ms) + " ms)");
+        if (bin.result != Read::Missing)
+            line += "; " + narrow(binPath) + " was not used";
+        log(line);
+        return resource;
     }
-    else if (result == Read::WrongSize)
+
+    // Stock. The difference file's account when there is one, else the full file's.
+    if (diff.result == Read::Missing && bin.result == Read::Missing)
     {
-        log(head + "stock (" + narrow(path) + " is " + std::to_string(onDisk) + " bytes, the model's is " +
-            std::to_string(size) + ")");
+        setOutcome(OutcomeKind::NoFile);
+        log(head + "stock (no " + narrow(binPath) + " and no " + narrow(diffPath) + ")");
+    }
+    else if (diff.result != Read::Missing)
+    {
+        setOutcome(diff.kind);
+        std::string line = head + "stock (" + narrow(diffPath) + " " + diff.why;
+        if (bin.result == Read::WrongSize)
+            line += "; " + narrow(binPath) + " is " + std::to_string(bin.onDisk) + " bytes, the model's is " +
+                    std::to_string(size);
+        else if (bin.result != Read::Missing)
+            line += "; " + narrow(binPath) + " " + bin.why;
+        log(line + ")");
     }
     else
     {
-        log(head + "stock (" + narrow(path) + " could not be read)");
+        setOutcome(bin.kind);
+        if (bin.result == Read::WrongSize)
+            log(head + "stock (" + narrow(binPath) + " is " + std::to_string(bin.onDisk) + " bytes, the model's is " +
+                std::to_string(size) + ")");
+        else
+            log(head + "stock (" + narrow(binPath) + " " + bin.why + ")");
     }
     return resource;
 }
@@ -1252,8 +1496,22 @@ __declspec(dllexport) void dlssnr_call_release(void *feature) {
 __declspec(dllexport) void dlssnr_weights_select2(const wchar_t* dirA, const wchar_t* dirB)
 {
     std::lock_guard<std::mutex> lock(nrweights::g_mutex);
-    nrweights::g_dirA = nrweights::trimDir(dirA);
-    nrweights::g_dirB = nrweights::trimDir(dirB);
+    const auto newA = nrweights::trimDir(dirA);
+    const auto newB = nrweights::trimDir(dirB);
+    if (newA != nrweights::g_dirA)
+        nrweights::g_outcome[0] = 0;
+    if (newB != nrweights::g_dirB)
+        nrweights::g_outcome[1] = 0;
+    nrweights::g_dirA = newA;
+    nrweights::g_dirB = newB;
+}
+
+// What the last read of a model's set got (0 = Model A, 1 = Model B): a DlssNr::WeightsOutcome::Kind as an int. 0 =
+// nothing read yet with the folder that is chosen now; the menu says in words when a set is not in use.
+__declspec(dllexport) int dlssnr_weights_outcome(int modelB)
+{
+    // No lock: a read may be unpacking for a while, and the menu asks from its own thread
+    return nrweights::g_outcome[modelB != 0 ? 1 : 0].load();
 }
 
 // The first version of the selector (older OptiScaler builds): one folder for both models.

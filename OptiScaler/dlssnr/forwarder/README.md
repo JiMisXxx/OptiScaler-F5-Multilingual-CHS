@@ -25,6 +25,13 @@ It also serves the Neural Rendering "Model weights" sets. The model DLL reads it
 from `<folder>\<RESOURCE>.<CRC32 of the stock resource>.bin`. A file is used only when its CRC and size match
 the DLL it is read by, otherwise the DLL's own weights are used and a line is logged.
 
+A set may hold `<RESOURCE>.<CRC32>.diff` instead of the full `.bin`: a file with only what the set changed compared with
+the weights in the player's own model DLL (layout in `OptiScaler/dlssnr/DlssNr_WeightsDiff.h`: header with sizes and two
+CRCs, then the byte-wise difference packed with the Windows Compression API, LZMS). The forwarder adds it to the DLL's
+resource in memory and serves the result like a full file. A usable `.bin` wins; one that is missing, of another size or unreadable falls through to the `.diff`. The file is checked
+against the real resource (sizes, the DLL's CRC, the CRC of the rebuilt weights); on any failure, including running out
+of memory, the DLL's own weights are used and a line says why. Older forwarders ignore `.diff` files and run stock.
+
 Exports:
 
 - `dlssnr_weights_select2(dirA, dirB)`: `WEIGHTS_HT` or `WEIGHTS_PL` (some modified DLSS-NR DLLs) = Model A, Preset A, is served from `dirA`,
@@ -32,4 +39,8 @@ Exports:
   The resource name is matched exactly. Any other `WEIGHTS_*` resource now always runs the DLL's own weights,
   even with a set chosen (one log line); before, one folder was served for every `WEIGHTS_*` resource.
 - `dlssnr_weights_select(dir)`: the first version, one folder for both models (kept for older OptiScaler builds).
+- `dlssnr_weights_outcome(modelB)`: what the last read of that model's set got (0 = Model A, 1 = Model B), as a number
+  (`DlssNr::WeightsOutcome::Kind` in `DlssNr_WeightsOutcome.h`): nothing read yet, in use, or why not (no file for this
+  DLL, other weights, damaged, newer file format, cannot unpack, not enough memory, unreadable, no Preset B model in
+  this DLL). The menu and the Status page say it in words. It takes no lock, so it never waits on a read.
 - `dlssnr_weights_take_log(buffer, size)`: the log lines since the last call.

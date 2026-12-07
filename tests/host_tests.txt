@@ -94,6 +94,7 @@ nr_vit_reuse_smoke
 nr_vk_copy_rule_smoke
 nr_vk_hidden_surface_rule_smoke
 nr_watched_lists_smoke
+nr_weights_diff_smoke cabinet.lib
 nr_weights_per_model_smoke
 overlay_sensor_parsers_smoke
 path_under_smoke

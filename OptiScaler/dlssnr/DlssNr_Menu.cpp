@@ -677,7 +677,8 @@ static std::optional<std::pair<PassPresetUndo, PassPresetUndo>> g_passPresetUndo
 
 // [DlssNr] WeightsSetA / WeightsSetB: the folders in OptiScaler/nr_weights, read again each time a list opens. Every
 // pass on a model uses that model's set; a change rebuilds the Neural Rendering features (the model reads its weights
-// at create). Model A = Preset A (WEIGHTS_HT.*), Model B = Preset B or Default (WEIGHTS_CC_SMALL_FP8.*).
+// at create). Model A = Preset A (WEIGHTS_HT.*), Model B = Preset B or Default (WEIGHTS_CC_SMALL_FP8.*), each as a full
+// .bin or a .diff file.
 static DlssNr::WeightsRules::Models ScanWeightsSet(const std::string& name)
 {
     DlssNr::WeightsRules::Models m;
@@ -691,6 +692,29 @@ static DlssNr::WeightsRules::Models ScanWeightsSet(const std::string& name)
         DlssNr::WeightsRules::NoteFile(m, wstring_to_string(entry.path().filename().wstring()));
     }
     return m;
+}
+
+// The one line the card shows when the weights sets cannot work here at all (null = none). The lists' own lines stay
+// away while it shows, so there are never two.
+static const char* ModelWeightsCardWarning(Config* config)
+{
+    // Selection reaches the model on the D3D12 path (native D3D12, or a D3D11/Vulkan bridge to it) and on native
+    // Vulkan; a D3D11 game not bridged to D3D12 does not reach it.
+    const auto& state = State::Instance();
+    const bool reachesModel = DlssNr::IsRunningVk() || state.swapchainApi != API::DX11 ||
+                              state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12;
+    const bool anySet =
+        !config->DlssNrWeightsSetA.value_or_default().empty() || !config->DlssNrWeightsSetB.value_or_default().empty();
+    if (!anySet)
+        return nullptr;
+    if (!reachesModel)
+        return "No effect here yet: DirectX 11 only when bridged to DirectX 12.";
+    if (DlssNr::Weights::g_isPort) // the vendor-neutral DLL has no sets, and it is not to be replaced
+        return "The vendor-neutral DLL does not use weights sets.";
+    if (DlssNr::Weights::g_needsNewForwarder)
+        return "These sets need the forwarder from this release (nvngx.dll_dlssnr.dll); both models run the DLL's own "
+               "weights.";
+    return nullptr;
 }
 
 // cardHelp: the card's one HelpMarker, drawn on the first combo's line
@@ -745,7 +769,7 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp)
     if (cardHelp != nullptr)
         HelpMarker(cardHelp);
 
-    if (current.empty())
+    if (current.empty() || ModelWeightsCardWarning(config) != nullptr) // the card's line says it
         return;
 
     // Preset A (1) runs Model A; Default, B and the legacy 3 run Model B on 310.9 DLLs (310.8 has only Model A, so
@@ -756,10 +780,28 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp)
     bool usesA = false, usesB = false;
     for (unsigned pass = 0; pass < std::min(passes, 3u); ++pass)
         (DlssNr::Profiles::PassPreset(*config, pass) == 1u ? usesA : usesB) = true;
+    // One amber line at most: "not used now" says it all while no pass runs this model, whatever the forwarder did
+    const auto warn = [](const char* text)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.0f, 1.0f));
+        ImGui::TextWrapped("%s", text);
+        ImGui::PopStyleColor();
+    };
     if (DlssNr::WeightsRules::NotUsedNow(true, modelA, usesA, usesB))
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f),
-                           modelA ? "Not used now: no pass runs Preset A (on 310.9 DLLs)."
-                                  : "Not used now: no pass runs Preset B or Default (on 310.9 DLLs).");
+    {
+        warn(modelA ? "Not used now: no pass runs Preset A (on 310.9 DLLs)."
+                    : "Not used now: no pass runs Preset B or Default (on 310.9 DLLs).");
+        return;
+    }
+
+    // What the forwarder did with the set at the last create, in words. An older forwarder (select export, no outcome
+    // export) does not read a difference file at all and says nothing: that is told here from the file names.
+    const auto& found = scannedModels[slot];
+    if (DlssNr::Weights::NeedsNewerForwarderFor(modelA ? found.aBin : found.bBin, modelA ? found.a : found.b))
+        warn("Not in use: this set needs the forwarder from this release (nvngx.dll_dlssnr.dll). The DLL's own weights "
+             "run.");
+    else if (const auto outcome = DlssNr::Weights::Outcome(modelA, current); DlssNr::WeightsOutcome::NotInUse(outcome))
+        warn(DlssNr::WeightsOutcome::MenuLine(outcome));
 }
 
 // The card above the passes: the weights are shared by every pass, so they are not part of Pass 1
@@ -776,20 +818,12 @@ static void ModelWeightsCard(Config* config, float menuResScale)
             "DirectX 12 and Vulkan (native or bridged); DirectX 11 only when bridged to DirectX 12.");
         ModelWeightsCombo(config, false, nullptr);
 
-        // Selection reaches the model on the D3D12 path (native D3D12, or a D3D11/Vulkan bridge to it) and on native
-        // Vulkan; a D3D11 game not bridged to D3D12 does not reach it.
-        const auto& state = State::Instance();
-        const bool reachesModel = DlssNr::IsRunningVk() || state.swapchainApi != API::DX11 ||
-                                  state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12;
-        const bool anySet = !config->DlssNrWeightsSetA.value_or_default().empty() ||
-                            !config->DlssNrWeightsSetB.value_or_default().empty();
-        if (!reachesModel && anySet)
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f),
-                               "No effect here yet: DirectX 11 only when bridged to DirectX 12.");
-        else if (anySet && DlssNr::Weights::g_needsNewForwarder)
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f),
-                               "These sets need the forwarder from this release (nvngx.dll_dlssnr.dll); both models "
-                               "run stock.");
+        if (const char* line = ModelWeightsCardWarning(config); line != nullptr)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.0f, 1.0f));
+            ImGui::TextWrapped("%s", line);
+            ImGui::PopStyleColor();
+        }
     }
 }
 
