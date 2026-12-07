@@ -5621,15 +5621,15 @@ static void RenderPassesPage(Config* config, float menuResScale)
         // The reason a model mask is not in use is said once: as the warning when the model's mask was asked for,
         // else as the plain "Mask in use" line
         if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), OptiI18n::Text("Model mask unavailable: %s"),
                                vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
         else if (vulkanApi)
             ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
         else if (seen)
-            ImGui::TextDisabled("Mask in use: %s", DlssNrSkinMask::WhyText(why));
+            ImGui::TextDisabled(OptiI18n::Text("Mask in use: %s"), DlssNrSkinMask::WhyText(why));
         else
             ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
-        ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
+        ImGui::TextDisabled(OptiI18n::Text("Model mask reader: %s"), ModelTap::Status().c_str());
 
         float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
         if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))
@@ -5652,7 +5652,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
             config->DlssNrShowSkinMask = preview;
         HelpMarker("Paints the mask the controls use: white is skin. The line below names the mask in use.");
         if (preview)
-            ImGui::TextDisabled("Preview shows: %s", inUse ? "the model's mask" : "the colour-based mask");
+            ImGui::TextDisabled(OptiI18n::Text("Preview shows: %s"), inUse ? "the model's mask" : "the colour-based mask");
     }
 
     // Tone and structure per region through the model's own control texture (S7.1 test, DlssNr_RegionLook.h)
@@ -5736,7 +5736,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
                                 DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
         else if (on && !unavailable)
             ImGui::TextDisabled("Model gets: waiting for the look to run");
-        ImGui::TextDisabled("Per-region look: %s", DlssNrRegionLook::WhyText(regionWhy));
+        ImGui::TextDisabled(OptiI18n::Text("Per-region look: %s"), DlssNrRegionLook::WhyText(regionWhy));
     }
 
     if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
@@ -5821,15 +5821,15 @@ static void RenderPassesPage(Config* config, float menuResScale)
                     if (!DlssNrSkinScatter::gStatusSeen.load())
                         ImGui::TextDisabled("Skin softening: waiting for the first frame");
                     else if (why == DlssNrSkinScatter::Why::Preparing)
-                        ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                        ImGui::TextDisabled(OptiI18n::Text("Skin softening: %s"), DlssNrSkinScatter::WhyText(why));
                     else if (why == DlssNrSkinScatter::Why::NoModelMask)
                         ImGui::TextColored(
-                            kWarnAmber, "Skin softening: %s (the mask now: %s)", DlssNrSkinScatter::WhyText(why),
+                            kWarnAmber, OptiI18n::Text("Skin softening: %s (the mask now: %s)"), DlssNrSkinScatter::WhyText(why),
                             DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load()));
                     else if (why != DlssNrSkinScatter::Why::On)
                         ImGui::TextColored(kWarnAmber, "Skin softening: %s", DlssNrSkinScatter::WhyText(why));
                     else
-                        ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                        ImGui::TextDisabled(OptiI18n::Text("Skin softening: %s"), DlssNrSkinScatter::WhyText(why));
                     if (config->DlssNrSkinDetail.value_or_default() < 1.0f - 1e-3f &&
                         config->DlssNrSkinProtection.value_or_default())
                         ImGui::TextColored(kWarnAmber,

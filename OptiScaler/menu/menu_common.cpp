@@ -7331,14 +7331,15 @@ void MenuCommon::RenderFramerateLowLatency(RenderMenuContext& ctx)
             config->DlssNrNativeLowLatencyBoost = boost;
         ImGui::EndDisabled();
 
-        std::string boostTip = "The GPU keeps its clocks up between frames: a little lower latency, a little more power.\n"
-                               "NVIDIA Reflex only, in OptiScaler's calls.";
+        std::string boostTip = OptiI18n::Text(
+            "The GPU keeps its clocks up between frames: a little lower latency, a little more power.\n"
+            "NVIDIA Reflex only, in OptiScaler's calls.");
 
         if (!boostAvailable)
         {
             boostTip += RuleForInput(input).setting == Setting::Off
-                            ? "\nNot available: the Input is Game or Off, so OptiScaler makes no calls."
-                            : "\nNot available: the output is not NVIDIA Reflex.";
+                            ? OptiI18n::Text("\nNot available: the Input is Game or Off, so OptiScaler makes no calls.")
+                            : OptiI18n::Text("\nNot available: the output is not NVIDIA Reflex.");
         }
 
         ShowHelpMarker(boostTip.c_str());
@@ -10606,6 +10607,7 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
         windowTitle = StrFmt("%s - %s %s %s %s", VER_PRODUCT_NAME, state.gameExe.c_str(),
                              state.gameName.empty() ? "" : StrFmt("- %s", state.gameName.c_str()).c_str(),
                              (state.detectedQuirks.size() > 0) ? "(Q)" : "", state.isOptiPatcherSucceed ? "(OP)" : "");
+        windowTitle += "  |  汉化 for Jimis";
     }
 
     if (ImGui::Begin(windowTitle.c_str(), NULL, mainFlags))
