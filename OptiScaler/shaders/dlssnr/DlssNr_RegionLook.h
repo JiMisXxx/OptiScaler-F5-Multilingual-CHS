@@ -35,6 +35,8 @@
 #include <cstdint>
 #include <string>
 
+#include "DlssNr_SkinMask.h"
+
 namespace DlssNrRegionLook
 {
 // The value the model is created with for Local tone and Local structure, and the largest value the texture can carry
@@ -284,13 +286,66 @@ inline std::string PassesText(const Plan& plan, unsigned texture)
     return std::string(count == 1 ? "pass " : "passes ") + out;
 }
 
+// The textures one call has to write: those a following pass BELOW `effectivePasses` uses. A pass that is not built yet
+// (they come up one build at a time) or that the Tune run leaves out (it runs pass 1 only) gets nothing, so a call where
+// no following pass runs writes nothing and hands nothing over. used[] has kMaxTextures entries; returns how many.
+inline unsigned UsedTextures(const Plan& plan, unsigned effectivePasses, bool* used)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < kMaxTextures; ++i)
+        used[i] = false;
+    for (unsigned pass = 0; pass < kMaxPasses && pass < effectivePasses; ++pass)
+    {
+        const int t = plan.passTexture[pass];
+        if (t >= 0 && (unsigned) t < kMaxTextures && !used[t])
+        {
+            used[t] = true;
+            ++n;
+        }
+    }
+    return n;
+}
+
 // The chosen pass (ResolvedPass) when it is not running yet, for the menu: nothing is rebuilt because of it
 enum class PassState : uint32_t
 {
     Ready = 0,   // built (or every pass is chosen, or it is the first)
     NotBuiltYet, // the passes come up one build at a time, or fewer are running than requested
-    BuildFailed, // its feature could not be built
+    BuildFailed, // its feature, or a scratch texture the passes need, could not be built
 };
+
+// What the pass state is made of: whether each pass is built (a pass's feature; pass 1 always is) or failed, and the three
+// scratch textures several passes ping-pong through. `chosen` is ResolvedPass (0 = every pass, else the 1-based pass),
+// `requested` the requested pass count. Passes 1 up to the chosen one must all be there (a later pass is built after the
+// earlier ones); with Every pass that is every requested pass, and a failed later pass is reported too.
+struct PassBuild
+{
+    bool built = true;
+    bool failed = false;
+};
+struct PassFacts
+{
+    unsigned chosen = 1;
+    unsigned requested = 1;
+    const PassBuild* passes = nullptr; // index 0 .. requested - 1; null = all built
+    bool scratchFailed = false;        // passScratch could not be made
+    bool clampFailed = false;          // passClampScratch
+    bool clamp2Failed = false;         // passClampScratch2 (only passes beyond the second need it)
+};
+inline PassState PassStateOf(const PassFacts& f)
+{
+    const unsigned requested = std::clamp(f.requested, 1u, (unsigned) kMaxPasses);
+    const unsigned top = f.chosen == 0 ? requested : std::clamp(f.chosen, 1u, requested);
+    bool failed = (top >= 2 && f.scratchFailed) || (top >= 2 && requested > 1 && f.clampFailed) ||
+                  (top >= 3 && requested > 2 && f.clamp2Failed);
+    bool missing = false;
+    for (unsigned p = 1; p <= top && f.passes != nullptr; ++p)
+    {
+        failed = failed || f.passes[p - 1].failed;
+        missing = missing || (p >= 2 && !f.passes[p - 1].built && !f.passes[p - 1].failed);
+    }
+    return failed ? PassState::BuildFailed : missing ? PassState::NotBuiltYet : PassState::Ready;
+}
 
 // Why the region look is not running (the log and the menu say it in words)
 enum class Why : uint32_t
@@ -355,20 +410,25 @@ inline std::atomic<uint32_t> gStatusChosenPass { 1 };
 inline std::atomic<uint32_t> gStatusPasses { 1 };
 inline std::atomic<uint32_t> gStatusPassState { (uint32_t) PassState::Ready };
 
-// tapBoxOn: the menu's "Read skin from the model" box is already on, so the player only has to restart
-inline const char* WhyText(Why why, bool tapBoxOn = false)
+// reader: what the player has to do about the model's skin mask reader (DlssNrSkinMask::ReaderState)
+inline const char* WhyText(Why why, DlssNrSkinMask::ReaderState reader = DlssNrSkinMask::ReaderState::BoxOff)
 {
     switch (why)
     {
     case Why::None:
-        return "on (the model runs in its mode B, the Skin structure control does not apply)";
+        return "on (the model runs in its mode B; the Skin structure control does not apply on the pass(es) that "
+               "follow)";
     case Why::Off:
         return "off";
     case Why::UnsupportedApi:
         return "off (Direct3D 12 only)";
     case Why::TapOff:
-        return tapBoxOn ? "off (restart the game: \"Read skin from the model\" is on now but was off at start)"
-                        : "off (turn on \"Read skin from the model\" in the Skin mask card, save and restart)";
+        if (reader == DlssNrSkinMask::ReaderState::GaveUp)
+            return "off (the model reader stopped after a fault (see the log); restart the game to try again)";
+        return reader == DlssNrSkinMask::ReaderState::NeedsRestart
+                   ? "off (restart the game: \"Read skin from the model\" is on now but was off at start)"
+                   : "off (turn on \"Read skin from the model\" in the Skin mask card, press Save Settings and "
+                     "restart)";
     case Why::NoExport:
         return "off (nvngx.dll_dlssnr.dll is too old: copy the one from the same release)";
     case Why::ProxyBackend:
@@ -376,7 +436,7 @@ inline const char* WhyText(Why why, bool tapBoxOn = false)
     case Why::Port:
         return "off (the vendor-neutral port takes no control mask)";
     case Why::TooManyLooks:
-        return "off (more than 4 passes with different tone / structure)";
+        return "off (more than 4 passes with different tone / structure: pick one pass in Apply on)";
     case Why::GameMask:
         return "off (the game supplies its own control mask, which is never replaced)";
     case Why::PassFailed:

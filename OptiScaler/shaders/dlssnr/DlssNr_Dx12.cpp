@@ -4344,14 +4344,28 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         const unsigned chosen = DlssNrRegionLook::ResolvedPass(regionPassSetting, requestedPasses);
         DlssNrRegionLook::gStatusChosenPass = chosen;
         DlssNrRegionLook::gStatusPasses = requestedPasses;
-        DlssNrRegionLook::gStatusPassState =
-            (uint32_t) (chosen < 2                                ? DlssNrRegionLook::PassState::Ready
-                        : g_nr.passFeature[chosen - 1] != nullptr ? DlssNrRegionLook::PassState::Ready
-                        : g_nr.passCreateFailed[chosen - 1]       ? DlssNrRegionLook::PassState::BuildFailed
-                                                                  : DlssNrRegionLook::PassState::NotBuiltYet);
+        DlssNrRegionLook::PassBuild builds[DlssNrRegionLook::kMaxPasses];
+        for (unsigned int i = 1; i < requestedPasses && i < DlssNrRegionLook::kMaxPasses; ++i)
+        {
+            builds[i].built = g_nr.passFeature[i] != nullptr;
+            builds[i].failed = g_nr.passCreateFailed[i];
+        }
+        DlssNrRegionLook::PassFacts buildFacts;
+        buildFacts.chosen = chosen;
+        buildFacts.requested = requestedPasses;
+        buildFacts.passes = builds;
+        buildFacts.scratchFailed = g_nr.passScratchFailed;
+        buildFacts.clampFailed = g_nr.passClampScratchFailed;
+        buildFacts.clamp2Failed = g_nr.passClampScratch2Failed;
+        DlssNrRegionLook::gStatusPassState = (uint32_t) DlssNrRegionLook::PassStateOf(buildFacts);
+        RegionLookNoteValues(g_nr.regionPlan);
 
         DlssNrRegionLook::Facts regionFacts;
         regionFacts.mode = DlssNrRegionLook::ClampMode(cfg.DlssNrRegionLookMode.value_or_default());
+        // The failure latch is cleared by the look being switched off (untick and tick again is the retry), by Retry
+        // and by shutdown; never by itself, or a texture that cannot be made would be retried every frame
+        if (regionFacts.mode == DlssNrRegionLook::kModeOff)
+            g_nr.regionFailed = false;
         regionFacts.d3d12 = State::Instance().api != Vulkan;
         regionFacts.tapEnabled = ModelTap::Enabled();
         regionFacts.forwarderExport = g_nr.setControlMask != nullptr;
@@ -4367,18 +4381,6 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const unsigned int modelWidth = spatial ? EdgeCompression::Layout().modelW : workWidth;
     const unsigned int modelHeight = spatial ? EdgeCompression::Layout().modelH : workHeight;
 
-    // The look's textures and pipeline, made now, before any model is built at the cap. When they cannot be made the
-    // look is off from here on (the latch), so no model is built for it. Nothing is made while the look is off.
-    if (g_nr.regionActive &&
-        !RegionLookEnsureResources(this, device, modelWidth, modelHeight, g_nr.regionPlan.textureCount))
-    {
-        g_nr.regionFailed = true;
-        g_nr.regionActive = false;
-        regionWhy = DlssNrRegionLook::Why::PassFailed;
-    }
-    if (!g_nr.regionActive)
-        RegionLookRelease();
-    RegionLookNoteWhy(regionWhy);
     const DXGI_FORMAT modelFormat = spatial ? EdgeCompression::kFormat : colourFormat;
 
     // The Replace curves take the model's answer as the picture and never read the proxy, so the unpack's loss at the
@@ -4432,6 +4434,21 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             return;
         }
     }
+
+    // The look's textures and pipeline, made now, before any model is built at the cap and below the rebuild guard
+    // above, so a game that alternates sizes (NR stands down) does not park and make them again every call. When they
+    // cannot be made the look is off from here on (the latch), so no model is built for it. Nothing is made while the
+    // look is off. Nothing between the decision above and here reads regionActive.
+    if (g_nr.regionActive &&
+        !RegionLookEnsureResources(this, device, modelWidth, modelHeight, g_nr.regionPlan.textureCount))
+    {
+        g_nr.regionFailed = true;
+        g_nr.regionActive = false;
+        regionWhy = DlssNrRegionLook::Why::PassFailed;
+    }
+    if (!g_nr.regionActive)
+        RegionLookRelease();
+    RegionLookNoteWhy(regionWhy);
 
     ReleaseSurfacesIfFormatChanged(modelFormat, colourFormat);
 
@@ -6357,12 +6374,17 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
 
     // The per-region look's control textures, from the held skin mask (one frame behind, DlssNr_RegionLook.h), all
-    // written here, before the first evaluate. If they cannot be written the model is not run this frame: its passes
-    // that follow the regions are built at the cap and must not run without their texture. (Failing the frame is the
-    // smallest way out that leaves every resource state as the next call expects: no model work was recorded. The look
-    // is then off from the next call, which rebuilds the models with their ordinary values.)
+    // written here, before the first evaluate, and only those a following pass below this call's pass count uses (not
+    // yet built passes and the Tune run get none, and then nothing is written or refused). If they cannot be written the
+    // model is not run this frame: its passes that follow the regions are built at the cap and must not run without
+    // their texture. The frame is refused, not failed: regionRefused skips the passes and leaves the game's picture, but
+    // is NOT a model failure (g_nr.failed, compression and a secondary feature's own-failure guard are left alone). The
+    // look is then off from the next call, which rebuilds the models with their ordinary values.
     bool regionReady = false;
-    if (g_nr.regionActive && !reused && !cached)
+    bool regionRefused = false;
+    bool regionUsed[DlssNrRegionLook::kMaxTextures];
+    if (g_nr.regionActive && !reused && !cached &&
+        DlssNrRegionLook::UsedTextures(g_nr.regionPlan, effectivePasses, regionUsed) > 0)
     {
         RegionFrame region;
         region.pass = this;
@@ -6373,14 +6395,16 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         region.height = modelHeight;
         region.packed = spatial ? &EdgeCompression::Layout() : nullptr;
         region.plan = &g_nr.regionPlan;
+        region.effectivePasses = effectivePasses;
         regionReady = RegionLookPrepare(region);
         if (!regionReady)
         {
             g_nr.regionFailed = true;
-            LOG_WARN(
-                "DLSS-NR per-region look: a control texture could not be written; the model does not run this frame, "
-                "the look is off from the next call");
-            result = NVSDK_NGX_Result_Fail;
+            regionRefused = true;
+            LOG_WARN("DLSS-NR per-region look: a control texture could not be written; the model does not run this "
+                     "frame, the look is off from the next call (untick and tick \"Tone and structure per region\" to "
+                     "try again)");
+            result = NVSDK_NGX_Result_Fail; // only so the passes below are skipped, see regionRefused
         }
     }
 
@@ -6403,6 +6427,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             LOG_ERROR("DLSS-NR per-region look: pass {} is built at the cap but has no texture; the model does not run",
                       pass + 1);
             g_nr.regionFailed = true;
+            regionRefused = true;
             result = NVSDK_NGX_Result_Fail;
             break;
         }
@@ -7232,6 +7257,19 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 g_captureWriteAtFrame = g_frames + 8;
         }
     }
+    else if (regionRefused)
+    {
+        // The per-region look's texture could not be written: no model work was recorded, the game's picture stands.
+        // Not a model failure: NR, compression and a secondary feature keep running, the look is off from the next
+        // call. The history is broken by the missing frame.
+        g_nr.reset = true;
+        if (superiorGeneration)
+            superiorGeneration->reset = true;
+        // A refused frame is no refresh and no anchor: the edit cache starts its cadence over. Reuse detail kept nothing
+        // (AfterModel got succeeded = false) and the skin mask history is only advanced in the success branch.
+        if (cachePlan.runs)
+            EditCache::Forget();
+    }
     else if (spatialFailed)
     {
         // The unpack failed and has already turned compression off; this frame keeps the game's picture.
@@ -7596,6 +7634,7 @@ std::string DeferredDlssStatus() { return SynchronousDeferredDlssStatus(); }
 
 void RetryAfterFailure()
 {
+    g_nr.regionFailed = false;
     g_nr.failed = false;
     g_nr.reason = "";
     g_nr.reset = true;
@@ -8600,6 +8639,7 @@ void Shutdown()
     for (unsigned k = 0; k < Contexts::kOwnSlots; ++k)
         ParkSlot((int) (kContextSlot + k));
     g_contexts.Reset();
+    g_nr.regionFailed = false;
     g_contextRun = false;
     g_contextsAside.store(0, std::memory_order_relaxed);
     g_contextsOwn.store(0, std::memory_order_relaxed);

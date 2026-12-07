@@ -66,6 +66,73 @@ inline uint32_t AdvanceAge(uint32_t age, uint64_t lastMs, uint64_t nowMs)
 // "Faces only" runs before the model in a call, after the age moved: the mask of the call before has age 2
 constexpr uint32_t kMaxHeldAgeForStyle = kMaxHeldEvaluations + 1;
 inline bool StyleMaskUsable(uint32_t age) { return age >= 2 && age <= kMaxHeldAgeForStyle; }
+// The per-region look reads the mask before the model like "Faces only" does, but with the edit cache at its default
+// interval (4) the model runs one call in four, so the newest mask is age 5 at each model run: the look takes one call
+// more than "Faces only". Older than this the look keeps its flat Rest values.
+constexpr uint32_t kMaxHeldAgeForLook = kMaxHeldEvaluations + 2;
+inline bool LookMaskUsable(uint32_t age) { return age >= 2 && age <= kMaxHeldAgeForLook; }
+
+// What the per-region look really used for the skin mask in its latest call, for the menu and the log
+enum class LookMask : uint32_t
+{
+    NotRun = 0, // the look has not written a texture yet (or is off)
+    Used,       // the held mask of an earlier call
+    NoneYet,    // no held mask (the model has not made one yet, or the size changed)
+    TooOld,     // the held mask is older than kMaxHeldAgeForLook
+    ColourTest, // Mask source = Colour test: the look never reads the model's mask
+};
+inline LookMask LookMaskUse(uint32_t source, uint32_t age, bool textureAtRest)
+{
+    if (ClampSource(source) == kColour)
+        return LookMask::ColourTest;
+    if (age == 0)
+        return LookMask::NoneYet;
+    if (!LookMaskUsable(age))
+        return age > kMaxHeldAgeForLook ? LookMask::TooOld : LookMask::NoneYet;
+    return textureAtRest ? LookMask::Used : LookMask::NoneYet;
+}
+inline std::atomic<uint32_t> gStatusLookMask { (uint32_t) LookMask::NotRun };
+inline const char* LookMaskText(LookMask use)
+{
+    switch (use)
+    {
+    case LookMask::Used:
+        return "used";
+    case LookMask::NoneYet:
+        return "none yet (flat at the Rest values)";
+    case LookMask::TooOld:
+        return "too old (flat at the Rest values)";
+    case LookMask::ColourTest:
+        return "not read, Mask source is Colour test (flat at the Rest values)";
+    case LookMask::NotRun:
+        break;
+    }
+    return "not used yet";
+}
+
+// The reader behind the model's mask ([DlssNr] ModelSkinMask, the "Read skin from the model" box). Three facts decide
+// what the player has to do: the box now, the value it had at start (the reader is created only then) and whether the
+// reader runs (it also stops after a fault, whatever the box says).
+enum class ReaderState : uint32_t
+{
+    Running = 0,   // the reader runs
+    BoxOff,        // box off, was off at start: turn it on, save, restart
+    NeedsRestart,  // box on, but it was off at start
+    GaveUp,        // started on and stopped after a fault: restart the game to try again (also with the box unticked)
+};
+inline ReaderState ReaderStateOf(bool boxOn, bool startedOn, bool running)
+{
+    if (running)
+        return ReaderState::Running;
+    if (startedOn)
+        return ReaderState::GaveUp;
+    return boxOn ? ReaderState::NeedsRestart : ReaderState::BoxOff;
+}
+inline const char* ReaderGaveUpText()
+{
+    return "the model reader stopped after a fault (see the log); restart the game to try again";
+}
+inline std::atomic<uint32_t> gStatusReader { (uint32_t) ReaderState::BoxOff };
 
 inline float SmoothStep(float a, float b, float x)
 {
@@ -198,8 +265,7 @@ inline Decision Decide(const Facts& f)
     return d;
 }
 
-// tapBoxOn: the menu's "Read skin from the model" box is already on, so the player only has to restart
-inline const char* WhyText(Why why, bool tapBoxOn = false)
+inline const char* WhyText(Why why, ReaderState reader = ReaderState::BoxOff)
 {
     switch (why)
     {
@@ -208,11 +274,14 @@ inline const char* WhyText(Why why, bool tapBoxOn = false)
     case Why::ChosenColour:
         return "colour (chosen)";
     case Why::TapOff:
-        return tapBoxOn ? "colour (restart the game: \"Read skin from the model\" is on now but was off at start)"
-                        : "colour (the model mask is off: turn on \"Read skin from the model\" in the Skin mask card, "
-                          "save and restart)";
+        if (reader == ReaderState::GaveUp)
+            return "colour (the model reader stopped after a fault (see the log); restart the game to try again)";
+        return reader == ReaderState::NeedsRestart
+                   ? "colour (restart the game: \"Read skin from the model\" is on now but was off at start)"
+                   : "colour (the model mask is off: turn on \"Read skin from the model\" in the Skin mask card, "
+                     "press Save Settings and restart)";
     case Why::NoReading:
-        return "colour (the model reader is on but has no reading for this model yet: the reader line below says why)";
+        return "colour (the model reader is on but has no reading for this model yet; the log says why)";
     case Why::UnsupportedApi:
         return "colour (the model mask is Direct3D 12 only)";
     case Why::RouteSkipped:

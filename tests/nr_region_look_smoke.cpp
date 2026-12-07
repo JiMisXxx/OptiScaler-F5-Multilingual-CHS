@@ -309,9 +309,95 @@ int main()
                std::string(WhyText(Why::TapOff)).find("turn on") != std::string::npos &&
                std::string(WhyText(Why::TapOff)).find("ModelSkinMask") == std::string::npos,
            "tap-off text names the box");
-    expect(std::string(WhyText(Why::TapOff, true)).find("restart") != std::string::npos &&
-               std::string(WhyText(Why::TapOff, true)).find("turn on") == std::string::npos,
+    using DlssNrSkinMask::ReaderState;
+    expect(std::string(WhyText(Why::TapOff, ReaderState::NeedsRestart)).find("restart") != std::string::npos &&
+               std::string(WhyText(Why::TapOff, ReaderState::NeedsRestart)).find("turn on") == std::string::npos,
            "tap-off text with the box on says restart only");
+    expect(std::string(WhyText(Why::TapOff)).find("Save Settings") != std::string::npos, "tap-off text names the button");
+    expect(std::string(WhyText(Why::TapOff, ReaderState::GaveUp)).find("stopped after a fault") != std::string::npos &&
+               std::string(WhyText(Why::TapOff, ReaderState::GaveUp)).find("turn on") == std::string::npos,
+           "a reader that gave up says so, not 'turn on'");
+    expect(std::string(WhyText(Why::TooManyLooks)).find("pick one pass in Apply on") != std::string::npos,
+           "too-many-looks text says what to do");
+    expect(std::string(WhyText(Why::None)).find("pass(es) that follow") != std::string::npos,
+           "the running text says the Skin structure control is off on the passes that follow");
+
+    // R6: the pass state, as one pure function
+    {
+        PassBuild b[6];
+        PassFacts f;
+        f.requested = 4;
+        f.passes = b;
+        f.chosen = 3;
+        expect(PassStateOf(f) == PassState::Ready, "state: all built");
+        b[1].built = false;
+        expect(PassStateOf(f) == PassState::NotBuiltYet, "state: an earlier pass is not built yet");
+        b[1].failed = true;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: an earlier pass failed");
+        b[1] = PassBuild {};
+        b[3].built = false;
+        b[3].failed = true;
+        expect(PassStateOf(f) == PassState::Ready, "state: a failed pass AFTER the chosen one does not count");
+        f.chosen = 0;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: with Every pass a failed later pass is reported");
+        b[3] = PassBuild {};
+        b[2].built = false;
+        f.chosen = 0;
+        expect(PassStateOf(f) == PassState::NotBuiltYet, "state: with Every pass a pass not built yet is reported");
+        b[2] = PassBuild {};
+        f.chosen = 1;
+        f.scratchFailed = true;
+        expect(PassStateOf(f) == PassState::Ready, "state: pass 1 needs no scratch");
+        f.chosen = 2;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: passScratch missing for pass 2");
+        f.scratchFailed = false;
+        f.clampFailed = true;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: passClampScratch missing for pass 2");
+        f.clampFailed = false;
+        f.clamp2Failed = true;
+        expect(PassStateOf(f) == PassState::Ready, "state: passClampScratch2 is for the third pass on");
+        f.chosen = 3;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: passClampScratch2 missing for pass 3");
+        f.requested = 2;
+        f.chosen = 2;
+        expect(PassStateOf(f) == PassState::Ready, "state: two passes never use passClampScratch2");
+        f.passes = nullptr;
+        f.chosen = 0;
+        f.requested = 4;
+        f.clamp2Failed = false;
+        expect(PassStateOf(f) == PassState::Ready, "state: no list reads as all built");
+    }
+
+    // R7: only the textures a following pass below the call's pass count uses are written
+    {
+        LocalValues lv[4] = { { 1.0f, 1.0f }, { 0.0f, 0.5f }, { 0.0f, 0.5f }, { 0.0f, 0.25f } };
+        const Plan p = MakePlan(kPassEvery, 4, lv, Multipliers {});
+        bool used[kMaxTextures];
+        expect(UsedTextures(p, 1, used) == 1 && used[0] && !used[1], "used: the Tune run (1 pass) needs pass 1's texture");
+        expect(UsedTextures(p, 3, used) == 2 && used[0] && used[1] && !used[2], "used: three running passes, two looks");
+        expect(UsedTextures(p, 4, used) == 3, "used: four running passes, three looks");
+        const Plan only3 = MakePlan(3, 4, lv, Multipliers {});
+        expect(UsedTextures(only3, 1, used) == 0 && !used[0], "used: chosen pass 3 is not running in a 1-pass call");
+        expect(UsedTextures(only3, 2, used) == 0, "used: nor in a 2-pass call (not built yet)");
+        expect(UsedTextures(only3, 3, used) == 1 && used[0], "used: it is in a 3-pass call");
+        expect(UsedTextures(Plan {}, 4, used) == 0, "used: an empty plan");
+    }
+
+    // R4: the look's own age limit and what it reports
+    {
+        using namespace DlssNrSkinMask;
+        expect(!LookMaskUsable(0) && !LookMaskUsable(1), "look mask: none, or this very call's, is not used");
+        expect(LookMaskUsable(2) && LookMaskUsable(5), "look mask: age 5 (edit cache interval 4 at a model run) is used");
+        expect(!LookMaskUsable(6), "look mask: age 6 is too old");
+        expect(StyleMaskUsable(4) && !StyleMaskUsable(5), "Faces only keeps its limit of 4");
+        expect(LookMaskUse(kAuto, 5, true) == LookMask::Used, "look mask: used at age 5");
+        expect(LookMaskUse(kAuto, 6, true) == LookMask::TooOld, "look mask: too old at 6");
+        expect(LookMaskUse(kAuto, 0, false) == LookMask::NoneYet, "look mask: none yet");
+        expect(LookMaskUse(kAuto, 3, false) == LookMask::NoneYet, "look mask: not at rest reads as none");
+        expect(LookMaskUse(kColour, 3, true) == LookMask::ColourTest, "look mask: Colour test is named");
+        expect(std::string(LookMaskText(LookMask::ColourTest)).find("Colour test") != std::string::npos,
+               "look mask text names Colour test");
+    }
 
     if (fails == 0)
         std::printf("nr_region_look_smoke: all checks passed\n");

@@ -166,8 +166,10 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // (t0 the token scores as a buffer, t1 picture, t2 motion, t3 old mask, t4 token guide, u0 mask, u1 guide, b0) and
     // a small ring of descriptor heaps, so the shared table is not involved. _skinMaskSrv is the mask the NEXT
     // DispatchPass binds at t6 (SetSkinMask), then it is forgotten.
-    // Raised from 48 for the per-region look: up to kMaxTextures control texture dispatches a call, so three views with
-    // four calls in flight need 96.
+    // Raised from 48 for the per-region look. The worst case a call is about 8 slots (kMaxTextures = 4 control texture
+    // dispatches plus the skin mask's own passes). A game can show up to kMaxViews = 8 views (kSlots = 9 with the
+    // context slot), each with its own call a frame, so a worst-case frame can need 64 (72) slots and 96 holds one such
+    // frame, not two. The usual look needs one or two slots a call. Not raised further.
     static constexpr uint32_t kSkinHeapCount = 96;
     ID3D12RootSignature* _skinRootSignature = nullptr;
     ID3D12PipelineState* _skinTokensPipeline = nullptr;

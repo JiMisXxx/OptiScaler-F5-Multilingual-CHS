@@ -5362,6 +5362,14 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
     ImGui::PopItemWidth();
 }
 
+// What the player has to do about the model's skin mask reader, from what it is now (never stale: the renderer's
+// status only moves while Neural Rendering runs)
+static DlssNrSkinMask::ReaderState SkinReaderNow(Config* config)
+{
+    return DlssNrSkinMask::ReaderStateOf(config->DlssNrModelSkinMask.value_or_default(), ModelTap::StartedOn(),
+                                         ModelTap::Enabled());
+}
+
 // Model passes and Colour.
 // Said under the Skin structure controls while the per-region look really runs: the model's second mode ignores them
 static void NoteSkinStructureUnused()
@@ -5584,12 +5592,12 @@ static void RenderPassesPage(Config* config, float menuResScale)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
                                vulkanApi
                                    ? "Direct3D 12 only"
-                                   : DlssNrSkinMask::WhyText(why, config->DlssNrModelSkinMask.value_or_default()));
+                                   : DlssNrSkinMask::WhyText(why, SkinReaderNow(config)));
         else if (vulkanApi)
             ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
         else if (seen)
             ImGui::TextDisabled("Mask in use: %s",
-                                DlssNrSkinMask::WhyText(why, config->DlssNrModelSkinMask.value_or_default()));
+                                DlssNrSkinMask::WhyText(why, SkinReaderNow(config)));
         else
             ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
         ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
@@ -5772,7 +5780,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         else if (on && !unavailable)
             ImGui::TextDisabled("%s: waiting for the look to run", modelGets);
         ImGui::TextDisabled("Per-region look: %s",
-                            DlssNrRegionLook::WhyText(regionWhy, config->DlssNrModelSkinMask.value_or_default()));
+                            DlssNrRegionLook::WhyText(regionWhy, SkinReaderNow(config)));
     }
 
     if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
@@ -5865,7 +5873,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
                         ImGui::TextColored(
                             kWarnAmber, "Skin softening: %s (the mask now: %s)", DlssNrSkinScatter::WhyText(why),
                             DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load(),
-                                                    config->DlssNrModelSkinMask.value_or_default()));
+                                                    SkinReaderNow(config)));
                     else if (why != DlssNrSkinScatter::Why::On)
                         ImGui::TextColored(kWarnAmber, "Skin softening: %s", DlssNrSkinScatter::WhyText(why));
                     else
