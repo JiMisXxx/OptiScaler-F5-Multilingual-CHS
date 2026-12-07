@@ -395,6 +395,24 @@ inline FgBlock BlockedByFrameGeneration(bool optiFgActive, bool f5lowOutput, boo
     return optiFgActive && !f5lowOutput ? FgBlock::OptiFg : FgBlock::None;
 }
 
+// On the Vulkan frame generation bridge ("Bridge, game's upscaler") NR runs on the finished picture before the bridge
+// copies it to frame generation's D3D12 swapchain, so every frame generation output there takes NR's picture: only the
+// game's own DLSS-G still blocks it.
+inline FgBlock BlockedOnPresent(bool bridged, bool optiFgActive, bool f5lowOutput, bool gameDlssgGenerates)
+{
+    return BlockedByFrameGeneration(optiFgActive && !bridged, f5lowOutput, gameDlssgGenerates);
+}
+
+// On the bridge the pass is shared by NR at the game's upscaler call (on the upscaler's D3D12 queue) and Finished
+// Picture (on the bridge's queue), which are not ordered on the GPU. After "NR Pass at" changes, the new placement
+// waits until the other has not run for kPlacementSettleMs, by when its last list is long done: no GPU wait.
+constexpr double kPlacementSettleMs = 500.0;
+
+inline bool OtherPlacementSettling(double nowMs, double otherRanMs)
+{
+    return otherRanMs > 0.0 && nowMs - otherRanMs < kPlacementSettleMs;
+}
+
 inline const char* FgBlockText(FgBlock block)
 {
     switch (block)

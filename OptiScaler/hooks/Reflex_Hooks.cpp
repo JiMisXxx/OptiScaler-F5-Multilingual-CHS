@@ -25,9 +25,10 @@ static inline std::atomic<uint64_t> _lastFrameId[20] = {};
 // #define LOG_REFLEX_CALLS
 
 // DLSS frame generation's Streamline is calling Reflex from inside the game's Sleep / marker it took (preSleep,
-// preMarker): its nested call goes to the nvapi
-static bool s_streamlineSleeping = false;
-static bool s_streamlineMarking[20] = {};
+// preMarker): its nested call goes to the nvapi. Per thread: the nested call comes on the thread that made the outer
+// one, and another thread's Sleep or marker meanwhile is not the nested one (a shared flag skipped it)
+static thread_local bool s_streamlineSleeping = false;
+static thread_local bool s_streamlineMarking[20] = {};
 
 std::optional<TimingEntry> ReflexHooks::timingData[TimingType::TimingTypeCOUNT] {};
 
@@ -1014,8 +1015,10 @@ void ReflexHooks::streamlineCap(uint32_t intervalUs)
 
     LOG_INFO("Frame cap in the Streamline Reflex of the DLSS frame generation output: {} us", intervalUs);
 
+    // Without OptiScaler's cap the interval its Streamline asked for applies again (0 wrote no cap over it)
     NV_SET_SLEEP_MODE_PARAMS temp = _lastSleepParams;
-    temp.minimumIntervalUs = intervalUs;
+    if (intervalUs != 0)
+        temp.minimumIntervalUs = intervalUs;
     temp = ForOutput(temp); // unchanged unless the Framerate page's Input is Off
     o_NvAPI_D3D_SetSleepMode(_lastSleepDev, &temp);
 }

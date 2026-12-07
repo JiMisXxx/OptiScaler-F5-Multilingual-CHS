@@ -813,8 +813,11 @@ void InitNGXParameters(NVSDK_NGX_Parameter* InParams, API api)
         InParams->Set(NVSDK_NGX_Parameter_FrameInterpolation_FeatureInitResult, 1);
 
         // Streamline handle the max interpolated frame count
-        int countMax =
-            State::Instance().activeFgNvngx != FGNvngxReplacement::None ? Nvngx_FG::getMaxFakeFramesCount() : 1;
+        // An nvngx provider's own max; on Vulkan Streamline also sizes its swapchain with it
+        // (Nvngx_FG::streamlineMaxFakeFramesCount)
+        int countMax = State::Instance().activeFgNvngx != FGNvngxReplacement::None
+                           ? Nvngx_FG::streamlineMaxFakeFramesCount(api)
+                           : 1;
         InParams->Set("DLSSG.MultiFrameCountMax", countMax);
 
         if (State::Instance().NVNGX_Engine == NVSDK_NGX_ENGINE_TYPE_UNREAL ||

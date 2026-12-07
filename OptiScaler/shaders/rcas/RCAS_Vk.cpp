@@ -3,7 +3,9 @@
 #include "precompile/RCAS_Shader_Vk.h"
 #include "precompile/da_das_sharpen_Shader_Vk.h"
 #include "precompile/da_rcas_sharpen_Shader_Vk.h"
+#include "precompile/baba_neural_sharpen_Shader_Vk.h"
 #include <Config.h>
+#include <misc/DeferredRelease.h>
 
 RCAS_Vk::RCAS_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice)
     : Shader_Vk(InName, InDevice, InPhysicalDevice)
@@ -68,10 +70,15 @@ RCAS_Vk::RCAS_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysi
     // Reuse base class definition to safely allocate descriptor sets
     Shader_Vk::CreateDescriptorSets(_descriptorSetLayoutDA, _descriptorPoolDA, _descriptorSetsDA);
 
-    Shader_Vk::CreateBufferResource(_device, _physicalDevice, &_constantBufferDA, &_constantBufferMemoryDA,
-                                    sizeof(InternalConstantsDA), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    vkMapMemory(_device, _constantBufferMemoryDA, 0, sizeof(InternalConstantsDA), 0, &_mappedConstantBufferDA);
+    _constantStrideDA = UniformStride(_physicalDevice, sizeof(InternalConstantsDA));
+    const auto bufferSizeDA = _constantStrideDA * _maxFramesInFlight;
+
+    if (Shader_Vk::CreateBufferResource(_device, _physicalDevice, &_constantBufferDA, &_constantBufferMemoryDA,
+                                        bufferSizeDA, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+    {
+        vkMapMemory(_device, _constantBufferMemoryDA, 0, bufferSizeDA, 0, &_mappedConstantBufferDA);
+    }
 
     // 3. Compile Pipelines
     std::vector<char> shaderCode(rcas_spv, rcas_spv + sizeof(rcas_spv));
@@ -98,35 +105,54 @@ RCAS_Vk::RCAS_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysi
         return;
     }
 
+    // Same bindings and constant buffer as RCAS. Not fatal: Neural (BaBa) falls back to RCAS without it
+    std::vector<char> shaderCodeBaba(baba_neural_sharpen_spv,
+                                     baba_neural_sharpen_spv + sizeof(baba_neural_sharpen_spv));
+    if (!CreateComputePipeline(_device, _pipelineLayout, &_pipelineBaba, shaderCodeBaba))
+    {
+        LOG_ERROR("Failed to create pipeline for Neural (BaBa), RCAS will be used instead");
+        _pipelineBaba = VK_NULL_HANDLE;
+    }
+
     _init = true;
 }
 
 RCAS_Vk::~RCAS_Vk()
 {
-    if (_pipelineDA != VK_NULL_HANDLE)
-        vkDestroyPipeline(_device, _pipelineDA, nullptr);
-    if (_pipelineDASDA != VK_NULL_HANDLE)
-        vkDestroyPipeline(_device, _pipelineDASDA, nullptr);
-    if (_descriptorPoolDA != VK_NULL_HANDLE)
-        vkDestroyDescriptorPool(_device, _descriptorPoolDA, nullptr);
-    if (_descriptorSetLayoutDA != VK_NULL_HANDLE)
-        vkDestroyDescriptorSetLayout(_device, _descriptorSetLayoutDA, nullptr);
-    if (_pipelineLayoutDA != VK_NULL_HANDLE)
-        vkDestroyPipelineLayout(_device, _pipelineLayoutDA, nullptr);
-    if (_constantBufferDA != VK_NULL_HANDLE)
-        vkDestroyBuffer(_device, _constantBufferDA, nullptr);
-    if (_constantBufferMemoryDA != VK_NULL_HANDLE)
-        vkFreeMemory(_device, _constantBufferMemoryDA, nullptr);
+    // Command buffers in flight can still reference these, like the base ones
+    DeferredRelease::Enqueue(
+        [device = _device, pipelineDA = _pipelineDA, pipelineDASDA = _pipelineDASDA,
+         descriptorPoolDA = _descriptorPoolDA, descriptorSetLayoutDA = _descriptorSetLayoutDA,
+         pipelineLayoutDA = _pipelineLayoutDA, constantBufferDA = _constantBufferDA,
+         constantBufferMemoryDA = _constantBufferMemoryDA, pipelineBaba = _pipelineBaba]()
+        {
+            if (pipelineDA != VK_NULL_HANDLE)
+                vkDestroyPipeline(device, pipelineDA, nullptr);
+            if (pipelineDASDA != VK_NULL_HANDLE)
+                vkDestroyPipeline(device, pipelineDASDA, nullptr);
+            if (pipelineBaba != VK_NULL_HANDLE)
+                vkDestroyPipeline(device, pipelineBaba, nullptr);
+            if (descriptorPoolDA != VK_NULL_HANDLE)
+                vkDestroyDescriptorPool(device, descriptorPoolDA, nullptr);
+            if (descriptorSetLayoutDA != VK_NULL_HANDLE)
+                vkDestroyDescriptorSetLayout(device, descriptorSetLayoutDA, nullptr);
+            if (pipelineLayoutDA != VK_NULL_HANDLE)
+                vkDestroyPipelineLayout(device, pipelineLayoutDA, nullptr);
+            if (constantBufferDA != VK_NULL_HANDLE)
+                vkDestroyBuffer(device, constantBufferDA, nullptr);
+            if (constantBufferMemoryDA != VK_NULL_HANDLE)
+                vkFreeMemory(device, constantBufferMemoryDA, nullptr);
+        },
+        (uint64_t) _device);
 }
 
-void RCAS_Vk::UpdateDescriptorSet(VkCommandBuffer cmdList, int setIndex, VkImageView inputView, VkImageView motionView,
-                                  VkImageView outputView)
+void RCAS_Vk::UpdateDescriptorSet(VkDescriptorBufferInfo bufferInfo, int setIndex, VkImageView inputView,
+                                  VkImageView motionView, VkImageView outputView)
 {
     if (motionView == VK_NULL_HANDLE)
         motionView = inputView;
 
     VkDescriptorSet descriptorSet = _descriptorSets[setIndex];
-    VkDescriptorBufferInfo bufferInfo { _constantBuffer, 0, sizeof(InternalConstants) };
     VkDescriptorImageInfo sourceInfo { _textureSampler, inputView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo motionInfo { _textureSampler, motionView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo destInfo { VK_NULL_HANDLE, outputView, VK_IMAGE_LAYOUT_GENERAL };
@@ -145,13 +171,13 @@ void RCAS_Vk::UpdateDescriptorSet(VkCommandBuffer cmdList, int setIndex, VkImage
     vkUpdateDescriptorSets(_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
-void RCAS_Vk::UpdateDescriptorSetDA(VkDescriptorSet descriptorSet, VkBuffer constantBuffer, VkImageView inputView,
-                                    VkImageView motionView, VkImageView depthView, VkImageView outputView)
+void RCAS_Vk::UpdateDescriptorSetDA(VkDescriptorSet descriptorSet, VkDescriptorBufferInfo bufferInfo,
+                                    VkImageView inputView, VkImageView motionView, VkImageView depthView,
+                                    VkImageView outputView)
 {
     if (motionView == VK_NULL_HANDLE)
         motionView = inputView;
 
-    VkDescriptorBufferInfo bufferInfo { constantBuffer, 0, sizeof(InternalConstantsDA) };
     VkDescriptorImageInfo sourceInfo { _textureSampler, inputView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo motionInfo { _textureSampler, motionView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo depthInfo { _textureSampler, depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -182,12 +208,9 @@ bool RCAS_Vk::DispatchRCAS(VkCommandBuffer InCmdList, RcasConstants InConstants,
     constants.MotionHeight = InMotionVectorsInfo.Height;
     FillMotionConstants(constants, InConstants);
 
-    if (_mappedConstantBuffer)
-        memcpy(_mappedConstantBuffer, &constants, sizeof(InternalConstants));
-
     _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
-    UpdateDescriptorSet(InCmdList, _currentSetIndex, InResourceInfo.ImageView, InMotionVectorsInfo.ImageView,
-                        OutResourceInfo.ImageView);
+    UpdateDescriptorSet(WriteConstants(&constants, sizeof(InternalConstants)), _currentSetIndex,
+                        InResourceInfo.ImageView, InMotionVectorsInfo.ImageView, OutResourceInfo.ImageView);
 
     vkCmdBindPipeline(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline);
     vkCmdBindDescriptorSets(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1,
@@ -196,6 +219,35 @@ bool RCAS_Vk::DispatchRCAS(VkCommandBuffer InCmdList, RcasConstants InConstants,
     uint32_t groupX = (constants.OutputWidth + 15) / 16;
     uint32_t groupY = (constants.OutputHeight + 15) / 16;
     vkCmdDispatch(InCmdList, groupX, groupY, 1);
+    return true;
+}
+
+bool RCAS_Vk::DispatchBaba(VkCommandBuffer InCmdList, RcasConstants InConstants, const VkImageInfo& InResourceInfo,
+                           const VkImageInfo& InMotionVectorsInfo, const VkImageInfo& OutResourceInfo)
+{
+    if (_pipelineBaba == VK_NULL_HANDLE)
+        return false;
+
+    InternalConstantsBaba constants {};
+    constants.OutputWidth = OutResourceInfo.Width;
+    constants.OutputHeight = OutResourceInfo.Height;
+    constants.MotionWidth = InMotionVectorsInfo.Width;
+    constants.MotionHeight = InMotionVectorsInfo.Height;
+    FillMotionConstants(constants, InConstants);
+
+    // RCAS's constant buffer and descriptor sets (one strided slice per set)
+    static_assert(sizeof(InternalConstantsBaba) <= sizeof(InternalConstants));
+
+    _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
+    UpdateDescriptorSet(WriteConstants(&constants, sizeof(InternalConstantsBaba)), _currentSetIndex,
+                        InResourceInfo.ImageView, InMotionVectorsInfo.ImageView, OutResourceInfo.ImageView);
+
+    vkCmdBindPipeline(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineBaba);
+    vkCmdBindDescriptorSets(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1,
+                            &_descriptorSets[_currentSetIndex], 0, nullptr);
+
+    // 16x16 groups: the shader shares the neighbourhood's luma inside a group
+    vkCmdDispatch(InCmdList, (constants.OutputWidth + 15) / 16, (constants.OutputHeight + 15) / 16, 1);
     return true;
 }
 
@@ -216,11 +268,15 @@ bool RCAS_Vk::DispatchDepthAdaptive(VkCommandBuffer InCmdList, RcasConstants InC
     constants.DepthHeight = InDepthInfo->Height;
     FillMotionConstants(constants, InConstants);
 
-    if (_mappedConstantBufferDA)
-        memcpy(_mappedConstantBufferDA, &constants, sizeof(InternalConstantsDA));
-
     _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
-    UpdateDescriptorSetDA(_descriptorSetsDA[_currentSetIndex], _constantBufferDA, InResourceInfo.ImageView,
+
+    const VkDescriptorBufferInfo bufferInfo { _constantBufferDA, _constantStrideDA * _currentSetIndex,
+                                              sizeof(InternalConstantsDA) };
+
+    if (_mappedConstantBufferDA)
+        memcpy((uint8_t*) _mappedConstantBufferDA + bufferInfo.offset, &constants, sizeof(InternalConstantsDA));
+
+    UpdateDescriptorSetDA(_descriptorSetsDA[_currentSetIndex], bufferInfo, InResourceInfo.ImageView,
                           InMotionVectorsInfo.ImageView, InDepthInfo->ImageView, OutResourceInfo.ImageView);
 
     vkCmdBindPipeline(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, targetPipeline);
@@ -247,7 +303,24 @@ bool RCAS_Vk::Dispatch(VkDevice InDevice, VkCommandBuffer InCmdList, RcasConstan
     if (InDepthInfo == nullptr &&
         (sharpnessShader == SharpenShader::LocalContrastDepthAware || sharpnessShader == SharpenShader::DepthAware))
         sharpnessShader = SharpenShader::RCAS;
-    if (sharpnessShader == SharpenShader::LocalContrastDepthAware)
+
+    // Neural (BaBa) uses RCAS when its pipeline could not be made
+    if (sharpnessShader == SharpenShader::BabaNeural && _pipelineBaba == VK_NULL_HANDLE)
+    {
+        if (!_babaFallbackLogged)
+        {
+            LOG_WARN("[{0}] Neural (BaBa) sharpening is not available, using RCAS", _name);
+            _babaFallbackLogged = true;
+        }
+
+        sharpnessShader = SharpenShader::RCAS;
+    }
+
+    if (sharpnessShader == SharpenShader::BabaNeural)
+    {
+        return DispatchBaba(InCmdList, InConstants, InResourceInfo, InMotionVectorsInfo, OutResourceInfo);
+    }
+    else if (sharpnessShader == SharpenShader::LocalContrastDepthAware)
     {
         return DispatchDepthAdaptive(InCmdList, InConstants, InResourceInfo, InMotionVectorsInfo, OutResourceInfo,
                                      InDepthInfo, true);

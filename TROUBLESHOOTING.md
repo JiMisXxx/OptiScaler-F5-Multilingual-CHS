@@ -111,7 +111,7 @@ isn't listed there is on its default. If the player also uploads `OptiScaler.ini
   generation `[FrameGen] FGInput = upscaler` plus an `FGOutput`. Choosing the mode on the Optical F5Low page sets these.
 - In a **Vulkan** game, frame generation works only in this mode (or in the Vulkan route "Bridge, game's upscaler" above): the same "neither ... is on"
   line appears when it is missing.
-- `FinishedPicture = true` is for DirectX 12 games only. In a Vulkan game it keeps DLSS-NR from starting (the menu shows
+- In a Vulkan game without its own DLSS, `FinishedPicture = true` keeps DLSS-NR from starting (the menu shows
   "Waiting for a finished picture.").
 - A copied `NativeFrameGenerationOnly = true` does nothing useful in a game without an upscaler: it is for Vulkan games
   that call their own.
@@ -121,11 +121,10 @@ isn't listed there is on its default. If the player also uploads `OptiScaler.ini
 - Frame generation needs `[DlssNr] NativeDxvkVulkan = true`. The DirectX 11 frame generation bridge cannot work on dxvk.
 
 **Settings that only work on one API (harmless elsewhere, but a sign of a copied ini)**
-- DirectX 12 only: `FinishedPicture`, `NativeDepthOverlay`, `NativeDebugView` (the menu's depth and motion previews),
+- DirectX 12 only: `NativeDepthOverlay`, `NativeDebugView` (the menu's depth and motion previews),
   `NativeDepthResolveInList`, `EditCache`.
 - Vulkan only: `NativeDepthVkCopyUsage`, `NativeFrameGenerationOnly`.
 - dxvk only: `NativeDxvkVulkan`, `NativeLowLatencyDxvkGameThread`.
-- `VitEvery` / `VitEveryPlain` ("Reuse bottleneck") are ignored in Vulkan games: it is always computed there.
 
 ---
 
@@ -150,6 +149,11 @@ isn't listed there is on its default. If the player also uploads `OptiScaler.ini
 - Cause found for that case: the NVIDIA driver refused the program's device when OptiScaler added one of NVIDIA's
   extensions (`VK_NVX_binary_import`). The program starts without OptiScaler.
 - Fix: none in v0.1.32. A fixed build is in progress. Send the developers the log and the program's name.
+
+### Kingdom Come: Deliverance II closes a few seconds after start
+- No log sign in `OptiScaler.log`. Windows or the crash report names `GameInput.dll`.
+- Should be fixed in v0.1.41 (not yet confirmed by a player): update. A crash later in the game, after a freeze, is a different problem and not solved yet: send
+  the developers the log.
 
 ### Assassin's Creed (Odyssey, Unity, Syndicate) shows a D3D11CreateDevice error at start
 - Fixed for these games by a built-in quirk. For any other game with this error: `[Hooks] D3D11FeatureLevelElevation = false`.
@@ -209,6 +213,14 @@ isn't listed there is on its default. If the player also uploads `OptiScaler.ini
   the game's exposure swings wildly during fades.
 - Fix: in the DLSS-NR menu set the white point source to Automatic exposure and set Adapt brighter / Adapt darker to about
   0.5-1.0 seconds. Or keep Game exposure and accept the pumping on fades.
+
+### The game freezes and closes ("device hung") with Finished Picture (seen in Final Fantasy VII Rebirth)
+- Seen on an 8 GB card within a minute of opening the menu or map, on v0.1.40.
+- Fixed in v0.1.41: update. The white point line in the menu then says "off with Finished Picture".
+
+### Finished Picture flickers or is skipped with the game's own DLSS Frame Generation and an FG Nvngx replacement — Not solved yet
+- Seen in Forza Horizon 6 with `FGInput = nvngxfg` and a replacement (FFX, or the MFGUnlocker plugin).
+- Workaround: set the FG Nvngx replacement to none, or turn the game's frame generation off and use OptiScaler's own.
 
 ### DLSS-NR seems to do nothing on an SDR game
 - Applies to builds before v0.1.30 with `[DlssNr] ColourEncoding = 1` (forced Linear HDR) on a normal SDR game. Set
@@ -277,6 +289,12 @@ The port is a separate optional download (`Optional-Vendor-Neutral-DLSS5-Forward
   says "building its frame generator in the background" meanwhile; it should clear within about a second. If it stays,
   the status hover text and f5low.log say why. Old `f5low_cache` folders from earlier versions are removed by f5low
   itself. `f5low.log` goes to `%LOCALAPPDATA%\f5low` when the plugins folder is not writable.
+
+### Crash about a second after start or a resolution change with ReShade and frame generation
+- Applies when OptiScaler loads ReShade (`[Plugins] LoadReShade = true`) on v0.1.40. The log just stops.
+- Fixed in v0.1.41: update.
+- Special K that loads ReShade by itself, together with frame generation, can still freeze the game: keep
+  `ReShade64.dll` out of the folder with `SpecialK64.dll`.
 
 ### "Slow motion", or the frame rate far below the cap with XeFG 3x or 4x
 - Expected: the frame cap counts all shown frames, real and generated. A cap of 120 at 4x means 30 rendered frames per
@@ -348,8 +366,9 @@ and frame generation work in those games. Its modes are on the Optical F5Low pag
 - Expected while Compress screen edges is on: the two exclude each other. The line under the Reuse checkbox says why.
 
 ### DLSS-NR never starts in a Vulkan game, the menu says "Waiting for a finished picture."
-- Cause: `[DlssNr] FinishedPicture = true` needs a DirectX 12 swapchain, which a Vulkan game doesn't have. Set
-  `FinishedPicture = false` (the Optical F5Low "NR + frame generation" mode does this for you).
+- Cause: in a Vulkan game `[DlssNr] FinishedPicture = true` needs the game's own DLSS to be running (not FSR or XeSS).
+  Turn DLSS on in the game, or set `FinishedPicture = false` (the Optical F5Low "NR + frame generation" mode does this
+  for you).
 
 ---
 

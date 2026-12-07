@@ -42,7 +42,7 @@ bool VelocityConvert_Vk::Dispatch(VkCommandBuffer InCmdList, VkImageView InResou
         return false;
 
     if (!CreateImageResource(InExtent.width, InExtent.height, VK_FORMAT_R16G16_SFLOAT,
-                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
     {
         LOG_ERROR("[{0}] Failed to create intermediate image!", _name);
         return false;

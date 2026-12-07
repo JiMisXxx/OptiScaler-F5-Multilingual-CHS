@@ -7,7 +7,7 @@ A game mod that uses NVIDIA AI to change lighting, detail and colour. You can ad
 
 This is an experimental community version of OptiScaler. Results and game support vary.
 
-**[Download the latest version](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest)** · [Setup guide](INSTALL-DLSSNR.md) · [What's new](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases) · [Discord](https://discord.gg/xzkNNwxbZu)
+**[Download the latest version](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest)** · [Setup guide](INSTALL-DLSSNR.md) · [What's new](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases) · [Nightly test build](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/tag/nightly) · [Discord](https://discord.gg/xzkNNwxbZu)
 
 ## What you can change
 

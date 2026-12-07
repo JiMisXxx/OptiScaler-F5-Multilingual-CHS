@@ -159,6 +159,8 @@ bool Config::Reload(std::filesystem::path iniPath)
                     FGOutput.set_from_config(FGOutput::DLSSG);
                 else if (lstrcmpiA(FGOutputString.value().c_str(), "f5low") == 0)
                     FGOutput.set_from_config(FGOutput::F5Low);
+                else if (lstrcmpiA(FGOutputString.value().c_str(), "flipmeter") == 0)
+                    FGOutput.set_from_config(FGOutput::FlipMeter);
             }
 
             {
@@ -187,8 +189,9 @@ bool Config::Reload(std::filesystem::path iniPath)
                                                               return std::nullopt; // auto, or anything else: game
                                                           }));
 
-            const bool canUseNvngxReplacement =
-                FGInput.value_or_default() == FGInput::NvngxFG || FGOutput.value_or_default() == FGOutput::DLSSG;
+            const bool canUseNvngxReplacement = FGInput.value_or_default() == FGInput::NvngxFG ||
+                                                FGOutput.value_or_default() == FGOutput::DLSSG ||
+                                                FGOutput.value_or_default() == FGOutput::FlipMeter;
 
             FGNvngxCustomName.clear();
 
@@ -310,6 +313,7 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             FGResourceFlip.set_from_config(readBool("OptiFG", "ResourceFlip"));
             FGResourceFlipOffset.set_from_config(readBool("OptiFG", "ResourceFlipOffset"));
+            FGHudlessFlip.set_from_config(readBool("OptiFG", "HudlessFlip"));
 
             FGAlwaysCaptureFSRFGSwapchain.set_from_config(readBool("OptiFG", "AlwaysCaptureFSRFGSwapchain"));
         }
@@ -323,6 +327,12 @@ bool Config::Reload(std::filesystem::path iniPath)
             FGXeFGInterpolationCount.set_from_config(readInt("XeFG", "InterpolationCount"));
             if (FGXeFGInterpolationCount.has_value() && FGXeFGInterpolationCount.value() < 1)
                 FGXeFGInterpolationCount.reset();
+
+            // Flip Meter output: generated frames per game frame, clamped again where the output reads it
+            FGFlipMeterInterpolationCount.set_from_config(readInt("FlipMeter", "InterpolationCount"));
+            if (FGFlipMeterInterpolationCount.has_value() &&
+                (FGFlipMeterInterpolationCount.value() < 1 || FGFlipMeterInterpolationCount.value() > 15))
+                FGFlipMeterInterpolationCount.reset();
 
             FGXeFGDynamicMFG.set_from_config(readBool("XeFG", "DynamicMFG"));
             FGXeFGFramerateTargetDMFG.set_from_config(readFloat("XeFG", "FramerateTargetDMFG"));
@@ -574,7 +584,10 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             NvngxFGDispatchFlags.set_from_config(readUInt("NvngxFG", "DispatchFlags"));
             NvngxFGShowDebug.set_from_config(readBool("NvngxFG", "ShowDebug"));
-            NvngxFGDisableHudless.set_from_config(readBool("NvngxFG", "DisableHudless"));
+
+            // Older configs keep it in [NvngxFG], it only applied with DLSSG via Nvngx as FG Input
+            if (FGInput.value_or_default() == FGInput::NvngxFG)
+                FGDisableHudless.set_from_config(readBool("NvngxFG", "DisableHudless"));
         }
 
         // Logging
@@ -635,6 +648,7 @@ bool Config::Reload(std::filesystem::path iniPath)
         {
             SharpnessShader.set_from_config(readString("Sharpness", "Shader", true).transform(CodeToSharpnessShader));
             OverrideSharpness.set_from_config(readBool("Sharpness", "OverrideSharpness"));
+            SharpenAfterNr.set_from_config(readBool("Sharpness", "AfterNeuralRendering"));
 
             if (auto setting = readFloat("Sharpness", "Sharpness"); setting.has_value())
                 Sharpness.set_from_config(std::clamp(setting.value(), 0.0f, 1.3f));
@@ -671,6 +685,12 @@ bool Config::Reload(std::filesystem::path iniPath)
             if (auto setting = readUInt("Menu", "FpsOverlayType"); setting.has_value())
             {
                 FpsOverlayType.set_from_config((FpsOverlay) std::clamp(setting.value(), 0U, FpsOverlay_COUNT - 1));
+            }
+
+            if (auto setting = readUInt("Menu", "FpsOverlayClock"); setting.has_value())
+            {
+                FpsOverlayClock.set_from_config(
+                    (FpsOverlayClockMode) std::clamp(setting.value(), 0U, FpsOverlayClockMode_COUNT - 1));
             }
 
             FpsShortcutKey.set_from_config(readInt("Menu", "FpsShortcutKey"));
@@ -738,6 +758,15 @@ bool Config::Reload(std::filesystem::path iniPath)
             DADepthScale.set_from_config(readFloat("CAS", "DADepthScale"));
             DADepthBias.set_from_config(readFloat("CAS", "DADepthBias"));
             DAClampOutput.set_from_config(readBool("CAS", "DAClampOutput"));
+
+            if (auto setting = readInt("CAS", "BabaModel"); setting.has_value())
+                BabaModel.set_from_config(std::clamp(setting.value(), 0, 1));
+
+            if (auto setting = readFloat("CAS", "BabaEdgeResponse"); setting.has_value())
+                BabaEdgeResponse.set_from_config(std::clamp(setting.value(), -1.0f, 1.0f));
+
+            if (auto setting = readInt("CAS", "BabaDebugView"); setting.has_value())
+                BabaDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
 
             MotionSharpnessDebug.set_from_config(readBool("CAS", "SharpenerDebug"));
         }
@@ -1016,6 +1045,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             OverrideVsync.set_from_config(readBool("V-Sync", "OverrideVsync"));
             ForceVsync.set_from_config(readBool("V-Sync", "ForceVsync"));
             VsyncInterval.set_from_config(readInt("V-Sync", "SyncInterval"));
+            VulkanPresentMode.set_from_config(readInt("V-Sync", "VulkanPresentMode"));
         }
 
         // Libraries
@@ -1199,6 +1229,7 @@ void Config::ReadDlssNr()
     DlssNrVitEveryPlain.set_from_config(readUInt("DlssNr", "VitEveryPlain"));
     if (DlssNrVitEveryPlain.value_or_default() < 1u || DlssNrVitEveryPlain.value_or_default() > 2u)
         DlssNrVitEveryPlain = std::clamp<uint32_t>(DlssNrVitEveryPlain.value_or_default(), 1u, 2u);
+    DlssNrVitReuseCopyFp8.set_from_config(readBool("DlssNr", "VitReuseCopyFp8"));
     DlssNrDetailReuse.set_from_config(readBool("DlssNr", "DetailReuse"));
     DlssNrDetailReuseDebug.set_from_config(readBool("DlssNr", "DetailReuseDebug"));
     DlssNrDetailReuseSteady.set_from_config(readFloat("DlssNr", "DetailReuseSteady"));
@@ -1302,6 +1333,8 @@ void Config::ReadDlssNr()
     DlssNrProbeD3D11.set_from_config(readBool("DlssNr", "ProbeD3D11"));
     DlssNrFrameStats.set_from_config(readBool("DlssNr", "FrameStats"));
     DlssNrKernelProfile.set_from_config(readBool("DlssNr", "KernelProfile"));
+    DlssNrModelSkinMask.set_from_config(readBool("DlssNr", "ModelSkinMask"));
+    DlssNrModelSkinMaskAnyModel.set_from_config(readBool("DlssNr", "ModelSkinMaskAnyModel"));
     DlssNrDebugView.set_from_config(readUInt("DlssNr", "DebugView"));
     DlssNrCompare.set_from_config(readUInt("DlssNr", "Compare"));
     DlssNrCompareSplit.set_from_config(readFloat("DlssNr", "CompareSplit"));
@@ -1350,6 +1383,9 @@ void Config::ReadDlssNr()
             DlssNrInputStructureStrength = std::clamp(DlssNrInputStructureStrength.value(), 0.0f, 3.0f);
     }
     DlssNrSpatialCompression.set_from_config(readBool("DlssNr", "SpatialCompression"));
+    DlssNrSpatialSmoothCurve.set_from_config(readBool("DlssNr", "SpatialSmoothCurve"));
+    DlssNrSpatialAutoAdjustCenter.set_from_config(readBool("DlssNr", "SpatialAutoAdjustCenter"));
+    DlssNrSpatialAreaPacking.set_from_config(readBool("DlssNr", "SpatialAreaPacking"));
     DlssNrSpatialCenterX.set_from_config(readFloat("DlssNr", "SpatialCenterX"));
     DlssNrSpatialCenterY.set_from_config(readFloat("DlssNr", "SpatialCenterY"));
     DlssNrSpatialWorkX.set_from_config(readFloat("DlssNr", "SpatialWorkX"));
@@ -1395,6 +1431,7 @@ void Config::ReadDlssNr()
     DlssNrNativeMotionProfile.set_from_config(
         readString("DlssNr", "NativeMotionProfile", true).transform(native::motion::ProfileFromIniText));
     DlssNrNativeMotionProfileCustom.set_from_config(readString("DlssNr", "NativeMotionProfileCustom"));
+    DlssNrNativeMotionFill.set_from_config(readBool("DlssNr", "NativeMotionFill"));
     DlssNrNativeMotion.set_from_config(readBool("DlssNr", "NativeMotion"));
     DlssNrNativeInput.set_from_config(readBool("DlssNr", "NativeInput"));
     DlssNrNativeUpscaler.set_from_config(readBool("DlssNr", "NativeUpscaler"));
@@ -1453,7 +1490,20 @@ void Config::ReadDlssNr()
     DlssNrSkinColour.set_from_config(readFloat("DlssNr", "SkinColour"));
     DlssNrEnvironmentDetail.set_from_config(readFloat("DlssNr", "EnvironmentDetail"));
     DlssNrEnvironmentColour.set_from_config(readFloat("DlssNr", "EnvironmentColour"));
+    DlssNrSkinScatter.set_from_config(readBool("DlssNr", "SkinScatter"));
+    DlssNrSkinScatterStrength.set_from_config(readFloat("DlssNr", "SkinScatterStrength"));
+    DlssNrSkinScatterRadius.set_from_config(readFloat("DlssNr", "SkinScatterRadius"));
+    DlssNrSkinScatterDetail.set_from_config(readFloat("DlssNr", "SkinScatterDetail"));
+    DlssNrSkinScatterRed.set_from_config(readFloat("DlssNr", "SkinScatterRed"));
     DlssNrShowSkinMask.set_from_config(readBool("DlssNr", "ShowSkinMask"));
+    DlssNrSkinMaskSource.set_from_config(readUInt("DlssNr", "SkinMaskSource"));
+    DlssNrSkinMaskStability.set_from_config(readFloat("DlssNr", "SkinMaskStability"));
+    DlssNrRegionLookMode.set_from_config(readUInt("DlssNr", "RegionLookMode"));
+    DlssNrRegionToneSkin.set_from_config(readFloat("DlssNr", "RegionToneSkin"));
+    DlssNrRegionStructureSkin.set_from_config(readFloat("DlssNr", "RegionStructureSkin"));
+    DlssNrRegionToneRest.set_from_config(readFloat("DlssNr", "RegionToneRest"));
+    DlssNrRegionStructureRest.set_from_config(readFloat("DlssNr", "RegionStructureRest"));
+    DlssNrRegionLookMaxGap.set_from_config(readFloat("DlssNr", "RegionLookMaxGap"));
     DlssNrDepthFade.set_from_config(readBool("DlssNr", "DepthFade"));
     DlssNrDepthFadeFarStart.set_from_config(readFloat("DlssNr", "DepthFadeFarStart"));
     DlssNrDepthFadeFarEnd.set_from_config(readFloat("DlssNr", "DepthFadeFarEnd"));
@@ -1559,6 +1609,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "Precision", GetIntValue(c.DlssNrPrecision.value_for_config()).c_str());
     out.SetValue("DlssNr", "VitEvery", GetIntValue(c.DlssNrVitEvery.value_for_config()).c_str());
     out.SetValue("DlssNr", "VitEveryPlain", GetIntValue(c.DlssNrVitEveryPlain.value_for_config()).c_str());
+    out.SetValue("DlssNr", "VitReuseCopyFp8", GetBoolValue(c.DlssNrVitReuseCopyFp8.value_for_config()).c_str());
     out.SetValue("DlssNr", "DetailReuse", GetBoolValue(c.DlssNrDetailReuse.value_for_config()).c_str());
     out.SetValue("DlssNr", "DetailReuseDebug", GetBoolValue(c.DlssNrDetailReuseDebug.value_for_config()).c_str());
     out.SetValue("DlssNr", "DetailReuseSteady", GetFloatValue(c.DlssNrDetailReuseSteady.value_for_config()).c_str());
@@ -1608,6 +1659,9 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
                  GetBoolValue(c.DlssNrFrameStats.value_for_config()).c_str());
     out.SetValue("DlssNr", "KernelProfile",
                  GetBoolValue(c.DlssNrKernelProfile.value_for_config()).c_str());
+    out.SetValue("DlssNr", "ModelSkinMask", GetBoolValue(c.DlssNrModelSkinMask.value_for_config()).c_str());
+    out.SetValue("DlssNr", "ModelSkinMaskAnyModel",
+                 GetBoolValue(c.DlssNrModelSkinMaskAnyModel.value_for_config()).c_str());
     out.SetValue("DlssNr", "WhitePointFromExposure",
                  GetBoolValue(c.DlssNrWhitePointFromExposure.value_for_config()).c_str());
     out.SetValue("DlssNr", "DebugView", GetIntValue(c.DlssNrDebugView.value_for_config()).c_str());
@@ -1646,6 +1700,10 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     }
     out.SetValue("DlssNr", "SpatialCompression",
                  GetBoolValue(c.DlssNrSpatialCompression.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialSmoothCurve", GetBoolValue(c.DlssNrSpatialSmoothCurve.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialAutoAdjustCenter",
+                 GetBoolValue(c.DlssNrSpatialAutoAdjustCenter.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SpatialAreaPacking", GetBoolValue(c.DlssNrSpatialAreaPacking.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialCenterX", GetFloatValue(c.DlssNrSpatialCenterX.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialCenterY", GetFloatValue(c.DlssNrSpatialCenterY.value_for_config()).c_str());
     out.SetValue("DlssNr", "SpatialWorkX", GetFloatValue(c.DlssNrSpatialWorkX.value_for_config()).c_str());
@@ -1704,6 +1762,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
                  native::motion::ProfileIniText(c.DlssNrNativeMotionProfile.value_or_default()));
     out.SetValue("DlssNr", "NativeMotionProfileCustom",
                  c.DlssNrNativeMotionProfileCustom.value_for_config_or("").c_str());
+    out.SetValue("DlssNr", "NativeMotionFill", GetBoolValue(c.DlssNrNativeMotionFill.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeMotion", GetBoolValue(c.DlssNrNativeMotion.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeInput", GetBoolValue(c.DlssNrNativeInput.value_for_config()).c_str());
     out.SetValue("DlssNr", "NativeUpscaler",
@@ -1768,7 +1827,23 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "SkinColour", GetFloatValue(c.DlssNrSkinColour.value_for_config()).c_str());
     out.SetValue("DlssNr", "EnvironmentDetail", GetFloatValue(c.DlssNrEnvironmentDetail.value_for_config()).c_str());
     out.SetValue("DlssNr", "EnvironmentColour", GetFloatValue(c.DlssNrEnvironmentColour.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatter", GetBoolValue(c.DlssNrSkinScatter.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterStrength",
+                 GetFloatValue(c.DlssNrSkinScatterStrength.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterRadius", GetFloatValue(c.DlssNrSkinScatterRadius.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterDetail", GetFloatValue(c.DlssNrSkinScatterDetail.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterRed", GetFloatValue(c.DlssNrSkinScatterRed.value_for_config()).c_str());
     out.SetValue("DlssNr", "ShowSkinMask", GetBoolValue(c.DlssNrShowSkinMask.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinMaskSource", GetIntValue(c.DlssNrSkinMaskSource.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinMaskStability", GetFloatValue(c.DlssNrSkinMaskStability.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionLookMode", GetIntValue(c.DlssNrRegionLookMode.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionToneSkin", GetFloatValue(c.DlssNrRegionToneSkin.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionStructureSkin",
+                 GetFloatValue(c.DlssNrRegionStructureSkin.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionToneRest", GetFloatValue(c.DlssNrRegionToneRest.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionStructureRest",
+                 GetFloatValue(c.DlssNrRegionStructureRest.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionLookMaxGap", GetFloatValue(c.DlssNrRegionLookMaxGap.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFade", GetBoolValue(c.DlssNrDepthFade.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarStart", GetFloatValue(c.DlssNrDepthFadeFarStart.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarEnd", GetFloatValue(c.DlssNrDepthFadeFarEnd.value_for_config()).c_str());
@@ -2051,6 +2126,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("ScalingDownscaler", DlssNrScalingDownscaler),
         NR_PROFILE_FIELD("VitEvery", DlssNrVitEvery),
         NR_PROFILE_FIELD("VitEveryPlain", DlssNrVitEveryPlain),
+        NR_PROFILE_FIELD("VitReuseCopyFp8", DlssNrVitReuseCopyFp8),
         NR_PROFILE_FIELD("DetailReuse", DlssNrDetailReuse),
         NR_PROFILE_FIELD("DetailReuseSteady", DlssNrDetailReuseSteady),
         NR_PROFILE_FIELD("DetailReuseFill", DlssNrDetailReuseFill),
@@ -2096,11 +2172,24 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("Pass3SkinStructure", DlssNrPass3SkinStructure),
         NR_PROFILE_FIELD("Pass3AutoMask", DlssNrPass3AutoMask),
         NR_PROFILE_FIELD("SkinProtection", DlssNrSkinProtection),
+        NR_PROFILE_FIELD("SkinMaskSource", DlssNrSkinMaskSource),
+        NR_PROFILE_FIELD("SkinMaskStability", DlssNrSkinMaskStability),
+        NR_PROFILE_FIELD("RegionLookMode", DlssNrRegionLookMode),
+        NR_PROFILE_FIELD("RegionToneSkin", DlssNrRegionToneSkin),
+        NR_PROFILE_FIELD("RegionStructureSkin", DlssNrRegionStructureSkin),
+        NR_PROFILE_FIELD("RegionToneRest", DlssNrRegionToneRest),
+        NR_PROFILE_FIELD("RegionStructureRest", DlssNrRegionStructureRest),
+        NR_PROFILE_FIELD("RegionLookMaxGap", DlssNrRegionLookMaxGap),
         NR_PROFILE_FIELD("SkinToneEnabled", DlssNrSkinToneEnabled),
         NR_PROFILE_FIELD("SkinDetail", DlssNrSkinDetail),
         NR_PROFILE_FIELD("SkinColour", DlssNrSkinColour),
         NR_PROFILE_FIELD("EnvironmentDetail", DlssNrEnvironmentDetail),
         NR_PROFILE_FIELD("EnvironmentColour", DlssNrEnvironmentColour),
+        NR_PROFILE_FIELD("SkinScatter", DlssNrSkinScatter),
+        NR_PROFILE_FIELD("SkinScatterStrength", DlssNrSkinScatterStrength),
+        NR_PROFILE_FIELD("SkinScatterRadius", DlssNrSkinScatterRadius),
+        NR_PROFILE_FIELD("SkinScatterDetail", DlssNrSkinScatterDetail),
+        NR_PROFILE_FIELD("SkinScatterRed", DlssNrSkinScatterRed),
         NR_PROFILE_FIELD("DepthFade", DlssNrDepthFade),
         NR_PROFILE_FIELD("DepthFadeFarStart", DlssNrDepthFadeFarStart),
         NR_PROFILE_FIELD("DepthFadeFarEnd", DlssNrDepthFadeFarEnd),
@@ -2174,10 +2263,14 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("NativeDepthOffsetY", DlssNrNativeDepthOffsetY),
         NR_PROFILE_FIELD("NativeMotionProfile", DlssNrNativeMotionProfile),
         NR_PROFILE_FIELD("NativeMotionProfileCustom", DlssNrNativeMotionProfileCustom),
+        NR_PROFILE_FIELD("NativeMotionFill", DlssNrNativeMotionFill),
         NR_PROFILE_FIELD("NativeUpscalerPass", DlssNrNativeUpscalerPass),
         NR_PROFILE_FIELD("NativeLowLatencyBoost", DlssNrNativeLowLatencyBoost),
         NR_PROFILE_FIELD("NativeLowLatencyDxvkGameThread", DlssNrNativeLowLatencyDxvkGameThread),
         NR_PROFILE_FIELD("SpatialCompression", DlssNrSpatialCompression),
+        NR_PROFILE_FIELD("SpatialSmoothCurve", DlssNrSpatialSmoothCurve),
+        NR_PROFILE_FIELD("SpatialAutoAdjustCenter", DlssNrSpatialAutoAdjustCenter),
+        NR_PROFILE_FIELD("SpatialAreaPacking", DlssNrSpatialAreaPacking),
         NR_PROFILE_FIELD("SpatialCenterX", DlssNrSpatialCenterX),
         NR_PROFILE_FIELD("SpatialCenterY", DlssNrSpatialCenterY),
         NR_PROFILE_FIELD("SpatialWorkX", DlssNrSpatialWorkX),
@@ -2343,6 +2436,8 @@ bool Config::SaveIni()
                 FGOutputString = "DLSSG";
             else if (FGOutputHeld.value() == FGOutput::F5Low)
                 FGOutputString = "F5Low";
+            else if (FGOutputHeld.value() == FGOutput::FlipMeter)
+                FGOutputString = "FlipMeter";
         }
         ini.SetValue("FrameGen", "FGOutput", FGOutputString.c_str());
         ini.SetValue("F5Low", "FrameGenerator", F5Low::GeneratorText(Instance()->F5LowGenerator.value_for_config()));
@@ -2451,6 +2546,8 @@ bool Config::SaveIni()
                      GetIntValue(Instance()->FGXeFGMaxInterpolations.value_for_config()).c_str());
         ini.SetValue("XeFG", "InterpolationCount",
                      GetIntValue(Instance()->FGXeFGInterpolationCount.value_for_config()).c_str());
+        ini.SetValue("FlipMeter", "InterpolationCount",
+                     GetIntValue(Instance()->FGFlipMeterInterpolationCount.value_for_config()).c_str());
         ini.SetValue("XeFG", "DynamicMFG", GetBoolValue(Instance()->FGXeFGDynamicMFG.value_for_config()).c_str());
         ini.SetValue("XeFG", "FramerateTargetDMFG",
                      GetFloatValue(Instance()->FGXeFGFramerateTargetDMFG.value_for_config()).c_str());
@@ -2547,6 +2644,7 @@ bool Config::SaveIni()
         ini.SetValue("OptiFG", "ResourceFlip", GetBoolValue(Instance()->FGResourceFlip.value_for_config()).c_str());
         ini.SetValue("OptiFG", "ResourceFlipOffset",
                      GetBoolValue(Instance()->FGResourceFlipOffset.value_for_config()).c_str());
+        ini.SetValue("OptiFG", "HudlessFlip", GetBoolValue(Instance()->FGHudlessFlip.value_for_config()).c_str());
 
         ini.SetValue("OptiFG", "AlwaysCaptureFSRFGSwapchain",
                      GetBoolValue(Instance()->FGAlwaysCaptureFSRFGSwapchain.value_for_config()).c_str());
@@ -2692,8 +2790,6 @@ bool Config::SaveIni()
         ini.SetValue("NvngxFG", "DispatchFlags",
                      GetIntValue(Instance()->NvngxFGDispatchFlags.value_for_config(), true).c_str());
         ini.SetValue("NvngxFG", "ShowDebug", GetBoolValue(Instance()->NvngxFGShowDebug.value_for_config()).c_str());
-        ini.SetValue("NvngxFG", "DisableHudless",
-                     GetBoolValue(Instance()->NvngxFGDisableHudless.value_for_config()).c_str());
     }
 
     // Sharpness
@@ -2707,6 +2803,8 @@ bool Config::SaveIni()
         ini.SetValue("Sharpness", "OverrideSharpness",
                      GetBoolValue(Instance()->OverrideSharpness.value_for_config()).c_str());
         ini.SetValue("Sharpness", "Sharpness", GetFloatValue(Instance()->Sharpness.value_for_config()).c_str());
+        ini.SetValue("Sharpness", "AfterNeuralRendering",
+                     GetBoolValue(Instance()->SharpenAfterNr.value_for_config()).c_str());
     }
 
     // CAS
@@ -2725,6 +2823,10 @@ bool Config::SaveIni()
         ini.SetValue("CAS", "DADepthScale", GetFloatValue(Instance()->DADepthScale.value_for_config()).c_str());
         ini.SetValue("CAS", "DADepthBias", GetFloatValue(Instance()->DADepthBias.value_for_config()).c_str());
         ini.SetValue("CAS", "DAClampOutput", GetBoolValue(Instance()->DAClampOutput.value_for_config()).c_str());
+
+        ini.SetValue("CAS", "BabaModel", GetIntValue(Instance()->BabaModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaEdgeResponse", GetFloatValue(Instance()->BabaEdgeResponse.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaDebugView", GetIntValue(Instance()->BabaDebugView.value_for_config()).c_str());
 
         ini.SetValue("CAS", "SharpenerDebug",
                      GetBoolValue(Instance()->MotionSharpnessDebug.value_for_config()).c_str());
@@ -2783,6 +2885,7 @@ bool Config::SaveIni()
 
         ini.SetValue("Menu", "FpsOverlayPos", GetIntValue(Instance()->FpsOverlayPosition.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayType", GetIntValue(Instance()->FpsOverlayType.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayClock", GetIntValue(Instance()->FpsOverlayClock.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayHorizontal",
                      GetBoolValue(Instance()->FpsOverlayHorizontal.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowRatio",
@@ -3093,6 +3196,8 @@ bool Config::SaveIni()
         ini.SetValue("V-Sync", "OverrideVsync", GetBoolValue(Instance()->OverrideVsync.value_for_config()).c_str());
         ini.SetValue("V-Sync", "ForceVsync", GetBoolValue(Instance()->ForceVsync.value_for_config()).c_str());
         ini.SetValue("V-Sync", "SyncInterval", GetIntValue(Instance()->VsyncInterval.value_for_config()).c_str());
+        ini.SetValue("V-Sync", "VulkanPresentMode",
+                     GetIntValue(Instance()->VulkanPresentMode.value_for_config()).c_str());
 
         if (Instance()->VsyncInterval.has_value())
         {

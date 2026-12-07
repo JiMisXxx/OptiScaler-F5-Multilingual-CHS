@@ -57,10 +57,12 @@ bool XeLL::init(IUnknown* pDevice)
         return false;
     }
 
-    // Match the ReShade layer used by Streamline and the frame-generation queues.
+    // XeLL only times frames and draws nothing ReShade has to see: its context is made on the real device behind
+    // ReShade's proxy in every load order. With ReShade loaded by OptiScaler, a context on ReShade's proxy device
+    // crashed in D3D12 on the game's first Reflex markers after a resize (FF7 Rebirth, reading address -1 in D3D12Core
+    // from xellAddMarkerData).
     Microsoft::WRL::ComPtr<IUnknown> originalDevice;
-    if (!ReShadeLoadedAfterOpti())
-        originalDevice.Attach(Util::GetReShadeOriginal(pDevice));
+    originalDevice.Attach(Util::GetReShadeOriginal(pDevice));
 
     auto device = originalDevice != nullptr ? originalDevice.Get() : pDevice;
 
@@ -68,6 +70,10 @@ bool XeLL::init(IUnknown* pDevice)
     HRESULT hr = device->QueryInterface(__uuidof(ID3D12Device), reinterpret_cast<void**>(&dx12_pDevice));
     if (hr != S_OK)
         return false;
+
+    // QueryInterface's reference: kept while the context lives (deinit), given back when it can't be made. One leaked
+    // per init before.
+    dx12_device = dx12_pDevice;
 
     if (originalDevice != nullptr)
         LOG_DEBUG("Unwrapped ReShade device: {:X} -> {:X}", (size_t) pDevice, (size_t) dx12_pDevice);
@@ -86,6 +92,12 @@ bool XeLL::init(IUnknown* pDevice)
     }
 #endif
 
+    if (!result)
+    {
+        dx12_device->Release();
+        dx12_device = nullptr;
+    }
+
     return result;
 }
 
@@ -96,6 +108,13 @@ void XeLL::deinit()
 #endif
 
     o_xellDestroyContext(xell_context);
+
+    if (dx12_device != nullptr)
+    {
+        dx12_device->Release();
+        dx12_device = nullptr;
+    }
+
     LOG_INFO("XeLL deinitialized");
 }
 
@@ -204,9 +223,10 @@ void XeLL::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
     case MarkerType::PRESENT_END:
         add_marker(frame_id, XELL_PRESENT_END);
         break;
-    // case MarkerType::INPUT_SAMPLE:
-    //     add_marker(marker_params.frame_id, XELL_INPUT_SAMPLE);
-    // break;
+    // The game's own input sample marker (Reflex sends one when the game does), forwarded as XeLL's
+    case MarkerType::INPUT_SAMPLE:
+        add_marker(frame_id, XELL_INPUT_SAMPLE);
+        break;
     default:
         break;
     }

@@ -100,6 +100,32 @@ inline void DepthTransformForRect(const DepthRect& rect, uint32_t pictureWidth, 
     transform[3] = (float) rect.y / (float) rect.allocationHeight * (float) pictureHeight;
 }
 
+// Native Vulkan (native/NativeDriverVk.cpp): Finished Picture runs from the guides the game's DLSS call was given, and
+// the flow is measured on the same present just before, on the same D3D12 queue, with the game's depth from that call
+// (shared as R32_FLOAT at the game's allocation). The call's depth subrect places it, as DepthTransformForRect above:
+// the render subrect at the depth base (a render size of 0 is the whole allocation).
+inline DepthRect DepthRectForGameCall(uint32_t allocationWidth, uint32_t allocationHeight, uint32_t depthBaseX,
+                                      uint32_t depthBaseY, uint32_t renderWidth, uint32_t renderHeight)
+{
+    DepthRect rect;
+    rect.allocationWidth = allocationWidth;
+    rect.allocationHeight = allocationHeight;
+    rect.x = depthBaseX;
+    rect.y = depthBaseY;
+    rect.width = renderWidth != 0 ? renderWidth : allocationWidth;
+    rect.height = renderHeight != 0 ? renderHeight : allocationHeight;
+    return rect;
+}
+
+// ... and the flow's history goes on only from the present right before (State::vulkanPresentCount counts the game's
+// presents; F5Low's generated frames go through its driver entry, not the hook). Any present that did not measure (the
+// game's motion picked, no capture, a refusal) leaves the producer's previous picture two or more frames back, so the
+// producer starts over. 0: nothing measured yet.
+inline bool FlowContinues(uint64_t lastFlowPresent, uint64_t present)
+{
+    return lastFlowPresent != 0 && present == lastFlowPresent + 1;
+}
+
 // [FrameGen] MotionSource=optical: frame generation takes the same flow instead of the game's motion vectors, a choice
 // of its own (NBA 2K27, 2026-11-28: with good game vectors the flow gave a halo around players in generated frames,
 // while Neural Rendering on it looked clean). Frame generation fed by OptiScaler's FG swap chain from the game's

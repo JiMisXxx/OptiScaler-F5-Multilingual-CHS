@@ -23,6 +23,12 @@ class Dx11FrameSource : public IFrameSource
     // which copies ProcessedPicture() out on the D3D12 side and shows nothing of the D3D11 back buffer.
     void SetPresent(IDXGISwapChain* swapChain, ID3D11Device* device11, bool copyBack = true);
 
+    // Finished Picture on a game that calls its own upscaler (native/NativeDriverDx11.cpp): the depth and motion its
+    // call was given, copied on this source's D3D12 device (DlssNr::TakeFinishedDx11), for the next Acquire only.
+    // Acquire then does not stand aside for the game's upscaler, takes no depth finder copy and hands these over as
+    // input.game.
+    void SetGameGuides(const GameGuides* guides) { _gameGuides = guides; }
+
     Api GetApi() const override { return Api::D3D11; }
     AcquireStatus Acquire(FrameInput& input) override;
     void Return(const FrameInput& input, const FrameOutput& output) override;
@@ -63,6 +69,7 @@ class Dx11FrameSource : public IFrameSource
     std::string _error;
 
     bool _copyBack = true;
+    const GameGuides* _gameGuides = nullptr;
     // D3D12 work of an earlier frame may still read the shared picture and depth (no copy-back waited for it): the next
     // Acquire makes the D3D11 context wait for it before overwriting them
     bool _sharedInUse = false;

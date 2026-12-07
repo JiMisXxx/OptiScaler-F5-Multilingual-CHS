@@ -316,6 +316,13 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   <ItemGroup>
     <ClInclude Include="dlssnr\DlssNr_StreamlinePicture.h" />
     <ClInclude Include="dlssnr\DlssNr_GpuLifetime.h" />
+    <ClInclude Include="dlssnr\ModelTap.h" />
+    <ClInclude Include="dlssnr\ModelTapCore.h" />
+    <ClInclude Include="dlssnr\ModelTapData.h" />
+    <ClInclude Include="dlssnr\ModelTapDataB.h" />
+    <ClInclude Include="dlssnr\ModelTapProfiles.h" />
+    <ClInclude Include="dlssnr\ModelTapKernel.h" />
+    <ClInclude Include="dlssnr\ModelTapRecKey.h" />
     <ClInclude Include="dlssnr\DlssNr_AllocatorEpochs.h" />
     <ClInclude Include="dlssnr\DlssNr_GuidedShaping.h" />
     <ClInclude Include="dlssnr\DlssNr_InterPassPolicy.h" />
@@ -334,6 +341,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="fsr4\FSR4PipelineLayouts.h" />
     <ClInclude Include="gpu_time\GpuTime_Dx11.h" />
     <ClInclude Include="gpu_time\GpuTime_Dx12.h" />
+    <ClInclude Include="hooks\AmdExtFlipMeter.h" />
     <ClInclude Include="hooks\Amdxc64_Hooks.h" />
     <ClInclude Include="DllNames.h" />
     <ClInclude Include="exports\d3d12.h" />
@@ -347,6 +355,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="exports\winmm.h" />
     <ClInclude Include="framegen\dlssg\DLSSG_Common.h" />
     <ClInclude Include="framegen\dlssg\DLSSG_Dx12.h" />
+    <ClInclude Include="framegen\flipmeter\FlipMeterFG_Dx12.h" />
+    <ClInclude Include="framegen\flipmeter\FlipMeterSwapChain.h" />
     <ClInclude Include="framegen\dlssg\DlssgTelemetry.h" />
     <ClInclude Include="framegen\dlssg\Kcd2Hdr.h" />
     <ClInclude Include="framegen\mfgunlock\hde\hde64.h" />
@@ -385,6 +395,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="framegen\OpticalMotionFg_Dx12.h" />
     <ClInclude Include="framegen\IFGFeature_Vk.h" />
     <ClInclude Include="framegen\nvngx\Nvngx_FG.h" />
+    <ClInclude Include="framegen\nvngx\NvngxVkLayouts.h" />
     <ClInclude Include="fsr4\FSR4DriverProvider.h" />
     <ClInclude Include="fsr4\FSR4Models.h" />
     <ClInclude Include="fsr4\FSR4Presets.h" />
@@ -394,6 +405,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="hooks\DxvkOutputs.h" />
     <ClInclude Include="hooks\DxgiSwapchainSizing.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_DeferredSr.inl" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_FinishedDx11.inl" />
     <ClInclude Include="shaders\dlssnr\DlssNr_DetailReuse.inl" />
     <ClInclude Include="shaders\dlssnr\DlssNr_EditCache.inl" />
     <ClInclude Include="shaders\dlssnr\DlssNr_EditCacheConstants.h" />
@@ -403,6 +415,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNrSceneCut.h" />
     <ClInclude Include="dlssnr\DlssNrDetailReuseHost.h" />
     <ClInclude Include="dlssnr\DlssNr_DetailReuse_Vk.inl" />
+    <ClInclude Include="dlssnr\DlssNr_SceneCut_Vk.inl" />
+    <ClInclude Include="motion\precompile_vk\SceneCut_Shader_Vk.h" />
     <ClInclude Include="dlssnr\ResidualFg.h" />
     <ClInclude Include="hooks\DxgiFactory_WrappedCalls.h" />
     <ClInclude Include="hooks\Dxgi_Hooks.h" />
@@ -434,6 +448,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="low_latency\input\input_antilag2.h" />
     <ClInclude Include="shaders\magnifier\Magnifier_Dx11.h" />
     <ClInclude Include="menu\input\input_system.h" />
+    <ClInclude Include="menu\input\input_system_di_filter.h" />
     <ClInclude Include="menu\input\input_system_internal.h" />
     <ClInclude Include="framegen\nvngx\Nvngx_FFX.h" />
     <ClInclude Include="framegen\nvngx\Nvngx_Nukems.h" />
@@ -457,6 +472,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\magnifier\Magnifier_Dx12.h" />
     <ClInclude Include="shaders\magnifier\Magnifier_Vk.h" />
     <ClInclude Include="shaders\magnifier\precompile\Magnifier_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Dx11.h" />
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Vk.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader_Dx11.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader_Vk.h" />
@@ -516,11 +534,14 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\output_scaling\precompile\bcds_lanczos3_Shader_Dx11.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_lanczos3_Shader_Vk.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader_Vk.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader_Vk.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader_Vk.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcus_Shader_Vk.h" />
     <ClInclude Include="shaders\rcas\RCAS_Vk.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Vk.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_LutVk.h" />
     <ClInclude Include="shaders\dlssnr\DlssNrDetailReuse_Vk.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNrSceneCut_Vk.h" />
     <ClInclude Include="shaders\dlssnr\DlssNrSpatial_Vk.h" />
     <ClInclude Include="shaders\dlssnr\DlssNrSuperior_Vk.h" />
     <ClInclude Include="shaders\dlssnr\precompile\dlssnr_detail_reuse_Shader_Vk.h" />
@@ -529,6 +550,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_ExposureScanRecord.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureScanSource.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureScanCore.h" />
+    <ClInclude Include="dlssnr\DlssNr_ExposureScanGate.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureScanShape.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureAuto.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureAutoScan.h" />
@@ -540,6 +562,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_FinishedVk.h" />
     <ClInclude Include="dlssnr\DlssNr_FinishedVkGuides.h" />
     <ClInclude Include="dlssnr\DlssNr_FinishedVkRules.h" />
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11Rules.h" />
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11.h" />
     <ClInclude Include="dlssnr\DlssNr_ColourEncodingStatus.h" />
     <ClInclude Include="dlssnr\DlssNr_NativeMode.h" />
     <ClInclude Include="dlssnr\DlssNr_LutStatus.h" />
@@ -554,7 +578,12 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\render_ui\precompile\render_ui_VShader.h" />
     <ClInclude Include="shaders\render_ui\RUI_Common.h" />
     <ClInclude Include="shaders\render_ui\RUI_Dx12.h" />
-    <ClInclude Include="shaders\resource_copy\precompile\rc_Shader_Vk.h" />
+    <ClInclude Include="shaders\resource_copy\precompile\rc_offset_Shader_Vk.h" />
+    <ClInclude Include="shaders\resource_copy\precompile\rc_offset_Shader.h" />
+    <ClInclude Include="shaders\resource_copy\precompile\rc_offset_Shader_Dx11.h" />
+    <ClInclude Include="shaders\resource_copy\RC_Common.h" />
+    <ClInclude Include="shaders\resource_copy\RC_Dx11.h" />
+    <ClInclude Include="shaders\resource_copy\RC_Dx12.h" />
     <ClInclude Include="shaders\resource_copy\RC_Vk.h" />
     <ClInclude Include="shaders\velocity_convert\precompile\vc_Shader_Vk.h" />
     <ClInclude Include="shaders\velocity_convert\VC_Vk.h" />
@@ -614,6 +643,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="menu\font\Hack_Compressed.h" />
     <ClInclude Include="menu\font\Inter_Compressed.h" />
     <ClInclude Include="misc\FrameLimit.h" />
+    <ClInclude Include="misc\FrameLimitClock.h" />
     <ClInclude Include="misc\DeferredRelease.h" />
     <ClInclude Include="misc\PathUnder.h" />
     <ClInclude Include="misc\RelativePathRule.h" />
@@ -630,6 +660,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="proxies\XeLL_Proxy.h" />
     <ClInclude Include="proxies\Ntdll_Proxy.h" />
     <ClInclude Include="native\DepthFinderCore.h" />
+    <ClInclude Include="native\DxvkSwapchainRule.h" />
     <ClInclude Include="native\FrameContract.h" />
     <ClInclude Include="native\NativeProducer.h" />
     <ClInclude Include="native\GuideRunner.h" />
@@ -760,6 +791,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="upscalers\fsr2\FSR2Feature_Dx12.h" />
     <ClInclude Include="upscalers\fsr2\FSR2Feature_Vk.h" />
     <ClInclude Include="upscalers\IFeature_Dx11.h" />
+    <ClInclude Include="upscalers\ForwardedTransitions.h" />
     <ClInclude Include="upscalers\IFeature_Dx12.h" />
     <ClInclude Include="upscalers\IFeature.h" />
     <ClInclude Include="upscalers\IFeature_Vk.h" />
@@ -814,6 +846,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\output_scaling\precompile\bcds_catmull_Shader_Dx11.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader.h" />
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader_Dx11.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader_Dx11.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader.h" />
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader_Dx11.h" />
     <ClInclude Include="shaders\output_scaling\precompile\BCUS_Shader.h" />
     <ClInclude Include="shaders\output_scaling\precompile\BCUS_Shader_Dx11.h" />
     <ClInclude Include="shaders\rcas\RCAS_Common.h" />
@@ -852,6 +888,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="hooks\Amdxc64_Hooks.cpp" />
     <ClCompile Include="framegen\dlssg\DLSSG_Common.cpp" />
     <ClCompile Include="framegen\dlssg\DLSSG_Dx12.cpp" />
+    <ClCompile Include="framegen\flipmeter\FlipMeterFG_Dx12.cpp" />
+    <ClCompile Include="framegen\flipmeter\FlipMeterSwapChain.cpp" />
     <ClCompile Include="framegen\dlssg\Kcd2Hdr.cpp" />
     <ClCompile Include="framegen\dlssg\DLSSG_Vk.cpp" />
     <ClCompile Include="framegen\ffx\FSRFG_Dx12.cpp" />
@@ -941,6 +979,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="shaders\rcas\RCAS_Vk.cpp" />
     <ClCompile Include="shaders\Shader_Common.cpp" />
     <ClCompile Include="shaders\render_ui\RUI_Dx12.cpp" />
+    <ClCompile Include="shaders\resource_copy\RC_Dx11.cpp" />
+    <ClCompile Include="shaders\resource_copy\RC_Dx12.cpp" />
     <ClCompile Include="shaders\resource_copy\RC_Vk.cpp" />
     <ClCompile Include="shaders\velocity_convert\VC_Vk.cpp" />
     <ClCompile Include="shaders\Shader_Dx12.cpp" />
@@ -1211,9 +1251,14 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\dlssnr\DlssNr_Views.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Contexts.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Retire.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinMask.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinPlausible.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_RegionLook.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinScatter.h" />
     <ClCompile Include="shaders\dlssnr\DlssNr_Vk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNr_LutVk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNrDetailReuse_Vk.cpp" />
+    <ClCompile Include="shaders\dlssnr\DlssNrSceneCut_Vk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNrSpatial_Vk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNrSuperior_Vk.cpp" />
     <ClCompile Include="dlssnr\DlssNrFeature_Vk.cpp" />
@@ -1222,11 +1267,13 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="dlssnr\DlssNr_ExposureScan_Dx11.cpp" />
     <ClCompile Include="dlssnr\DlssNr_ExposureScan_Vk.cpp" />
     <ClCompile Include="dlssnr\DlssNr_FinishedVk.cpp" />
+    <ClCompile Include="dlssnr\DlssNr_FinishedDx11.cpp" />
     <ClCompile Include="dlssnr\DlssNr_ColourEncodingStatus.cpp" />
     <ClCompile Include="dlssnr\DlssNr_LutStatus.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Proxy.cpp" />
     <ClCompile Include="dlssnr\DlssNr_StreamlinePicture.cpp" />
     <ClCompile Include="dlssnr\DlssNr_GpuLifetime.cpp" />
+    <ClCompile Include="dlssnr\ModelTap.cpp" />
     <ClCompile Include="dlssnr\DlssNr_AllocatorEpochs.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Menu.cpp" />
     <ClCompile Include="dlssnr\DlssNrNative.cpp">

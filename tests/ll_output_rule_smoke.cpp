@@ -634,6 +634,15 @@ int main()
         CHECK(c.outputHoldsCap && c.fps == 40.0f);
         fake.outputIsXell = true;
         CHECK(CapForGame(fake).fps == 120.0f);
+        fake.outputIsXell = false;
+
+        // The driver's Reflex on a Vulkan device (fakenvapi as the game's nvapi too): the game's DLSS FG presents to the
+        // same swapchain, the driver counts its frames, so no division (Endfield: 72 at 4x became 18)
+        fake.driverReflexVk = true;
+        CHECK(CapForGame(fake).fps == 120.0f);
+        fake.driverReflexVk = false;
+        CHECK(CapForGame(fake).fps == 40.0f);
+        fake.outputIsXell = true;
 
         // fakenvapi keeps the cap even with the game's Reflex off
         fake.gameLowLatencyOn = false;

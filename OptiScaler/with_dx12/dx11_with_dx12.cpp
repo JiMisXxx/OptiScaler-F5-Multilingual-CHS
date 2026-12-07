@@ -942,7 +942,7 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
     return result;
 }
 
-bool Dx11WithDx12::CopyUpscalerOutputToDx11(UINT frameIndex)
+bool Dx11WithDx12::CopyUpscalerOutputToDx11(UINT frameIndex, const D3D11_BOX* InView, UINT InDstX, UINT InDstY)
 {
     if (Dx11DeviceContext == nullptr)
     {
@@ -966,8 +966,13 @@ bool Dx11WithDx12::CopyUpscalerOutputToDx11(UINT frameIndex)
     }
 
     // An already shared output is written in place, copying a resource onto itself is invalid
-    if (cache.ParamOutput[outputIndex] != static_cast<ID3D11Resource*>(cache.Output[outputIndex].SharedTexture))
-        Dx11DeviceContext->CopyResource(cache.ParamOutput[outputIndex], cache.Output[outputIndex].SharedTexture);
+    auto output = cache.ParamOutput[outputIndex];
+    auto shared = cache.Output[outputIndex].SharedTexture;
+
+    if (output != static_cast<ID3D11Resource*>(shared) && InView != nullptr)
+        Dx11DeviceContext->CopySubresourceRegion(output, 0, InDstX, InDstY, 0, shared, 0, InView);
+    else if (output != static_cast<ID3D11Resource*>(shared))
+        Dx11DeviceContext->CopyResource(output, shared);
 
     Dx11DeviceContext->Flush();
     return true;

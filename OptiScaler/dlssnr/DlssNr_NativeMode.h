@@ -235,8 +235,9 @@ inline RouteWarning RouteWarningFor(bool gameUpscaler, bool on12Backend, bool vu
     return vulkanNoBridge ? RouteWarning::VulkanNeedsRestart : RouteWarning::None;
 }
 
-// Turning the route on clears the keys of every mode (FinishedPicture off is the caller's: NR, if on, runs on the
-// game's upscaler output, not on the finished picture). Choosing a mode that runs motion turns the route off.
+// Turning the route on clears the keys of every mode (NR keeps its placement: the game's upscaler output, or the
+// finished picture before the bridge hands it to frame generation). Choosing a mode that runs motion turns the route
+// off.
 inline Keys KeysForRouteOn() { return Keys {}; }
 
 inline bool ModeEndsRoute(Mode mode) { return mode != Mode::Off; }

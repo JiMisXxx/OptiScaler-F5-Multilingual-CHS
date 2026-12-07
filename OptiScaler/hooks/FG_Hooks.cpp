@@ -5,6 +5,8 @@
 #include <output/SdrToHdr_Create.h>
 
 #include <framegen/ffx/FSRFG_Dx12.h>
+#include <framegen/flipmeter/FlipMeterFG_Dx12.h>
+#include <framegen/nvngx/Nvngx_FG.h>
 #include <framegen/xefg/XeFG_Dx12.h>
 #include <framegen/xefg/XeFG_ShownRate.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
@@ -374,6 +376,16 @@ static bool CheckForFGStatus()
         Config::Instance()->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::None);
         State::Instance().activeFgNvngx = Config::Instance()->FGNvngxReplacement.value_or_default();
     }
+    // The flip meter output only presents, its frames come from an Nvngx replacement
+    else if (State::Instance().activeFgOutput == FGOutput::FlipMeter && !Nvngx_FG::isDx12Available())
+    {
+        ImGui::InsertNotification(
+            { ImGuiToastType::Error, 20000, "Can't init Flip Meter Output\nNo usable FG Nvngx Replacement selected" });
+
+        LOG_DEBUG("No Nvngx replacement for the flip meter output, disabling FGOutput");
+        Config::Instance()->FGOutput.set_volatile_value(FGOutput::NoFG);
+        State::Instance().activeFgOutput = Config::Instance()->FGOutput.value_or_default();
+    }
 
     if (State::Instance().activeFgOutput == FGOutput::NoFG)
     {
@@ -418,6 +430,10 @@ HRESULT FGHooks::CreateSwapChain(IDXGIFactory* pFactory, IUnknown* pDevice, DXGI
         else if (State::Instance().activeFgOutput == FGOutput::DLSSG)
         {
             State::Instance().currentFG = new DLSSG_Dx12();
+        }
+        else if (State::Instance().activeFgOutput == FGOutput::FlipMeter)
+        {
+            State::Instance().currentFG = new FlipMeterFG_Dx12();
         }
     }
 
@@ -544,6 +560,10 @@ HRESULT FGHooks::CreateSwapChainForHwnd(IDXGIFactory* pFactory, IUnknown* pDevic
         else if (State::Instance().activeFgOutput == FGOutput::DLSSG)
         {
             State::Instance().currentFG = new DLSSG_Dx12();
+        }
+        else if (State::Instance().activeFgOutput == FGOutput::FlipMeter)
+        {
+            State::Instance().currentFG = new FlipMeterFG_Dx12();
         }
     }
 
@@ -1876,7 +1896,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     sl::FrameToken* localToken = nullptr;
     sl::Result tokenResult = sl::Result::eErrorReflexAPI;
     if (willPresent && fg != nullptr && !fgFeatureActive)
-        state.dlssgDetectedInterpolationCount = 0;
+        state.SetDlssgDetectedInterpolationCount(0);
 
     if (willPresent && fgFeatureActive && state.activeFgOutput == FGOutput::DLSSG)
     {
@@ -1892,6 +1912,24 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                     StreamlineProxy::PCLSetMarker()(sl::PCLMarker::ePresentStart, *localToken);
             }
         }
+    }
+
+    // The game's FSR FG present callback draws its UI on every present, also while frame generation is off
+    // (menus, pause): AMD's swapchain calls it on that path too, so the game's UI went missing there. Present() submits
+    // the UI command list. Only while FG is off: running FG without the mutex above would race with EvaluateState.
+    const bool fsrFgInput = state.activeFgInput == FGInput::FSRFG || state.activeFgInput == FGInput::FSRFG30;
+    const bool fsrFgUiOnly = willPresent && fg != nullptr && !fgFeatureActive && fsrFgInput &&
+                             state.swapchainInteropApi == SwapchainInteropApi::None &&
+                             (!fg->IsActive() || fg->IsPaused());
+
+    if (fsrFgUiOnly)
+    {
+        if (state.activeFgInput == FGInput::FSRFG)
+            ffxPresentCallback();
+        else
+            FSR3FG::ffxPresentCallback();
+
+        fg->Present();
     }
 
     if (willPresent && fgFeatureActive)
@@ -2019,6 +2057,11 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     else
         result = o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, pPresentParameters);
 
+    // PRESENT_END right after the present: OptiScaler's frame limiter waits below, before the Sleep and the next
+    // frame's SIMULATION_START in OnPresentEnd, so its wait is neither the present's time nor the next frame's
+    if (lowLatencyDevice != nullptr)
+        native::lowlatency::OnPresentFinished(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration);
+
     if (xefgContext != nullptr && XeFGProxy::GetLastPresentStatus() != nullptr)
     {
         xefg_swapchain_present_status_t status {};
@@ -2112,7 +2155,8 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
 
     // After frame generation's lock is released: Sleep holds this thread until the next frame should start
     if (lowLatencyDevice != nullptr)
-        native::lowlatency::OnPresentEnd(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration);
+        native::lowlatency::OnPresentEnd(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration,
+                                         native::lowlatency::DxgiPresentMovesOn(result));
 
     LOG_DEBUG("Present finished");
 

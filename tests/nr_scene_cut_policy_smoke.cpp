@@ -69,6 +69,42 @@ int main()
     }
 
     {
+        // Red Dead Redemption 2 on Vulkan, 2026-12-03: cuts found on three evaluates in a row, the game reset on the first
+        Policy p;
+        p.GameReset(100);
+        const Outcome a = p.Found(100, 109, Mode::Act);
+        const Outcome b = p.Found(101, 110, Mode::Act);
+        const Outcome c = p.Found(102, 111, Mode::Act);
+        Check(a.gameFlagged && b.gameFlagged && c.gameFlagged && !c.reset && p.resets == 0 && p.flagged == 3,
+              "a run of cuts the game reset at its start: all flagged, no late reset");
+    }
+
+    {
+        Policy p;
+        p.GameReset(100);
+        p.Found(100, 109, Mode::Act);
+        const Outcome gap = p.Found(103, 112, Mode::Act);
+        Check(!gap.gameFlagged && gap.reset, "a cut two evaluates after a flagged one is another cut");
+    }
+
+    {
+        Policy p;
+        const Outcome a = p.Found(100, 109, Mode::Act);
+        const Outcome b = p.Found(101, 110, Mode::Act);
+        Check(a.reset && !b.gameFlagged && !b.reset && p.silent == 2,
+              "a run of silent cuts: one reset of ours, still silent, kQuiet keeps the rest");
+    }
+
+    {
+        Policy p;
+        p.GameReset(100);
+        p.Found(100, 109, Mode::Act);
+        p.Forget();
+        const Outcome o = p.Found(101, 110, Mode::Act);
+        Check(!o.gameFlagged && o.reset, "Forget() also drops the run of cuts");
+    }
+
+    {
         Policy p;
         p.GameReset(100);
         p.Forget();

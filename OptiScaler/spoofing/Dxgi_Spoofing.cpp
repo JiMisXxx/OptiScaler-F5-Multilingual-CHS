@@ -161,9 +161,12 @@ HRESULT DxgiSpoofing::hkGetDesc1(IDXGIAdapter1* This, DXGI_ADAPTER_DESC1* pDesc)
         auto targetDeviceIdMatches = !Config::Instance()->TargetDeviceId.has_value() ||
                                      Config::Instance()->TargetDeviceId.value() == pDesc->DeviceId;
 
-        // amdxcffx64 needs to see the real AMD vendor id
+        // amdxcffx64 and FFX's FSR4 / ML FG support checks need to see AMD vendor id
         const bool isFfxDriver = caller.starts_with("amdxcffx64");
-        const bool keepRealAmd = isFfxDriver && pDesc->VendorId == VendorId::AMD;
+        const bool isFfxUpscaler = isFfxDriver || caller.starts_with("amd_fidelityfx_upscaler_dx12") ||
+                                   FfxApiProxy::IsCustomUpscalerModule(Util::GetCallerModule(_ReturnAddress()));
+        const bool isFfxFg = caller.starts_with("amd_fidelityfx_framegeneration_dx12");
+        const bool keepRealAmd = (isFfxUpscaler || isFfxFg) && pDesc->VendorId == VendorId::AMD;
 
         if (pDesc->VendorId != VendorId::Microsoft && targetVendorIdMatches && targetDeviceIdMatches && !keepRealAmd &&
             Config::Instance()->DxgiSpoofing.value_or_default() && !SkipSpoofing())
@@ -180,8 +183,7 @@ HRESULT DxgiSpoofing::hkGetDesc1(IDXGIAdapter1* This, DXGI_ADAPTER_DESC1* pDesc)
 #endif
         }
 
-        if (isFfxDriver || caller.starts_with("amd_fidelityfx_upscaler_dx12") ||
-            FfxApiProxy::IsCustomUpscalerModule(Util::GetCallerModule(_ReturnAddress())))
+        if (isFfxUpscaler)
         {
             const auto primaryGpu = IdentifyGpu::getPrimaryGpu();
 

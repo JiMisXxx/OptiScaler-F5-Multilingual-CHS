@@ -189,6 +189,14 @@ enum FpsOverlay : uint32_t
     FpsOverlay_COUNT,
 };
 
+enum FpsOverlayClockMode : uint32_t
+{
+    FpsOverlayClock_Disabled,
+    FpsOverlayClock_12Hour,
+    FpsOverlayClock_24Hour,
+    FpsOverlayClockMode_COUNT,
+};
+
 // Output scaling downscaler
 enum class Scaler : uint32_t
 {
@@ -200,6 +208,8 @@ enum class Scaler : uint32_t
     Kaiser2 = 5,
     Kaiser3 = 6,
     Magic = 7,
+    MitchellNetravali = 8,
+    EwaRobidoux = 9,
     Count
 };
 
@@ -298,7 +308,8 @@ class Config
     CustomOptional<bool> DlssNrRunBeforeSr { false };
     CustomOptional<bool> DlssNrFinishedPicture { false };
     // [DlssNr] MotionSource=auto|game|optical (auto = game): true takes Optical F5Low's flow as NR's motion at the
-    // Finished Picture while the game's own upscaler keeps running (native D3D12; dlssnr/DlssNr_OpticalMotion.h).
+    // Finished Picture while the game's own upscaler keeps running (native D3D12, and native Vulkan with the game's
+    // DLSS; dlssnr/DlssNr_OpticalMotion.h).
     CustomOptional<bool> DlssNrMotionSourceOptical { false };
     // Finished Picture on a game that renders on another queue than it presents on: how the present waits for the
     // frame (DlssNr_CrossQueueGate.h). 0 never (skip frames still rendering, as 0.1.39), 1 always, 2 always except
@@ -321,6 +332,10 @@ class Config
     CustomOptional<uint32_t> DlssNrPrecision { 0 }; // 0 NVIDIA FP8 (default), 4 Experimental NVFP4 hybrid
     CustomOptional<uint32_t> DlssNrVitEvery { 2 };  // NVIDIA model: compute the ViT bottleneck every N-th frame (1 = always; 2 = every other frame, default), reuse it in between
     CustomOptional<uint32_t> DlssNrVitEveryPlain { 2 }; // the same for the plain fp16 kernel set (used by some modified DLSS-NR DLLs); VitEvery is the fp8 set
+    // Not Vulkan (D3D12, and D3D11 with DLSS on 12): reuse the fp8 set through our own copy of the bottleneck too (as
+    // Vulkan does), instead of skipping the run and keeping the DLL's result. Off by default (from TechvibeCoder07, PR
+    // #364).
+    CustomOptional<bool> DlssNrVitReuseCopyFp8 { false };
     // Reuse detail between frames (dlssnr/DlssNrDetailReuse.h, shaders/dlssnr/DlssNr_DetailReuse.inl): run the model
     // every other frame and move the last frame's detail onto the new input in between. D3D12, NR after SR only, and
     // off while frame generation is on. Experimental, off by default.
@@ -360,10 +375,12 @@ class Config
     // pause, so that is the top of the range. (DlssNrDetailReuse::MotionGuard; the default is from in-game
     // measurements: a Witcher 3 run measured 3% while calm and 21% while running.)
     CustomOptional<float> DlssNrDetailReuseMaxDropped { 10.0f };
-    // Scene cuts the game does not flag (dlssnr/DlssNrSceneCut.h, shaders/dlssnr/DlssNr_SceneCut.inl), D3D12 game input:
-    // 0 off, 1 found and counted only (log, menu; the picture is untouched), 2 also acted on (Reuse detail drops the
-    // moved detail on the cut frame, and the model resets when the answer arrives, a few frames later). 1 by default
-    // until in-game counts show how often games leave cuts unflagged and that nothing else reads as one.
+    // Scene cuts the game does not flag (dlssnr/DlssNrSceneCut.h, shaders/dlssnr/DlssNr_SceneCut.inl), the game input
+    // on the D3D12 pass (D3D12 and D3D11 games, Vulkan games with Finished Picture; NR at a Vulkan game's DLSS call
+    // has its own, dlssnr/DlssNr_SceneCut_Vk.inl, at 2 only): 0 off, 1 found and counted only (log, menu; the picture
+    // is untouched), 2 also acted on (Reuse detail drops the moved detail on the cut frame, and the model resets when
+    // the answer arrives, a few frames later). 1 by default until in-game counts show how often games leave cuts
+    // unflagged and that nothing else reads as one.
     CustomOptional<uint32_t> DlssNrSceneCut { 1 };
     // Edit cache (dlssnr/DlssNrEditCache.h, shaders/dlssnr/DlssNr_EditCache.inl): run the model one frame in N and show
     // its last answer, carried along the game's vectors, in between. D3D12, NR after SR only; not together with
@@ -409,7 +426,37 @@ class Config
     CustomOptional<float> DlssNrSkinColour { 1.0f };
     CustomOptional<float> DlssNrEnvironmentDetail { 1.0f };
     CustomOptional<float> DlssNrEnvironmentColour { 1.0f };
+    // Skin softening (mask-driven spiral blur of the NR output, model mask only; off by default). Radius is in pixels
+    // at 1152 output lines (scaled with the output height); all clamped where read (DlssNr_SkinScatter.h).
+    CustomOptional<bool> DlssNrSkinScatter { false };
+    CustomOptional<float> DlssNrSkinScatterStrength { 0.5f };
+    CustomOptional<float> DlssNrSkinScatterRadius { 11.0f };
+    CustomOptional<float> DlssNrSkinScatterDetail { 0.6f };
+    CustomOptional<float> DlssNrSkinScatterRed { 1.0f };
     CustomOptional<bool> DlssNrShowSkinMask { false };
+    // Where the skin controls' mask comes from: 0 auto (the model's mask when the model tap has a fresh one, else the
+    // colour test), 1 colour test, 2 the model's mask (colour test when there is none). Out of range reads as auto.
+    // The model's mask needs [DlssNr] ModelSkinMask=true (restart) and Direct3D 12. See
+    // shaders/dlssnr/DlssNr_SkinMask.h.
+    CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
+    // How steady the model's skin mask is held on a still picture: 0 = off (the raw scores, exactly as before), 1 = the
+    // steadiest. A running average of each token's score before the ramp; a moving or changing token takes the raw
+    // score at once. Out of range or not a number reads as 0.9. See shaders/dlssnr/DlssNr_SkinMask.h.
+    CustomOptional<float> DlssNrSkinMaskStability { 0.9f };
+    // Per-region Local tone / Local structure through the model's own per-pixel control texture (test, Direct3D 12,
+    // needs ModelSkinMask=true and the forwarder from the same release): 0 off, 1 on. On, the model runs in its mode B
+    // (Skin structure no longer applies) and the skin mask of the call before drives the texture (one frame of lag).
+    // The four multipliers scale the Local tone / Local structure sliders for skin and for the rest, 0..3 (the
+    // product is capped at 3).
+    // See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<uint32_t> DlssNrRegionLookMode { 0 };
+    CustomOptional<float> DlssNrRegionToneSkin { 1.0f };
+    CustomOptional<float> DlssNrRegionStructureSkin { 1.0f };
+    CustomOptional<float> DlssNrRegionToneRest { 1.0f };
+    CustomOptional<float> DlssNrRegionStructureRest { 1.0f };
+    // Largest difference between the skin value and the rest value of tone, and of structure, in the per-region look
+    // (model units, 0..3, 3 = no limit in effect). Not a number reads as 1. See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<float> DlssNrRegionLookMaxGap { 1.0f };
     // Depth fade: the final resolve keeps less of NR's result on faraway surfaces, very near ones and sky, from the
     // game's depth (off by default, and a no-op on a frame without depth). Distances are 0..1 on a log scale from the
     // near plane (see shaders/dlssnr/precompile/dlssnr_depthfade.hlsli); strengths are the share of NR's result kept,
@@ -571,6 +618,15 @@ class Config
     // time splits between kernel groups. 3 evaluations out of every 240 are timestamped; off by default.
     CustomOptional<bool> DlssNrKernelProfile { false };
 
+    // Direct3D 12, and Direct3D 11 games whose Neural Rendering runs on the paired Direct3D 12 device (DLSS on 12, not
+    // run there yet): read a skin score per token from inside NVIDIA's Neural Rendering model while it runs
+    // (dlssnr/ModelTap.h). Read once at start. Nothing uses the scores yet; off by default.
+    CustomOptional<bool> DlssNrModelSkinMask { false };
+    // The model tap's reader tries any model whose launches pass its structural checks (default), tagged "unverified
+    // model" when it is not on the table of tested ones or has other weights; false reads only tested models with the
+    // stock weights, as before. Read once at start.
+    CustomOptional<bool> DlssNrModelSkinMaskAnyModel { true };
+
     // 0 off, 1 the picture the model was shown, 2 its raw answer, 3 what it changed, amplified.
     CustomOptional<uint32_t> DlssNrDebugView { 0 };
 
@@ -667,6 +723,12 @@ class Config
     // frame on each axis (centre < work <= 100); offset moves the centre band and shift moves pixels between the two
     // edges, both in percent of the frame. Out-of-range values leave compression off (the menu says why).
     CustomOptional<bool> DlssNrSpatialCompression { false };
+    // Smooth curve: the squeeze starts gently at the edge of the middle (no visible step in fog or haze); the named
+    // layouts then use a smaller middle unless auto-adjust is off. Area packing: the packed colour averages the whole
+    // native area under each pixel instead of a 5-tap filter. Both off by default (from TechvibeCoder07, PR #364).
+    CustomOptional<bool> DlssNrSpatialSmoothCurve { false };
+    CustomOptional<bool> DlssNrSpatialAutoAdjustCenter { true };
+    CustomOptional<bool> DlssNrSpatialAreaPacking { false };
     CustomOptional<float> DlssNrSpatialCenterX { 80.0f };
     CustomOptional<float> DlssNrSpatialCenterY { 80.0f };
     CustomOptional<float> DlssNrSpatialWorkX { 90.0f };
@@ -819,6 +881,13 @@ class Config
     // moves). Applied when the motion estimate starts and when the menu changes it.
     CustomOptional<native::motion::Profile> DlssNrNativeMotionProfile { native::motion::Profile::Default };
     CustomOptional<std::string> DlssNrNativeMotionProfileCustom { std::string() };
+    // NativeMotionFill: content that just came into the picture takes the camera's motion (always), and on frames
+    // without depth the motion estimate also checks each vector both ways (forward-backward consistency) and refills
+    // the ones that fail from nearby trusted ones of the same look (jump flooding) (OpticalFlowDx12::Settings::
+    // offscreenModel, validityFill). On by default (about 0.2 ms at 1440p without depth, almost nothing with depth);
+    // false turns all of it off, whatever the motion profile. Applied when the
+    // motion estimate starts and when the menu changes it.
+    CustomOptional<bool> DlssNrNativeMotionFill { true };
     // NativeMotion: estimates the optical flow of the finished picture on the GPU while the game makes no upscaler
     // call, feeding NativeInput/NativeUpscaler below (on its own it estimates but feeds nothing). Changes apply at
     // once. Set by the menu's mode selector (dlssnr/DlssNr_NativeMode.h). See native/NativeDriverDx12.h and
@@ -835,12 +904,13 @@ class Config
     // when unset) as a synthetic upscaler call (render size == output size, no jitter: no reconstruction; the backend's
     // pass runs only with NativeUpscalerPass true), so frame generation with the Upscaler input works in a
     // game that never calls an upscaler. Takes
-    // priority over NativeInput. Changes apply at once. In a D3D11 game, FGInput=Upscaler replaces the game's swap chain
-    // with with_dx12::Dx11wDx12SC; this and NativeInput then run from its present (native/NativeDriverDx11.cpp's
-    // OnFGPresent, with_dx12/dx11_with_dx12_sc.cpp's _ApplyNativeInputToFGBackBuffer), while Finished Picture NR (the
-    // D3D12 swap chain path) does nothing there. The menu's "NR + frame generation" mode (Optical F5Low page): it
-    // sets NativeDepthFinder, NativeMotion and this together, clears NativeInput, and switches NR Pass at: off Finished
-    // Picture if it was on (see dlssnr/DlssNr_NativeMode.h). See native/VirtualUpscalerDriver.h.
+    // priority over NativeInput. Changes apply at once. In a D3D11 game, FGInput=Upscaler replaces the game's swap
+    // chain with with_dx12::Dx11wDx12SC; this and NativeInput then run from its present (native/NativeDriverDx11.cpp's
+    // OnFGPresent, with_dx12/dx11_with_dx12_sc.cpp's _ApplyNativeInputToFGBackBuffer); Finished Picture on a D3D11 game
+    // that calls its own upscaler runs there too, before frame generation (RunGameGuides). The menu's "NR + frame
+    // generation" mode (Optical F5Low page): it sets NativeDepthFinder, NativeMotion and this together, clears
+    // NativeInput, and switches NR Pass at: off Finished Picture if it was on (see dlssnr/DlssNr_NativeMode.h). See
+    // native/VirtualUpscalerDriver.h.
     CustomOptional<bool> DlssNrNativeUpscaler { false };
     // NativeUpscalerPass: with NativeUpscaler on, whether the upscaler backend evaluates the picture (Neural Rendering on
     // or off). Auto (unset) and false: it does not. The backend only keeps frame generation's Upscaler input alive, and
@@ -851,8 +921,9 @@ class Config
     // generation from that call. The Vulkan present bridge (native/VkPresentBridge.h) puts frame generation's D3D12
     // swapchain on the window, and the game's upscaler runs through a Vulkan-on-D3D12 backend (DLSS_on12, FFX_on12,
     // FSR21_on12) on the bridge's device, whose evaluate hands frame generation the game's motion vectors, depth and
-    // output (upscalers/IFeature_VkwDx12.cpp). No Optical F5Low motion. The Frame Generation page's Vulkan route
-    // "Bridge, game's upscaler".
+    // output (upscalers/IFeature_VkwDx12.cpp). No Optical F5Low motion. Finished Picture runs on it: the evaluate keeps
+    // the game's guides first and NR runs at the game's present, before the bridge hands the picture to frame
+    // generation (native/NativeDriverVk.cpp). The Frame Generation page's Vulkan route "Bridge, game's upscaler".
     CustomOptional<bool> DlssNrNativeFrameGenerationOnly { false };
     // NativeLowLatencyBoost: Reflex's Boost with it (the GPU keeps its clocks up between frames), also for DLSS frame
     // generation's Streamline Reflex on an Optical F5Low game. NVIDIA Reflex only: XeLL, Anti-Lag 2 and LatencyFlex
@@ -1040,6 +1111,8 @@ class Config
     CustomOptional<SharpenShader> SharpnessShader { SharpenShader::RCAS };
     CustomOptional<bool> OverrideSharpness { false };
     CustomOptional<float> Sharpness { 0.4f };
+    // Sharpen Neural Rendering's result instead of the upscaler's (D3D12: OptiScaler's upscalers and Optical F5Low)
+    CustomOptional<bool> SharpenAfterNr { false };
 
     // RCAS
     CustomOptional<bool> RcasEnabled { false };
@@ -1050,6 +1123,11 @@ class Config
     CustomOptional<float, NoDefault> DADepthScale;
     CustomOptional<float, NoDefault> DADepthBias;
     CustomOptional<bool, NoDefault> DAClampOutput;
+
+    // Neural (BaBa) sharpening
+    CustomOptional<int> BabaModel { 0 };             // 0 Model A (standard), 1 Model B (edge-enhanced)
+    CustomOptional<float> BabaEdgeResponse { 0.0f }; // -1 smooths edges, +1 enhances them, 0 uniform
+    CustomOptional<int> BabaDebugView { 0 };         // 0 normal, 1 sharpening map, 2 residual map
 
     // MAS
     CustomOptional<bool> MotionSharpnessEnabled { false };
@@ -1085,6 +1163,8 @@ class Config
     /// 3 +Upscaler Time, 4 +Frame Time Graph, 5 +Upscaler Time Graph
     /// 6 +Reflex timings
     CustomOptional<FpsOverlay> FpsOverlayType { FpsOverlay_JustFPS };
+    /// 0 Disabled, 1 12-hour clock, 2 24-hour clock (Simple and above)
+    CustomOptional<FpsOverlayClockMode> FpsOverlayClock { FpsOverlayClock_Disabled };
     CustomOptional<int> FpsShortcutKey { VK_PRIOR };
     CustomOptional<int> FpsCycleShortcutKey { VK_NEXT };
     CustomOptional<bool> FpsOverlayHorizontal { false };
@@ -1233,12 +1313,12 @@ class Config
     CustomOptional<bool> FsrNonLinearPQ { false };
     CustomOptional<bool> FsrAgilitySDKUpgrade { false };
 
-    // These default values will be overwritten at upscaler init time with optimized values
-    CustomOptional<float> FsrVelocity { 1.0f };
-    CustomOptional<float> FsrReactiveScale { 1.0f };
-    CustomOptional<float> FsrShadingScale { 1.0f };
+    // Stability preset values
+    CustomOptional<float> FsrVelocity { 0.5f };
+    CustomOptional<float> FsrReactiveScale { 0.333f };
+    CustomOptional<float> FsrShadingScale { 0.5f };
     CustomOptional<float> FsrAccAddPerFrame { 0.333f };
-    CustomOptional<float> FsrMinDisOccAcc { -0.333f };
+    CustomOptional<float> FsrMinDisOccAcc { 0.0f };
 
     // FSR4
     // Overrides the FSR 4 support detected for the GPU
@@ -1355,6 +1435,7 @@ class Config
     CustomOptional<bool> FGMakeDepthCopy { true };
     CustomOptional<bool> FGResourceFlip { false };
     CustomOptional<bool> FGResourceFlipOffset { false };
+    CustomOptional<bool> FGHudlessFlip { false };
     CustomOptional<bool> FGAlwaysCaptureFSRFGSwapchain { false };
 
     CustomOptional<int, NoDefault> FGRectLeft;
@@ -1416,6 +1497,9 @@ class Config
     CustomOptional<bool> FGXeFGIgnoreInitChecks { false };
     CustomOptional<int> FGXeFGMaxInterpolations { 5 };
     CustomOptional<int> FGXeFGInterpolationCount { 1 };
+
+    // Flip Meter output (framegen/flipmeter): generated frames per game frame
+    CustomOptional<int> FGFlipMeterInterpolationCount { 1 };
     CustomOptional<bool> FGXeFGDynamicMFG { false };          // Count picked per frame, up to the InterpolationCount
     CustomOptional<float> FGXeFGFramerateTargetDMFG { 0.0f }; // 0: the FPS limit, else just under the refresh rate
     CustomOptional<int> FGXeFGRoundingDMFG { 1 };             // 0 at most, 1 around, 2 at least the target
@@ -1449,7 +1533,6 @@ class Config
     // https://github.com/artur-graniszewski/dlss-enabler-main/blob/a92464d468eb0d91ae17befa66c6bf6229f20b9f/Utils/DlssgProxy.cpp#L1033
     CustomOptional<uint32_t> NvngxFGDispatchFlags { 0x10000000 }; // IGNORE_UI_TEXTURE
     CustomOptional<bool> NvngxFGShowDebug { false };
-    CustomOptional<bool> NvngxFGDisableHudless { false };
 
     // fakenvapi
     CustomOptional<bool> UseFakenvapi { true };
@@ -1500,6 +1583,7 @@ class Config
     CustomOptional<bool> OverrideVsync { false };
     CustomOptional<bool, NoDefault> ForceVsync;
     CustomOptional<UINT> VsyncInterval { 0 };
+    CustomOptional<int, NoDefault> VulkanPresentMode; // VkPresentModeKHR
 
     // Old configs for compat reasons
     CustomOptional<bool, NoDefault> _DONTUSE_Fsr4ForceEnableInt8;

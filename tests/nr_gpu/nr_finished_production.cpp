@@ -46,7 +46,8 @@ class ProductionBase
     std::vector<CD3DX12_DESCRIPTOR_RANGE1> _descriptorRanges;
     ProductionBase(std::string name, ID3D12Device* device) : _name(name), _device(device) {}
     ~ProductionBase() { SAFE_RELEASE(_rootSignature); }
-    ComPtr<ID3DBlob> CompileShader(const char*, const char*, const char*) { throw std::runtime_error("Unexpected source compilation"); }
+    // Same signature as production (Shader_Common.h): an owned blob the caller attaches
+    ID3DBlob* CompileShader(const char*, const char*, const char*) { throw std::runtime_error("Unexpected source compilation"); }
     static DXGI_FORMAT TranslateTypelessFormats(DXGI_FORMAT);
     static bool CreateComputeShader(ID3D12Device*, ID3D12RootSignature*, ID3D12PipelineState**, ID3DBlob*, D3D12_SHADER_BYTECODE);
     bool CreateComputePipeline(ID3D12Device*, ID3D12PipelineState**, const void*, size_t, const char*);
@@ -61,7 +62,7 @@ class ProductionBase
 class ProductionCompose : public ProductionBase
 {
   public:
-    static constexpr uint32_t kSrvCount = 6, kUavCount = 2;
+    static constexpr uint32_t kSrvCount = 7, kUavCount = 2;
     FrameDescriptorHeap _frameHeaps[DLSSNR_NUM_OF_HEAPS];
     ID3D12Resource* _constantBuffers[DLSSNR_NUM_OF_HEAPS] {};
     uint32_t _heapIndex = 0, _numThreadsX = 8, _numThreadsY = 8;

@@ -3,11 +3,17 @@
 
 #include "DlssNr.h"
 #include "DlssNr_ExposureScan.h"
+#include "DlssNr_FinishedDx11Rules.h"
+#include "DlssNr_FinishedVk.h"
 #include "DlssNr_LookPresets.h"
 #include "DlssNr_NativeBlend.h"
 #include "DlssNr_Profiles.h"
 #include "DlssNr_StreamlinePicture.h"
 #include "DlssNr_SuperiorScaling.h"
+#include "ModelTap.h"
+#include <shaders/dlssnr/DlssNr_SkinMask.h>
+#include <shaders/dlssnr/DlssNr_RegionLook.h>
+#include <shaders/dlssnr/DlssNr_SkinScatter.h>
 #include "DlssNr_Weights.h"
 #include "PassProfiles.h"
 #include "DlssNrNative.h"
@@ -1543,11 +1549,27 @@ static bool IsNativeDx12Game()
            (!feature || (feature->Api() == API::DX12 && !feature->IsWithDx12()));
 }
 
-// Finished Picture runs on a native DirectX 12 game and on a native Vulkan one; not through dxvk (Direct3D 11 calls) or
-// a bridge (the Vulkan frame generation bridge, a Direct3D 11 or Vulkan game on a Direct3D 12 backend).
+// Finished Picture runs on a native DirectX 12 game, a native Vulkan one, and a Direct3D 11 one whose upscaler runs on
+// D3D11 or w/Dx12 (dlssnr/DlssNr_FinishedDx11Rules.h); not on dxvk, nor a Vulkan game on a Direct3D 12 backend.
+static DlssNr::FinishedDx11Rules::Availability FinishedPictureAvailability(IFeature* feature)
+{
+    return DlssNr::FinishedDx11Rules::FinishedPictureAvailability(
+        feature != nullptr, State::Instance().api == API::DX11, VkPresentBridge::DxvkGame(),
+        feature != nullptr && feature->IsWithDx12(),
+        feature != nullptr && (feature->Api() == API::DX12 || feature->Api() == API::Vulkan));
+}
+
 static bool FinishedPictureGame(IFeature* feature)
 {
-    return !feature || (!feature->IsWithDx12() && (feature->Api() == API::DX12 || feature->Api() == API::Vulkan));
+    return FinishedPictureAvailability(feature) == DlssNr::FinishedDx11Rules::Availability::Available;
+}
+
+// The menu line for a game Finished Picture does not run on
+static const char* FinishedPictureUnavailableText(IFeature* feature)
+{
+    return FinishedPictureAvailability(feature) == DlssNr::FinishedDx11Rules::Availability::NotOnDxvk
+               ? "Finished Picture is not available on dxvk."
+               : "Finished Picture needs a native DirectX 12, DirectX 11 or Vulkan game.";
 }
 
 // The game's own frame generation runs with no picture handoff, so NR on the finished picture pauses every frame.
@@ -1594,7 +1616,7 @@ static void RenderRunningStatus(Config* config, const NrCommon& nr)
             else if (ImGui::SmallButton("Retry"))
                 RetryNr();
         }
-        else if (feature && feature->Api() == API::DX11 && !feature->IsWithDx12())
+        else if (feature && feature->Api() == API::DX11 && !feature->IsWithDx12() && !finishedPicture)
         {
             ImGui::TextWrapped("NR needs the D3D12 bridge on D3D11. Choose an upscaler marked w/Dx12 and restart.");
         }
@@ -1917,12 +1939,9 @@ static bool RenderDetailReuseToggle(Config* config)
 // SceneCut=1, where it only counts; the checkbox is 2, where it also acts. 0 (nothing runs) is set in the ini.
 static void RenderSceneCutToggle(Config* config)
 {
-    if (DlssNr::IsRunningVk())
-    {
-        ImGui::TextDisabled("Scene cuts the game does not flag: D3D12 games only");
-        return;
-    }
-
+    // NR at a Vulkan game's own DLSS call has its own detector (dlssnr/DlssNr_SceneCut_Vk.inl), which runs only with
+    // the checkbox on; everywhere else the D3D12 pass's does, counting from SceneCut=1
+    const bool vulkanSeam = DlssNr::IsRunningVk();
     const uint32_t setting = config->DlssNrSceneCut.value_or_default();
     bool act = setting >= 2;
 
@@ -1931,13 +1950,20 @@ static void RenderSceneCutToggle(Config* config)
         config->DlssNrSceneCut = act ? 2u : 1u;
     ImGui::EndDisabled();
 
-    HelpMarker("Restarts NR on camera cuts the game doesn't report, so the old scene doesn't fade through. Off: cuts "
-               "are only counted below, to show whether this game needs it. D3D12 only.");
+    HelpMarker(vulkanSeam
+                   ? "Restarts NR on camera cuts the game doesn't report, so the old scene doesn't fade through. On a "
+                     "Vulkan game with NR at its DLSS call the detector runs only while this is on (not checked in a "
+                     "game yet)."
+                   : "Restarts NR on camera cuts the game doesn't report, so the old scene doesn't fade through. Off: "
+                     "cuts are only counted below, to show whether this game needs it. D3D12 and D3D11 games, and "
+                     "Vulkan games with Finished Picture.");
 
-    const DlssNr::SceneCutInfo status = DlssNr::SceneCutStatus();
+    const DlssNr::SceneCutInfo status = vulkanSeam ? DlssNr::SceneCutStatusVk() : DlssNr::SceneCutStatus();
 
     if (setting == 0)
         ImGui::TextDisabled("Scene cuts: off (SceneCut=0)");
+    else if (vulkanSeam && !act)
+        ImGui::TextDisabled("Scene cuts: not looked for on Vulkan until the box is ticked");
     else if (status.failed)
         ImGui::TextDisabled("Scene cuts: the detector could not start (see the log)");
     else if (status.found == 0)
@@ -1975,8 +2001,11 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
     const bool nrOptical = config->DlssNrMotionSourceOptical.value_or_default();
     const bool fgOptical = config->FGMotionSourceOptical.value_or_default();
     const bool dx12 = IsNativeDx12Game() && State::Instance().swapchainApi == API::DX12;
+    // Neural Rendering's choice also on a native Vulkan game (its Finished Picture from the game's DLSS guides,
+    // native/NativeDriverVk.cpp); frame generation's is D3D12 only
+    const bool nativeVulkan = State::Instance().swapchainApi == API::Vulkan && !VkPresentBridge::DxvkGame();
 
-    if (!dx12 && !nrOptical && !fgOptical)
+    if (!dx12 && !nativeVulkan && !nrOptical && !fgOptical)
         return;
 
     auto card = ScopedCollapsingHeader("Motion for the game's upscaler", ImGuiTreeNodeFlags_DefaultOpen);
@@ -1990,7 +2019,10 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
     const char* const notNative = "Optical F5Low motion needs a native DirectX 12 game.";
     const char* const noUpscaler = "Optical F5Low motion here is for a game that runs its own upscaler (DLSS, FSR or "
                                    "XeSS on in the game). Without one, use the Mode card above.";
-    const bool gameUpscaler = GenericDepthDx12::GameCallsUpscaler();
+    // On Vulkan, Finished Picture takes the guides of the game's DLSS calls only (DlssNr_FinishedVk.h)
+    const bool gameUpscaler =
+        nativeVulkan ? DlssNr::FinishedVk::Recent(State::Instance().vulkanPresentCount.load(std::memory_order_relaxed))
+                     : GenericDepthDx12::GameCallsUpscaler();
 
     // One combo: greyed with the reason while off and refused (`blocks`), the reason below it while on
     const auto combo =
@@ -2012,15 +2044,22 @@ static void RenderGameUpscalerMotion(Config* config, const NrCommon& nr)
     {
         const bool beforeSr =
             config->DlssNrRunBeforeSr.value_or_default() || config->DlssNrDeferredDlss.value_or_default();
-        const char* refusal = !dx12 ? notNative
-                              : !nr.enabled || !nr.finishedPicture
-                                  ? "Optical F5Low motion for Neural Rendering needs Neural Rendering on at the "
-                                    "Finished Picture (NR Options)."
-                              : beforeSr ? "Optical F5Low motion for Neural Rendering does not work with \"Run the "
-                                           "model before Super Resolution\": the motion is measured on the finished "
-                                           "picture."
-                              : !gameUpscaler ? noUpscaler
-                                              : nullptr;
+        const char* refusal =
+            !dx12 && !nativeVulkan
+                ? "Optical F5Low motion for Neural Rendering needs a native DirectX 12 or Vulkan game."
+            : !nr.enabled || !nr.finishedPicture
+                ? "Optical F5Low motion for Neural Rendering needs Neural Rendering on at the "
+                  "Finished Picture (NR Options)."
+            : beforeSr ? "Optical F5Low motion for Neural Rendering does not work with \"Run the "
+                         "model before Super Resolution\": the motion is measured on the finished "
+                         "picture."
+            : nativeVulkan && VkPresentBridge::IsUp()
+                ? "Optical F5Low motion for Neural Rendering does not run through the Vulkan frame generation "
+                  "bridge yet: Neural Rendering follows the game's motion there."
+            : !gameUpscaler ? (nativeVulkan ? "Optical F5Low motion here is for a Vulkan game that runs its own "
+                                              "DLSS (on in the game). Without it, use the Mode card above."
+                                            : noUpscaler)
+                            : nullptr;
         combo("Motion for Neural Rendering##nrmotionsource", config->DlssNrMotionSourceOptical, refusal,
               refusal != nullptr,
               "The motion Neural Rendering follows from frame to frame.\n"
@@ -2778,7 +2817,7 @@ static void RenderStatusPage(Config* config, float /*menuResScale*/, const NrCom
                    "instead.");
 
         if (blendUnsupported && !nativeBlend)
-            ImGui::TextWrapped("Finished Picture needs a native DirectX 12 or Vulkan game.");
+            ImGui::TextWrapped("%s", FinishedPictureUnavailableText(State::Instance().currentFeature));
 
         // Not greyed: the player may turn the game's frame generation off afterwards.
         if (GameFgPausesFinishedPicture())
@@ -3710,7 +3749,8 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
                    "After Super Resolution (default): on the upscaled picture.\n"
                    "Before Super Resolution: on the smaller picture; cheaper.\n"
                    "Finished Picture: after the game's effects; may help green noise, but also changes HUD and menus "
-                   "(DirectX 12 and native Vulkan). On DirectX 12, with native Streamline 2 frame generation and a "
+                   "(DirectX 12, DirectX 11 without OptiScaler's frame generation, and native Vulkan; not on dxvk). "
+                   "On DirectX 12, with native Streamline 2 frame generation and a "
                    "registered application-picture handoff, NR runs before interpolation; otherwise it pauses. With "
                    "Optical F5Low's upscaler pass and XeFG or F5Low frame generation, NR runs on the pass's output "
                    "instead, before frame generation. On Vulkan it needs frame generation off, and does not run "
@@ -3722,7 +3762,7 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         {
             // A native Vulkan game runs it too (dlssnr/DlssNr_FinishedVk.h): its status line is NR's own, below
             if (!FinishedPictureGame(State::Instance().currentFeature))
-                ImGui::TextWrapped("Finished Picture needs a native DirectX 12 or Vulkan game.");
+                ImGui::TextWrapped("%s", FinishedPictureUnavailableText(State::Instance().currentFeature));
             else if (GameFgPausesFinishedPicture())
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, kWarnAmber);
@@ -4403,6 +4443,8 @@ static void RenderPostLutSection(Config* config)
 // history once); every edit goes through Spatial::Constrain, the same limits the runtime checks against.
 static void StoreSpatialSettings(Config* config, const DlssNr::Spatial::Settings& s)
 {
+    config->DlssNrSpatialSmoothCurve = s.smoothCurve;
+    config->DlssNrSpatialAreaPacking = s.areaPacking;
     config->DlssNrSpatialCenterX = s.centerX;
     config->DlssNrSpatialCenterY = s.centerY;
     config->DlssNrSpatialWorkX = s.workX;
@@ -4448,13 +4490,69 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
         return;
 
     Sp::Settings settings = Sp::ReadSettings(*config);
+    const bool autoAdjust = config->DlssNrSpatialAutoAdjustCenter.value_or_default();
     const float scale = EdgeCompressionScale(config, nr);
-    const int matched = Sp::MatchedLayout(settings);
+    int matched = Sp::MatchedLayout(settings, autoAdjust);
+
+    // The sharp middle a named layout uses: smaller with the smooth curve while auto-adjust is on
+    const auto activeCenter = [&](const Sp::NamedLayout& n)
+    { return settings.smoothCurve && autoAdjust ? n.smoothCenter : n.center; };
+
+    bool smoothCurve = settings.smoothCurve;
+    if (ImGui::Checkbox("Smooth curve##edgecompression", &smoothCurve))
+    {
+        settings.smoothCurve = smoothCurve;
+
+        // On a named layout, pick its middle for the new curve
+        if (matched >= 0 && autoAdjust)
+            Sp::ApplyNamedLayout(settings, matched, true);
+
+        Sp::Constrain(settings, scale);
+        StoreSpatialSettings(config, settings);
+        matched = Sp::MatchedLayout(settings, autoAdjust);
+    }
+
+    HelpMarker(
+        "The squeeze starts gently at the border of the sharp middle, so there is no visible box or step in fog, "
+        "haze or smooth skies. It squeezes the outer edges harder, so the layouts use a smaller sharp middle "
+        "with it (Balanced: 50 instead of 80).");
+
+    if (settings.smoothCurve)
+    {
+        bool autoAdjustValue = autoAdjust;
+        if (ImGui::Checkbox("Smaller middle for the smooth curve##edgecompression", &autoAdjustValue))
+        {
+            config->DlssNrSpatialAutoAdjustCenter = autoAdjustValue;
+
+            if (matched >= 0)
+            {
+                Sp::ApplyNamedLayout(settings, matched, autoAdjustValue);
+                Sp::Constrain(settings, scale);
+                StoreSpatialSettings(config, settings);
+            }
+
+            matched = Sp::MatchedLayout(settings, autoAdjustValue);
+        }
+
+        HelpMarker(
+            "On: picking a layout uses its smaller sharp middle for the smooth curve. Off: the layouts keep their "
+            "usual middle.");
+    }
+
+    bool areaPacking = settings.areaPacking;
+    if (ImGui::Checkbox("Area packing##edgecompression", &areaPacking))
+    {
+        settings.areaPacking = areaPacking;
+        StoreSpatialSettings(config, settings);
+    }
+
+    HelpMarker("Each pixel of the squeezed picture averages all of the frame it covers instead of a few samples. Less "
+               "shimmer on fine detail near the edges, a little more GPU time there.");
 
     char preview[48];
     if (matched >= 0)
         std::snprintf(preview, sizeof(preview), "%s (%.0f / %.0f)", Sp::kNamedLayouts[matched].name,
-                      Sp::kNamedLayouts[matched].center, Sp::kNamedLayouts[matched].work);
+                      activeCenter(Sp::kNamedLayouts[matched]), Sp::kNamedLayouts[matched].work);
     else
         std::snprintf(preview, sizeof(preview), "Custom");
 
@@ -4463,13 +4561,13 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
         for (int i = 0; i != 3; ++i)
         {
             char item[48];
-            std::snprintf(item, sizeof(item), "%s (%.0f / %.0f)", Sp::kNamedLayouts[i].name, Sp::kNamedLayouts[i].center,
-                          Sp::kNamedLayouts[i].work);
+            std::snprintf(item, sizeof(item), "%s (%.0f / %.0f)", Sp::kNamedLayouts[i].name,
+                          activeCenter(Sp::kNamedLayouts[i]), Sp::kNamedLayouts[i].work);
 
             if (ImGui::Selectable(item, matched == i))
             {
                 // Picking a layout is also the reset: it puts every advanced value back to that layout's own.
-                Sp::ApplyNamedLayout(settings, i);
+                Sp::ApplyNamedLayout(settings, i, autoAdjust);
                 Sp::Constrain(settings, scale);
                 StoreSpatialSettings(config, settings);
             }
@@ -4528,14 +4626,14 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
 
         {
             const auto r = range(1.0f, settings.workX - 0.5f);
-            changed |= DeferredSlider("Sharp middle width", &config->DlssNrSpatialCenterX, r.first, r.second, 80.0f,
-                                      "%.1f%%");
+            changed |= DeferredSlider("Sharp middle width", &config->DlssNrSpatialCenterX, r.first, r.second,
+                                      activeCenter(Sp::kNamedLayouts[Sp::kDefaultLayout]), "%.1f%%");
             HelpMarker("Width of the full-sharpness middle. Higher: more stays sharp, saves less. Lower: saves more.");
         }
         {
             const auto r = range(1.0f, settings.workY - 0.5f);
-            changed |= DeferredSlider("Sharp middle height", &config->DlssNrSpatialCenterY, r.first, r.second, 80.0f,
-                                      "%.1f%%");
+            changed |= DeferredSlider("Sharp middle height", &config->DlssNrSpatialCenterY, r.first, r.second,
+                                      activeCenter(Sp::kNamedLayouts[Sp::kDefaultLayout]), "%.1f%%");
             HelpMarker("Height of the full-sharpness middle. Higher: more stays sharp, saves less. Lower: saves "
                        "more.");
         }
@@ -4822,8 +4920,10 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
 
         if (scalePercent > 100)
         {
-            static const char* dsNames[] = { "FSR1",     "Bicubic", "Catmull-Rom", "Lanczos2",
-                                             "Lanczos3", "Kaiser2", "Kaiser3",     "MAGIC" };
+            static const char* dsNames[] = {
+                "FSR1",    "Bicubic", "Catmull-Rom", "Lanczos2",           "Lanczos3",
+                "Kaiser2", "Kaiser3", "MAGIC",       "Mitchell-Netravali", "EWA Robidoux"
+            };
             int ds = (int) config->DlssNrScalingDownscaler.value_or_default();
             if (ds < 0 || ds >= IM_ARRAYSIZE(dsNames))
                 ds = (int) Scaler::Lanczos3;
@@ -4909,9 +5009,13 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
 
         if (DlssNrInput::Any(styles))
         {
-            changed |= ImGui::Checkbox("Faces only (skin colours)##inputstyle", &styles.facesOnly);
-            HelpMarker("Apply the input styles only where the colour looks like skin (the same colour test as Skin "
-                       "protection; warm materials can match too, coloured light can hide skin).");
+            changed |= ImGui::Checkbox("Faces only (skin mask)##inputstyle", &styles.facesOnly);
+            HelpMarker("Apply the input styles only on skin, by the same mask as the skin controls (Colour: skin and "
+                       "environment, mask source). By colour, warm materials can match too and coloured light can hide "
+                       "skin; the model's mask (Direct3D 12, ModelSkinMask) follows faces, arms and hands. The model's "
+                       "mask here is the one made one frame earlier (it is made whenever Faces only is on, with or "
+                       "without the "
+                       "skin controls); with Compress screen edges on, the styles use the colour test.");
         }
 
         if (changed)
@@ -5316,6 +5420,13 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
 }
 
 // Model passes and Colour.
+// Said under the Skin structure controls while the per-region look really runs: the model's second mode ignores them
+static void NoteSkinStructureUnused()
+{
+    if ((DlssNrRegionLook::Why) DlssNrRegionLook::gStatusWhy.load() == DlssNrRegionLook::Why::None)
+        ImGui::TextColored(kWarnAmber, "Not used while Tone and structure per region is on");
+}
+
 static void RenderPassesPage(Config* config, float menuResScale)
 {
     ImGui::PushItemWidth(220.0f * menuResScale);
@@ -5416,6 +5527,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
             config->DlssNrAutoMask = mask;
         HelpMarker("Uses the model's own skin detection for Skin structure. Accuracy varies. Separate from the "
                    "colour mask below.");
+        NoteSkinStructureUnused();
     }
 
     // Pass 2 and Pass 3: the same controls on their own keys, each only while that pass runs
@@ -5442,6 +5554,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##mask"))
             autoMask = std::optional<bool> {};
+        NoteSkinStructureUnused();
     };
 
     if (runningPasses >= 2)
@@ -5479,45 +5592,284 @@ static void RenderPassesPage(Config* config, float menuResScale)
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##mask"))
             settings.autoMask = std::optional<bool> {};
+        NoteSkinStructureUnused();
     }
 
     ImGui::TextWrapped(
         "Pass settings apply to SR and RR on DX12 and native Vulkan. The driver-proxy backend supports one pass.");
 
-    if (NrCard card("Colour: skin and environment (final edit)", menuResScale, false); card.IsOpen())
+    // The skin mask the controls below read: where it comes from, how steady it is, and a preview. It is used by the
+    // strength sliders, the input styles' Faces only and the per-region look, so it is not behind any of their
+    // switches.
+    const bool vulkanApi = State::Instance().api == API::Vulkan; // the Vulkan paths never run the model's mask
+    if (NrCard card("Skin mask", menuResScale, false); card.IsOpen())
     {
-        ImGui::TextWrapped("Select skin by colour and adjust the final NR effect separately for skin and scenery. "
-                           "Selection can be inaccurate; check Preview.");
-        bool filter = config->DlssNrSkinProtection.value_or_default();
-        if (ImGui::Checkbox("Separate skin / environment controls", &filter))
-            config->DlssNrSkinProtection = filter;
-        ImGui::BeginDisabled(!filter);
-        bool tone = config->DlssNrSkinToneEnabled.value_or_default();
-        if (ImGui::Checkbox("Allow skin tone / colour changes", &tone))
-            config->DlssNrSkinToneEnabled = tone;
-        HelpMarker("Allow NR colour changes in the selected skin region. Turn off to preserve its colour; detail can "
-                   "still change.");
-        const auto slider = [](const char* label, auto& option)
+        static const char* sourceNames[] = { "Auto", "Colour test", "Model's skin mask" };
+        int source = (int) DlssNrSkinMask::ClampSource(config->DlssNrSkinMaskSource.value_or_default());
+        if (ImGui::Combo("Mask source", &source, sourceNames, IM_ARRAYSIZE(sourceNames)))
+            config->DlssNrSkinMaskSource = (uint32_t) source;
+        HelpMarker("Where the skin / non-skin split comes from, for these controls and the input styles' Faces only. "
+                   "Colour test: a guess from the colour (warm floors and walls match, dark skin can miss). Model's "
+                   "skin mask: read from inside NVIDIA's Neural Rendering model, follows faces, arms and hands. It "
+                   "is Direct3D 12 only and needs ModelSkinMask=true in OptiScaler.ini (a restart); without it the "
+                   "colour test is used, said below. Auto: the model's mask when it is running, else the colour test.");
+
+        // Which one is really in use, so a choice never silently differs from what runs
+        const auto why = (DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load();
+        const bool seen = DlssNrSkinMask::gStatusSeen.load() || vulkanApi;
+        const bool inUse = !vulkanApi && seen && why == DlssNrSkinMask::Why::None;
+        // The reason a model mask is not in use is said once: as the warning when the model's mask was asked for,
+        // else as the plain "Mask in use" line
+        if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
+                               vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
+        else if (vulkanApi)
+            ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
+        else if (seen)
+            ImGui::TextDisabled("Mask in use: %s", DlssNrSkinMask::WhyText(why));
+        else
+            ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
+        ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
+
+        float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
+        if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))
+            config->DlssNrSkinMaskStability = DlssNrSkinMask::ClampStability(stability);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##maskstability"))
+            config->DlssNrSkinMaskStability = DlssNrSkinMask::kDefaultStability;
+        HelpMarker(std::format("How steady the model's skin mask is on a still picture. The model's skin score wobbles "
+                               "a little from frame to frame, and the mask flickers where it hovers near its "
+                               "threshold. Higher: more stable on a still picture, slightly slower to follow slow "
+                               "changes (a moving or quickly changing area follows at once). Default {:.1f}. Near "
+                               "1.0, slow-moving areas (1 to 4 pixels per frame) ghost more. 0 = off. Only the "
+                               "model's mask is steadied.",
+                               DlssNrSkinMask::kDefaultStability)
+                       .c_str());
+
+        // A fixed id: the checkbox keeps its state when the mask in use changes
+        bool preview = config->DlssNrShowSkinMask.value_or_default();
+        if (ImGui::Checkbox("Preview mask##skinpreview", &preview))
+            config->DlssNrShowSkinMask = preview;
+        HelpMarker("Paints the mask the controls use: white is skin. The line below names the mask in use.");
+        if (preview)
+            ImGui::TextDisabled("Preview shows: %s", inUse ? "the model's mask" : "the colour-based mask");
+    }
+
+    // Tone and structure per region through the model's own control texture (S7.1 test, DlssNr_RegionLook.h)
+    if (NrCard card("Tone and structure per region", menuResScale, false); card.IsOpen())
+    {
+        const bool tapOn = ModelTap::Enabled();
+        const bool unavailable = vulkanApi || !tapOn;
+        ImGui::TextUnformatted("Skin and the rest get their own values.");
+        if (vulkanApi)
+            ImGui::TextColored(kWarnAmber, "Direct3D 12 only: not available on this API");
+        else if (!tapOn)
+            ImGui::TextColored(kWarnAmber, "Needs ModelSkinMask=true in OptiScaler.ini (a restart).");
+
+        ImGui::BeginDisabled(unavailable);
+        bool on =
+            DlssNrRegionLook::ClampMode(config->DlssNrRegionLookMode.value_or_default()) == DlssNrRegionLook::kModeOn;
+        if (ImGui::Checkbox("Separate tone / structure for skin", &on))
+            config->DlssNrRegionLookMode = on ? DlssNrRegionLook::kModeOn : DlssNrRegionLook::kModeOff;
+        HelpMarker("Skin and the rest get their own Local tone and Local structure, inside the model.\n"
+                   "The sliders below multiply your Local values per region (0 to 3, product capped at 3).\n"
+                   "Direct3D 12, one model pass only.\n"
+                   "The model runs in its second mode: the Skin structure control no longer applies and the picture "
+                   "differs slightly even at equal values.\n"
+                   "Skin edges follow the previous frame, so they lag on fast movement. Without a model mask, "
+                   "everything takes the non-skin values.\n"
+                   "Values above 2 are untested.\n"
+                   "Works inside the model. The strength sliders further down scale its output.");
+        ImGui::EndDisabled();
+
+        ImGui::BeginDisabled(unavailable || !on);
+        const auto multiplier = [](const char* label, const char* id, CustomOptional<float>& option)
         {
-            float v = option.value_or_default();
-            if (ImGui::SliderFloat(label, &v, 0.0f, 1.0f, "%.2f"))
-                option = v;
+            float v = DlssNrRegionLook::ClampMultiplier(option.value_or_default());
+            if (ImGui::SliderFloat(label, &v, 0.0f, DlssNrRegionLook::kMultiplierMax, "%.2fx"))
+                option = DlssNrRegionLook::ClampMultiplier(v);
             ImGui::SameLine();
-            const std::string resetId = std::string("Reset##") + label;
+            const std::string resetId = std::string("Reset##region") + id;
             if (ImGui::SmallButton(resetId.c_str()))
                 option = 1.0f;
-            HelpMarker("NR strength in this region. Higher: more effect. 0: none. Default: 1 (full).");
+            if (v > 2.0f)
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(kWarnAmber, "above 2: untested");
+            }
         };
-        slider("Skin detail / lighting", config->DlssNrSkinDetail);
-        ImGui::BeginDisabled(!tone);
-        slider("Skin colour", config->DlssNrSkinColour);
+        multiplier("Tone on skin (x Local tone)", "toneskin", config->DlssNrRegionToneSkin);
+        multiplier("Structure on skin (x Local structure)", "structureskin", config->DlssNrRegionStructureSkin);
+        multiplier("Tone elsewhere (x Local tone)", "tonerest", config->DlssNrRegionToneRest);
+        multiplier("Structure elsewhere (x Local structure)", "structurerest", config->DlssNrRegionStructureRest);
+        {
+            float gap = DlssNrRegionLook::ClampMaxGap(config->DlssNrRegionLookMaxGap.value_or_default());
+            if (ImGui::SliderFloat("Max skin / non-skin gap", &gap, 0.0f, DlssNrRegionLook::kCap, "%.2f"))
+                config->DlssNrRegionLookMaxGap = DlssNrRegionLook::ClampMaxGap(gap);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset##regiongap"))
+                config->DlssNrRegionLookMaxGap = DlssNrRegionLook::kMaxGapDefault;
+            HelpMarker("Limits how far the skin value may sit from the non-skin value, so mask mistakes stay hard to "
+                       "see; 0 forces them equal. Tone and structure are limited separately, in model values 0 to 3 "
+                       "after the multipliers; when the gap is too wide both values move towards each other around "
+                       "their midpoint.");
+        }
         ImGui::EndDisabled();
-        slider("Environment detail / lighting", config->DlssNrEnvironmentDetail);
-        slider("Environment colour", config->DlssNrEnvironmentColour);
-        bool preview = config->DlssNrShowSkinMask.value_or_default();
-        if (ImGui::Checkbox("Preview colour-based mask", &preview))
-            config->DlssNrShowSkinMask = preview;
-        ImGui::EndDisabled();
+
+        // What the model really gets, after the multipliers and the gap limit (written by the renderer each call)
+        const auto regionWhy = (DlssNrRegionLook::Why) DlssNrRegionLook::gStatusWhy.load();
+        // Without the model's mask (the colour test is chosen, or the model's mask fell back) the skin values go
+        // nowhere: everything takes the non-skin ones
+        const bool modelMaskNow = DlssNrSkinMask::gStatusSeen.load() &&
+                                  (DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load() == DlssNrSkinMask::Why::None;
+        if (regionWhy == DlssNrRegionLook::Why::None && !modelMaskNow)
+        {
+            ImGui::TextColored(kWarnAmber, "no model mask now: everything gets the non-skin values");
+            ImGui::TextDisabled("Model gets: tone %.2f, structure %.2f%s", DlssNrRegionLook::gStatusValues[1].load(),
+                                DlssNrRegionLook::gStatusValues[3].load(),
+                                DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
+        }
+        else if (regionWhy == DlssNrRegionLook::Why::None)
+            ImGui::TextDisabled("Model gets: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s",
+                                DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
+                                DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load(),
+                                DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
+        else if (on && !unavailable)
+            ImGui::TextDisabled("Model gets: waiting for the look to run");
+        ImGui::TextDisabled("Per-region look: %s", DlssNrRegionLook::WhyText(regionWhy));
+    }
+
+    if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
+    {
+        ImGui::TextWrapped("Adjust the final NR effect separately on skin and on everything else, split by the mask "
+                           "above. Check the preview: no mask is perfect.");
+        bool filter = config->DlssNrSkinProtection.value_or_default();
+        if (ImGui::Checkbox("Separate skin / non-skin controls", &filter))
+            config->DlssNrSkinProtection = filter;
+        if (!filter)
+            ImGui::TextDisabled("Turn on Separate skin / non-skin controls to use these");
+
+        // One list: the four strengths together, then the skin softening
+        {
+            const auto slider = [](const char* label, auto& option)
+            {
+                float v = option.value_or_default();
+                if (ImGui::SliderFloat(label, &v, 0.0f, kSkinStrengthMax, "%.2f"))
+                    option = SkinStrength(v);
+                ImGui::SameLine();
+                const std::string resetId = std::string("Reset##") + label;
+                if (ImGui::SmallButton(resetId.c_str()))
+                    option = 1.0f;
+                HelpMarker(
+                    "NR strength in this region. Higher: more effect. 0: none. Default: 1 (full). Above 1 pushes "
+                    "the model's own change further, up to 2 (detail above about 1.5 tends to overshoot). Detail / "
+                    "lighting is what shows; colour above 1 "
+                    "adds little, because the model changes colour little (it fades out in dark areas). Works on the "
+                    "model's output; per-region tone and structure above change what the model does.");
+            };
+
+            // Only the strength sliders are greyed while the switch above is off
+            {
+                ImGui::BeginDisabled(!filter);
+                bool tone = config->DlssNrSkinToneEnabled.value_or_default();
+                if (ImGui::Checkbox("Allow skin tone / colour changes", &tone))
+                    config->DlssNrSkinToneEnabled = tone;
+                HelpMarker("Allow NR colour changes on skin. Turn off to preserve its colour; detail can still "
+                           "change.");
+                slider("Skin detail / lighting", config->DlssNrSkinDetail);
+                ImGui::BeginDisabled(!tone);
+                slider("Skin colour", config->DlssNrSkinColour);
+                ImGui::EndDisabled();
+                if (filter && !tone)
+                    ImGui::TextDisabled("Skin colour is off while Allow skin tone / colour changes is off");
+                ImGui::EndDisabled();
+            }
+
+            {
+                ImGui::BeginDisabled(!filter);
+                slider("Non-skin detail / lighting", config->DlssNrEnvironmentDetail);
+                slider("Non-skin colour", config->DlssNrEnvironmentColour);
+                ImGui::EndDisabled();
+            }
+
+            // Skin softening: its own switch (it does not need the separate skin controls above), the model's mask
+            // only
+            {
+                ImGui::Separator();
+                const bool tapOn = ModelTap::Enabled();
+                const bool scatterUnavailable = vulkanApi || !tapOn;
+                ImGui::BeginDisabled(scatterUnavailable);
+                bool scatter = config->DlssNrSkinScatter.value_or_default();
+                if (ImGui::Checkbox("Skin softening##scatter", &scatter))
+                    config->DlssNrSkinScatter = scatter;
+                HelpMarker("Softens the skin the model's mask marks, like light scattering under skin: a wide soft "
+                           "blur that is wider for red than for blue, and stops at edges (eyes, lips, hairline, "
+                           "jersey borders stay sharp). Runs on the finished picture, after the strength edit "
+                           "and before the post-NR grade.\n"
+                           "Needs the model's skin mask (Skin mask card above); with the colour test as the mask "
+                           "it stays off, because that test also marks warm scenery.\n"
+                           "Direct3D 12 only. With it on, keep Skin detail at 1 (both reduce skin detail).");
+                ImGui::EndDisabled();
+                if (vulkanApi)
+                    ImGui::TextColored(kWarnAmber, "Skin softening: Direct3D 12 only, not available on this API");
+                else if (!tapOn)
+                    ImGui::TextColored(kWarnAmber,
+                                       "Skin softening needs ModelSkinMask=true in OptiScaler.ini (a restart).");
+                else if (scatter)
+                {
+                    const auto why = (DlssNrSkinScatter::Why) DlssNrSkinScatter::gStatusWhy.load();
+                    if (!DlssNrSkinScatter::gStatusSeen.load())
+                        ImGui::TextDisabled("Skin softening: waiting for the first frame");
+                    else if (why == DlssNrSkinScatter::Why::Preparing)
+                        ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                    else if (why == DlssNrSkinScatter::Why::NoModelMask)
+                        ImGui::TextColored(
+                            kWarnAmber, "Skin softening: %s (the mask now: %s)", DlssNrSkinScatter::WhyText(why),
+                            DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load()));
+                    else if (why != DlssNrSkinScatter::Why::On)
+                        ImGui::TextColored(kWarnAmber, "Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                    else
+                        ImGui::TextDisabled("Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                    if (config->DlssNrSkinDetail.value_or_default() < 1.0f - 1e-3f &&
+                        config->DlssNrSkinProtection.value_or_default())
+                        ImGui::TextColored(kWarnAmber,
+                                           "Skin detail is below 1: with Skin softening on both reduce skin detail");
+                }
+
+                ImGui::BeginDisabled(scatterUnavailable || !scatter);
+                const auto scatterSlider = [](const char* label, CustomOptional<float>& option, float minimum,
+                                              float maximum, float defaultValue, const char* format,
+                                              float (*clamp)(float), const char* help)
+                {
+                    float v = clamp(option.value_or_default());
+                    if (ImGui::SliderFloat(label, &v, minimum, maximum, format))
+                        option = clamp(v);
+                    ImGui::SameLine();
+                    const std::string resetId = std::string("Reset##") + label;
+                    if (ImGui::SmallButton(resetId.c_str()))
+                        option = defaultValue;
+                    HelpMarker(help);
+                };
+                scatterSlider("Strength##scatter", config->DlssNrSkinScatterStrength, 0.0f, 1.0f,
+                              DlssNrSkinScatter::kDefaultStrength, "%.2f", DlssNrSkinScatter::ClampStrength,
+                              "How much of the softened picture replaces the original on skin. 0: none. Default: 0.5.");
+                scatterSlider("Radius##scatter", config->DlssNrSkinScatterRadius, DlssNrSkinScatter::kMinRadius,
+                              DlssNrSkinScatter::kMaxRadius, DlssNrSkinScatter::kDefaultRadius, "%.2f px",
+                              DlssNrSkinScatter::ClampRadius,
+                              "How far the softening reaches, in pixels at 1152 output lines (scaled with the "
+                              "output height). Larger: smoother, but fine features such as far faces soften too. "
+                              "Default: 11.");
+                scatterSlider("Detail kept##scatter", config->DlssNrSkinScatterDetail, 0.0f, 1.0f,
+                              DlssNrSkinScatter::kDefaultDetail, "%.2f", DlssNrSkinScatter::ClampDetail,
+                              "How much of the fine skin texture (pores, grain) stays on top of the softened skin. "
+                              "1: all of it (only the broad shading softens). 0: none (smoothest). Default: 0.6.");
+                scatterSlider("Red spread##scatter", config->DlssNrSkinScatterRed, 0.0f, DlssNrSkinScatter::kMaxRed,
+                              DlssNrSkinScatter::kDefaultRed, "%.2f", DlssNrSkinScatter::ClampRed,
+                              "How much wider red scatters than blue, as in real skin (a warm glow at shadow "
+                              "edges). 0: all colours scatter alike. Default: 1.");
+                ImGui::EndDisabled();
+            }
+        }
     }
 
     ImGui::PopItemWidth();
@@ -5721,20 +6073,14 @@ static void UseBridgeRoute(Config* config)
 {
     DropVulkanRouteCache();
 
-    // Frame generation reads the game's upscaler call: the motion modes stand down, and NR, if on, runs on that call's
-    // output (after SR), not on the finished picture.
+    // Frame generation reads the game's upscaler call: the motion modes stand down. NR keeps its placement: on that
+    // call's output (after SR), or on the finished picture before the bridge hands it to frame generation.
     const DlssNrNativeMode::Keys keys = DlssNrNativeMode::KeysForRouteOn();
     config->DlssNrNativeDepthFinder = keys.depthFinder;
     config->DlssNrNativeMotion = keys.motion;
     config->DlssNrNativeInput = keys.input;
     config->DlssNrNativeUpscaler = keys.upscaler;
     config->DlssNrNativeFrameGenerationOnly = true;
-
-    if (config->DlssNrFinishedPicture.value_or_default())
-    {
-        config->DlssNrFinishedPicture = false;
-        RetryNr();
-    }
 
     EnterGameUpscalerRoute(config);
 }

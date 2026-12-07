@@ -50,6 +50,29 @@ static PFN_AmdExtD3DCreateInterface CreateInterfaceOf(IUnknown* pOuter)
     return createInterface;
 }
 
+HRESULT Amdxc64Hooks::CreateFlipMeter(ID3D12Device* device, IUnknown* swapChain, IAmdExtFlipMeter** flipMeter)
+{
+    *flipMeter = nullptr;
+
+    auto createInterface = CreateInterfaceOf(device);
+    if (createInterface == nullptr)
+        return E_NOINTERFACE;
+
+    IAmdExtD3DFactory* factory = nullptr;
+    auto result = createInterface(device, __uuidof(IAmdExtD3DFactory), (void**) &factory);
+    if (FAILED(result))
+        return result;
+
+    // The factory can be the hooked one, which would take the flip meter for FSR's
+    creatingOwnFlipMeter = true;
+    result = factory->CreateInterface(swapChain, __uuidof(IAmdExtFlipMeter), (void**) flipMeter);
+    creatingOwnFlipMeter = false;
+
+    factory->Release();
+
+    return result;
+}
+
 struct AmdExtD3DFactory : public IAmdExtD3DFactory
 {
     bool linux = false;
@@ -240,6 +263,18 @@ HRESULT STDMETHODCALLTYPE Amdxc64Hooks::hkAmdExtD3DCreateInterface(IUnknown* pOu
         if (amdExtAntiLagApi == nullptr)
             amdExtAntiLagApi = new AmdExtAntiLagApi();
 
+        // The game's device: Anti-Lag 2 is initialised before the swapchain sets currentD3D12Device, its calls never
+        // pass one (borrowed, the device outlives its extension interface)
+        if (pOuter != nullptr)
+        {
+            ID3D12Device* device = nullptr;
+            if (SUCCEEDED(pOuter->QueryInterface(IID_PPV_ARGS(&device))) && device != nullptr)
+            {
+                amdExtAntiLagApi->device = device;
+                device->Release();
+            }
+        }
+
         // Return custom one
         *ppvObject = amdExtAntiLagApi;
 
@@ -387,12 +422,16 @@ HRESULT STDMETHODCALLTYPE Amdxc64Hooks::hkFactoryCreateInterface(IAmdExtD3DFacto
 
         if (SUCCEEDED(result) && *ppvObject != nullptr)
         {
+            // Every flip meter shares the vtable, the hooks tell FSR's from the Flip Meter output's by the pointer
             HookFlipMeter((IAmdExtFlipMeter*) *ppvObject);
 
-            std::scoped_lock lock(flipMeterMutex);
-            flipMeter = (IAmdExtFlipMeter*) *ppvObject;
-            flipMeterRequested.reset();
-            State::Instance().amdFlipMeterCreated = true;
+            if (!creatingOwnFlipMeter)
+            {
+                std::scoped_lock lock(flipMeterMutex);
+                flipMeter = (IAmdExtFlipMeter*) *ppvObject;
+                flipMeterRequested.reset();
+                State::Instance().amdFlipMeterCreated = true;
+            }
         }
     }
 
@@ -403,8 +442,11 @@ HRESULT STDMETHODCALLTYPE Amdxc64Hooks::hkFlipMeterSetConfig(IAmdExtFlipMeter* T
 {
     std::scoped_lock lock(flipMeterMutex);
 
-    if (This == flipMeter)
-        flipMeterRequested = *config;
+    // Not FSR's: the Flip Meter output sets its own config, FSR's request and DisableFlipMetering don't apply to it
+    if (This != flipMeter)
+        return o_FlipMeterSetConfig(This, config);
+
+    flipMeterRequested = *config;
 
     return SetFlipMeterConfig(This, *config);
 }

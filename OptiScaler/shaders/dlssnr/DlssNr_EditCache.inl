@@ -13,7 +13,7 @@
 namespace EditCache
 {
 // The pass's input slots (t0-t5): DispatchEditCache takes exactly that many, so a wrong count does not compile
-constexpr unsigned int kInputs = 6;
+constexpr unsigned int kInputs = 6; // = DlssNr_Dx12::kEditCacheInputs
 
 struct Frame
 {

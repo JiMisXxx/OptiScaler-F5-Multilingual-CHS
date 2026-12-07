@@ -626,6 +626,13 @@ auto BeginGameSiteFrame(TakeLock&& takeLock, ReadId&& readId, Push&& push, Begin
     return seq;
 }
 
+// Whether the game moves on to a new frame after this present, so that the Sleep and that frame's SIMULATION_START
+// follow it. Only DXGI_ERROR_WAS_STILL_DRAWING (a DO_NOT_WAIT present that did not get in) is presented again as the
+// same frame: no Sleep, and the frame keeps its ID for the retry. After any other result, failures included, the game
+// renders a new frame, which needs a new ID (keeping it would leave XeFG's present IDs one off from XeLL's markers).
+// Vulkan has no such retry: every present moves on. (TechvibeCoder07, PR #364)
+inline bool DxgiPresentMovesOn(long hr) { return static_cast<unsigned long>(hr) != 0x887A000Aul; }
+
 // The game's Present began the pair and its device is gone before the End (dxvk remade its swapchain inside the Present and
 // the bridge let go of the device): no call can go to the device, but the pair's state must not be left half way (PRESENT_END
 // owed, this frame's submit markers marked sent) and the frame ID moves on as the End would have moved it, or the next frame

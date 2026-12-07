@@ -12,6 +12,9 @@ std::string ApiUpscalerInputName(ApiUpscalerInput upscaler)
     case ApiUpscalerInput::DLSS_DX12:
     case ApiUpscalerInput::DLSS_VK:
         return "DLSS";
+    case ApiUpscalerInput::DLSSD_DX12:
+    case ApiUpscalerInput::DLSSD_VK:
+        return "DLSSD";
     case ApiUpscalerInput::XeSS_DX11:
     case ApiUpscalerInput::XeSS_DX12:
     case ApiUpscalerInput::XeSS_VK:
@@ -202,6 +205,8 @@ std::string SharpnessShaderToCode(SharpenShader sharpenShader)
         return "da";
     case SharpenShader::LocalContrastDepthAware:
         return "lcda";
+    case SharpenShader::BabaNeural:
+        return "baba";
     default:
         return "";
     }
@@ -214,6 +219,7 @@ SharpenShader CodeToSharpnessShader(const std::string& code)
         { "rcas", SharpenShader::RCAS },
         { "da", SharpenShader::DepthAware },
         { "lcda", SharpenShader::LocalContrastDepthAware },
+        { "baba", SharpenShader::BabaNeural },
     };
 
     auto it = mapping.find(code);

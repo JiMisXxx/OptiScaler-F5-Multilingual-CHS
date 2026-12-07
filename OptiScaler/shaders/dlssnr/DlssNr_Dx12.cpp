@@ -54,6 +54,8 @@
 #include "DlssNr_ExposureMeter.h"
 #include "DlssNr_FinishedReady.h"
 #include <dlssnr/DlssNr_OpticalMotion.h>
+#include <dlssnr/DlssNr_FinishedDx11Rules.h>
+#include <dlssnr/DlssNr_FinishedVkRules.h>
 #include <native/NativeLowLatencyRule.h>
 #include <dlssnr/DlssNr_StreamlinePicture.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
@@ -72,6 +74,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <thread>
 #include <algorithm>
 #include <cstring>
 #include "precompile/DlssNr_Shader.h"
@@ -97,6 +100,15 @@
 #include "superior/precompile/host_uniform_joint_minified_guides_quantized_Shader.h"
 #include "precompile/dlssnr_exposure_adapt_Shader.h"
 #include "precompile/dlssnr_lut_Shader.h"
+#include "precompile/dlssnr_skinmask_tokens_Shader.h"
+#include "precompile/dlssnr_skinmask_up_Shader.h"
+#include "precompile/dlssnr_controlmask_Shader.h"
+#include "precompile/dlssnr_skinscore_Shader.h"
+#include "precompile/dlssnr_skinscatter_Shader.h"
+#include "DlssNr_SkinMask.h"
+#include "DlssNr_SkinPlausible.h"
+#include "DlssNr_RegionLook.h"
+#include <dlssnr/ModelTap.h>
 #include "../output_scaling/OS_Dx12.h"
 #include "../sgsr1/SGSR1_Dx12.h"
 
@@ -235,6 +247,8 @@ using PFN_NrEvaluate = int(__cdecl*) (ID3D12GraphicsCommandList*, void*, void*, 
 using PFN_NrRelease = void(__cdecl*) (void*);
 using PFN_NrSetExtras = void(__cdecl*) (void*, float, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*,
                                         unsigned int, unsigned int, unsigned int, unsigned int);
+// Optional (an older forwarder lacks it): hands the next evaluates a ControlMask texture, null takes it back
+using PFN_NrSetControlMask = void(__cdecl*)(void*, ID3D12Resource*);
 using PFN_NrSetFloatSlot = void(__cdecl*) (int);
 using PFN_NrProbeFloat = void(__cdecl*) (void*, const char*, float, int);
 
@@ -253,6 +267,7 @@ struct NrState
     PFN_NrEvaluate evaluate = nullptr;
     PFN_NrRelease release = nullptr;
     PFN_NrSetExtras setExtras = nullptr;
+    PFN_NrSetControlMask setControlMask = nullptr;
     PFN_NrSetFloatSlot setFloatSlot = nullptr;
     PFN_NrProbeFloat probeFloat = nullptr;
     bool floatSlotKnown = false;
@@ -351,6 +366,50 @@ struct NrState
 
     // The frame shrunk for the model, when it is working below full resolution.
     ID3D12Resource* colorSmall = nullptr;
+
+    // The model's skin mask (DlssNr_SkinMask.h, DlssNr_SkinMask.inl): the latest mask and the one before it (its
+    // history), both R32_FLOAT at the resolve's size and at rest as shader resources; the token guide the upsample
+    // reads. One set per view, like every other texture here. skinMaskAge counts the Neural Rendering calls since the
+    // latest mask was made (0 = none yet).
+    ID3D12Resource* skinMask[2] = {};
+    D3D12_RESOURCE_STATES skinMaskState[2] = {};
+    int skinMaskCurrent = 0;
+    unsigned int skinMaskAge = 0;
+    uint64_t skinMaskTickMs = 0; // when the age last moved (a long gap forgets the mask)
+    ID3D12Resource* skinTokens = nullptr;
+    D3D12_RESOURCE_STATES skinTokensState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // The filtered token scores (SkinMaskStability): two float buffers of cols x rows, the latest and the one before.
+    // skinScoresValid: the latest holds the filtered scores of the mask now held (so it may be the old average).
+    ID3D12Resource* skinScores[2] = {};
+    D3D12_RESOURCE_STATES skinScoresState[2] = {};
+    int skinScoresCurrent = 0;
+    bool skinScoresValid = false;
+    // Is the model's map believable (DlssNr_SkinPlausible.h): now and then a copy of the raw scores goes into one of
+    // these readback buffers, and is looked at a few samples later (a sample's count = tokens in the copy, 0 = none).
+    // The verdict belongs to the model, not to a view: none of this is in SwapView and ParkLoadedView leaves it alone;
+    // it is dropped when the model changes (skinPlausKey) and released in Shutdown.
+    struct SkinPlausSample
+    {
+        uint32_t count = 0, cols = 0, rows = 0, picCols = 0, picRows = 0, stamp = 0;
+    };
+    ID3D12Resource* skinPlausBuf[4] = {};
+    SkinPlausSample skinPlausSample[4];
+    uint32_t skinPlausFresh = 0, skinPlausSamples = 0;
+    unsigned long long skinPlausKey = 0;
+    ID3D12Device* skinPlausDevice = nullptr; // the device the buffers were made on (never dereferenced)
+    DlssNrSkinMask::Plausibility skinPlaus;
+
+    // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control texture handed to the model as
+    // DLSSNR.ControlMask (RGBA8 at the model's picture size, at rest as a shader resource between its writes), and a
+    // 1x1 stand-in for the held mask when there is none. regionActive is decided once per call before the model is
+    // built (the model is created with Local tone / structure at the cap while it is on).
+    ID3D12Resource* regionTexture = nullptr;
+    D3D12_RESOURCE_STATES regionState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    ID3D12Resource* regionDummy = nullptr;
+    D3D12_RESOURCE_STATES regionDummyState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    bool regionActive = false;
+    bool regionFailed = false;     // the texture or its pass could not be made: off for the session
+    bool regionHandedOver = false; // the forwarder holds a control mask of ours (so it is taken back when off)
 
     // Supersampling (working scale > 1): the Output Scaling upsampler used to enlarge the proxy to the
     // model's larger-than-native working size with a real filter instead of the box minifier. Created
@@ -830,6 +889,7 @@ bool EnsureForwarder()
     g_nr.setExtras = (PFN_NrSetExtras) GetProcAddress(g_nr.forwarder, "dlssnr_call_set_extras");
     g_nr.setFloatSlot = (PFN_NrSetFloatSlot) GetProcAddress(g_nr.forwarder, "dlssnr_call_set_float_slot");
     g_nr.probeFloat = (PFN_NrProbeFloat) GetProcAddress(g_nr.forwarder, "dlssnr_call_probe_float");
+    g_nr.setControlMask = (PFN_NrSetControlMask) GetProcAddress(g_nr.forwarder, "dlssnr_call_set_control_mask");
     g_nr.lastInit = (int*) GetProcAddress(g_nr.forwarder, "dlssnr_call_last_init");
     g_nr.lastCreate = (int*) GetProcAddress(g_nr.forwarder, "dlssnr_call_last_create");
     g_nr.lastModelError = (const char*(*)()) GetProcAddress(g_nr.forwarder, "dlssnr_call_error");
@@ -2289,6 +2349,22 @@ void SelectWeights(const Config& cfg)
 // The forwarder's account of what each weights read got (stock or which file), into OptiScaler.log.
 void LogWeightsReads() { DlssNr::Weights::LogReads(g_nr.weightsTakeLog, ""); }
 
+// The tuning a model pass is built and evaluated with. With the per-region look on, pass 0 is built with Local tone
+// and Local structure at the cap, skin structure off and the automatic mask off (the model's mode B): the control
+// texture carries the real values per pixel (DlssNr_RegionLook.h).
+NrPassTuning TunedPass(const Config& cfg, unsigned int pass)
+{
+    NrPassTuning tuning = PassTuning(cfg, pass);
+    if (g_nr.regionActive && pass == 0)
+    {
+        tuning.structure = DlssNrRegionLook::kCap;
+        tuning.tone = DlssNrRegionLook::kCap;
+        tuning.skin = -1.0f;
+        tuning.autoMask = false;
+    }
+    return tuning;
+}
+
 bool TuningMatchesFeature(const Config& cfg, unsigned int requestedPasses)
 {
     // All passes on a model are built from that model's weight set (no forwarder: no rebuild for nothing)
@@ -2304,8 +2380,7 @@ bool TuningMatchesFeature(const Config& cfg, unsigned int requestedPasses)
         if (pass > 0 && g_nr.passFeature[pass] == nullptr)
             continue;
 
-        if (g_nr.builtPassTuning[pass] != PassTuning(cfg, pass) ||
-            g_nr.builtPreset[pass] != PassPreset(cfg, pass) ||
+        if (g_nr.builtPassTuning[pass] != TunedPass(cfg, pass) || g_nr.builtPreset[pass] != PassPreset(cfg, pass) ||
             g_nr.builtStyle[pass] != PassStyle(cfg, pass))
             return false;
     }
@@ -2315,7 +2390,7 @@ bool TuningMatchesFeature(const Config& cfg, unsigned int requestedPasses)
 
 void RecordBuiltPrimaryTuning(const Config& cfg)
 {
-    g_nr.builtPassTuning[0] = PassTuning(cfg, 0);
+    g_nr.builtPassTuning[0] = TunedPass(cfg, 0);
     g_nr.builtPreset[0] = PassPreset(cfg, 0);
     g_nr.builtWeightsSet = DlssNr::WeightsRules::BuiltKey(cfg.DlssNrWeightsSetA.value_or_default(),
                                                           cfg.DlssNrWeightsSetB.value_or_default());
@@ -2559,6 +2634,21 @@ void SwapView(ViewState& v)
     NR_VIEW_SWAP(activeColorSpare);
     NR_VIEW_SWAP(lutScratchSpare);
     NR_VIEW_SWAP(colorSmall);
+    NR_VIEW_SWAP(skinMask);
+    NR_VIEW_SWAP(skinMaskState);
+    NR_VIEW_SWAP(skinMaskCurrent);
+    NR_VIEW_SWAP(skinMaskAge);
+    NR_VIEW_SWAP(skinMaskTickMs);
+    NR_VIEW_SWAP(skinTokens);
+    NR_VIEW_SWAP(skinTokensState);
+    NR_VIEW_SWAP(skinScores);
+    NR_VIEW_SWAP(skinScoresState);
+    NR_VIEW_SWAP(skinScoresCurrent);
+    NR_VIEW_SWAP(skinScoresValid);
+    NR_VIEW_SWAP(regionTexture);
+    NR_VIEW_SWAP(regionState);
+    NR_VIEW_SWAP(regionDummy);
+    NR_VIEW_SWAP(regionDummyState);
     NR_VIEW_SWAP(superUp);
     NR_VIEW_SWAP(outputNative);
     NR_VIEW_SWAP(superDown);
@@ -2659,10 +2749,13 @@ void ParkLoadedView()
         ParkNrFeature(g_nr.passFeature[i]);
 
     for (ID3D12Resource** r :
-         { &g_nr.output, &g_nr.passScratch, &g_nr.passClampScratch, &g_nr.passClampScratch2, &g_nr.colorCopy,
-           &g_nr.hdrCopy, &g_nr.colorSmall, &g_nr.outputNative, &g_nr.activeColor, &g_nr.lutScratch, &g_nr.styled,
-           &g_nr.styledB, &g_nr.heldColor, &g_nr.depthClone, &g_nr.motionClone, &g_nr.depthConstant, &g_nr.hdrCopySpare,
-           &g_nr.activeColorSpare, &g_nr.lutScratchSpare })
+         { &g_nr.output,        &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
+           &g_nr.colorCopy,     &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
+           &g_nr.activeColor,   &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
+           &g_nr.heldColor,     &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
+           &g_nr.hdrCopySpare,  &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
+           &g_nr.skinMask[1],   &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
+           &g_nr.regionTexture, &g_nr.regionDummy })
         ParkNrResource(*r);
 
     // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
@@ -2861,6 +2954,10 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
     }
 
     _init = InitHeaps(InDevice, _frameHeaps, DLSSNR_NUM_OF_HEAPS);
+
+    // Skin softening on at startup: the worker starts building its shader now, not in the first frame that wants it
+    if (_init && Config::Instance()->DlssNrSkinScatter.value_or_default() && State::Instance().api != Vulkan)
+        StartSkinScatterBuild();
 }
 
 bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
@@ -2886,7 +2983,9 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
         InMotion != nullptr ? InMotion : InSource,
         InPrevEdit != nullptr ? InPrevEdit : InSource,
         InLow != nullptr ? InLow : InSource,
+        _skinMaskSrv != nullptr ? _skinMaskSrv : InSource,
     };
+    _skinMaskSrv = nullptr; // for this dispatch only (SetSkinMask)
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
         CreateShaderResourceView(_device, srvs[i], currentHeap.GetSrvCPU(i));
@@ -2933,6 +3032,9 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
 
 #include "superior/Shader.inl"
 #include "superior/PrivateGuides.inl"
+#include "DlssNr_SkinMask.inl"
+#include "DlssNr_RegionLook.inl"
+#include "DlssNr_SkinScatter.inl"
 
 DlssNr_Dx12::~DlssNr_Dx12()
 {
@@ -2991,6 +3093,27 @@ DlssNr_Dx12::~DlssNr_Dx12()
             buffer = nullptr;
         }
     }
+
+    if (_skinTokensPipeline)
+        _skinTokensPipeline->Release();
+    if (_skinUpPipeline)
+        _skinUpPipeline->Release();
+    if (_controlPipeline)
+        _controlPipeline->Release();
+    if (_scorePipeline)
+        _scorePipeline->Release();
+    if (_scatterPipeline)
+        _scatterPipeline->Release();
+    if (_scatterRoot)
+        _scatterRoot->Release();
+    if (_skinRootSignature)
+        _skinRootSignature->Release();
+    for (auto& buffer : _skinConstantBuffers)
+        if (buffer != nullptr)
+        {
+            buffer->Release();
+            buffer = nullptr;
+        }
 
     if (_lutPipelineState)
         _lutPipelineState->Release();
@@ -3338,7 +3461,9 @@ bool DlssNr_Dx12::DispatchDetailStats(ID3D12GraphicsCommandList* InCmdList, cons
 
     FrameDescriptorHeap& currentHeap = _frameHeaps[slot];
 
-    ID3D12Resource* const srvs[kSrvCount] = { InOutput, InPrevOutput, InInput, InPrevInput, InProxy, InOutput };
+    ID3D12Resource* const srvs[kSrvCount] = {
+        InOutput, InPrevOutput, InInput, InPrevInput, InProxy, InOutput, InOutput
+    };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
         CreateShaderResourceView(_device, srvs[i], currentHeap.GetSrvCPU(i));
@@ -3475,6 +3600,7 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
         In3 != nullptr ? In3 : In0,
         In4 != nullptr ? In4 : In0,
         InHistoryDistrust != nullptr ? InHistoryDistrust : In0,
+        In0,
     };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
@@ -3519,8 +3645,9 @@ bool DlssNr_Dx12::EditCacheReady()
 }
 
 bool DlssNr_Dx12::DispatchEditCache(ID3D12GraphicsCommandList* InCmdList, const DlssNrEditCacheConstants& InConstants,
-                                    unsigned int Width, unsigned int Height, ID3D12Resource* const (&In)[kSrvCount],
-                                    ID3D12Resource* OutTarget, ID3D12Resource* OutSecond)
+                                    unsigned int Width, unsigned int Height,
+                                    ID3D12Resource* const (&In)[kEditCacheInputs], ID3D12Resource* OutTarget,
+                                    ID3D12Resource* OutSecond)
 {
     if (!EditCacheReady() || InCmdList == nullptr || _device == nullptr || In[0] == nullptr || OutTarget == nullptr ||
         Width == 0 || Height == 0)
@@ -3532,7 +3659,8 @@ bool DlssNr_Dx12::DispatchEditCache(ID3D12GraphicsCommandList* InCmdList, const 
     FrameDescriptorHeap& currentHeap = _frameHeaps[slot];
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
-        CreateShaderResourceView(_device, In[i] != nullptr ? In[i] : In[0], currentHeap.GetSrvCPU(i));
+        CreateShaderResourceView(_device, i < kEditCacheInputs && In[i] != nullptr ? In[i] : In[0],
+                                 currentHeap.GetSrvCPU(i));
 
     ID3D12Resource* const uavs[kUavCount] = { OutTarget, OutSecond != nullptr ? OutSecond : OutTarget };
 
@@ -3648,12 +3776,7 @@ bool DlssNr_Dx12::DispatchSpatial(ID3D12GraphicsCommandList* InCmdList, const Dl
 
     // The shader reads t0..t2 only. The rest of the table gets t0 as a stand-in so no descriptor in it is unbound.
     ID3D12Resource* const srvs[kSrvCount] = {
-        first,
-        In1 != nullptr ? In1 : first,
-        In2 != nullptr ? In2 : first,
-        first,
-        first,
-        first,
+        first, In1 != nullptr ? In1 : first, In2 != nullptr ? In2 : first, first, first, first, first,
     };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
@@ -3779,6 +3902,7 @@ bool DlssNr_Dx12::DispatchResidualPass(ID3D12GraphicsCommandList* InCmdList,
         InMotion != nullptr ? InMotion : InSource,
         InSource,
         InSource,
+        InSource,
     };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
@@ -3829,6 +3953,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // return.
     WatchNrList(cmdList);
     TickNrRetired(frame.SubmissionEpoch);
+    SkinMaskTick(); // the held skin mask gets a call older, whatever route this call takes
 
     // Superior Scaling (superior/Pipeline.inl) runs only while selected and not given up on this session; otherwise the
     // ordinary path runs, with Matched residual in its place. Selecting it again retries.
@@ -4184,6 +4309,28 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (!spatial)
         EdgeCompression::Release();
 
+    // The per-region look is decided here, before the model is built: while it is on the model is created at the cap
+    // (TunedPass) and a changed answer rebuilds it once. The game never supplies a control mask on this path: the
+    // model is OptiScaler's own feature with its own call, and the game's own Neural Rendering (when it has one) is a
+    // separate feature this code does not touch, so gameMask is false here; the rule stays in Decide for the day a
+    // call carries one.
+    {
+        DlssNrRegionLook::Facts regionFacts;
+        regionFacts.mode = DlssNrRegionLook::ClampMode(cfg.DlssNrRegionLookMode.value_or_default());
+        regionFacts.d3d12 = State::Instance().api != Vulkan;
+        regionFacts.tapEnabled = ModelTap::Enabled();
+        regionFacts.forwarderExport = g_nr.setControlMask != nullptr;
+        regionFacts.proxyBackend = proxyBackend;
+        regionFacts.port = g_nr.isPort;
+        regionFacts.requestedPasses = requestedPasses;
+        regionFacts.packed = spatial;
+        regionFacts.gameMask = false;
+        regionFacts.passFailed = g_nr.regionFailed;
+        const DlssNrRegionLook::Why regionWhy = DlssNrRegionLook::Decide(regionFacts);
+        g_nr.regionActive = regionWhy == DlssNrRegionLook::Why::None;
+        RegionLookNoteWhy(regionWhy);
+    }
+
     const unsigned int modelWidth = spatial ? EdgeCompression::Layout().modelW : workWidth;
     const unsigned int modelHeight = spatial ? EdgeCompression::Layout().modelH : workHeight;
     const DXGI_FORMAT modelFormat = spatial ? EdgeCompression::kFormat : colourFormat;
@@ -4506,7 +4653,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
         SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
         SelectWeights(cfg);
-        const auto tuning = PassTuning(cfg, 0);
+        const auto tuning = TunedPass(cfg, 0);
         // Not at the same moment as a game's vkCreateDevice (native/DriverInitGate.h)
         native::DriverInitScope driverInit;
         g_nr.feature =
@@ -4652,7 +4799,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             {
                 SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
                 SelectWeights(cfg);
-                const auto tuning = PassTuning(cfg, pass);
+                const auto tuning = TunedPass(cfg, pass);
                 native::DriverInitScope driverInit;
                 g_nr.passFeature[pass] = g_nr.create(
                     snippet->wstring().c_str(), State::Instance().NVNGX_ApplicationDataPath.c_str(),
@@ -5163,6 +5310,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // this epic existed; only the model and everything after it see the grade. Writes back onto
     // `target` itself (via lutScratch and a GPU copy) rather than reassigning the pointer, so codec,
     // model and resolve all still run exactly as they did before the epic existed, LUT loaded or not.
+    // Skin softening asked for on this API (it shares the LUT passes' scratch target, so that stays while it is on)
+    const bool scatterWanted = cfg.DlssNrSkinScatter.value_or_default() && State::Instance().api != Vulkan;
+    // The shader is built off the render thread: the pass runs only once it is there (the first call starts the build)
+    const bool scatterRun = scatterWanted && SkinScatterPipelineReady();
     const auto postLutEntries = DlssNr::PostLutEntries(cfg);
     const bool postLutWanted = std::any_of(postLutEntries.begin(), postLutEntries.end(),
                                            [](const DlssNr::ChainEntry& e) { return !e.path.empty(); });
@@ -5240,13 +5391,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             // Fixed (Review Pass, 2026-10-04): this used to park only the scratch target, so _lutTexture
             // stayed resident for the rest of the session once any LUT had ever loaded. A no-op once
             // already released/parked.
-            // The post-NR stack shares the scratch, so it stays while that stack wants it.
-            if (!postLutWanted)
+            // The post-NR stack and the skin softening share the scratch, so it stays while either wants it.
+            if (!postLutWanted && !scatterWanted)
             {
                 ParkNrResource(g_nr.lutScratch);
             }
             // Also when making the scratch failed after its old format moved to the spare
-            if (!postLutWanted)
+            if (!postLutWanted && !scatterWanted)
                 ParkNrResource(g_nr.lutScratchSpare);
             ReleaseLutTexture();
             DlssNr::ReportLutStatus(false, "", 0, false, "", "", cfg.DlssNrLutStrength.value_or_default());
@@ -5525,6 +5676,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 paint.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
                 paint.TransferStrength = passes[k].strength;
                 paint.SkinProtection = styles.facesOnly ? 1u : 0u; // the style passes read it as "faces only"
+                // Faces only reads the mask the call before made (this call's does not exist yet), when asked to. Not
+                // under Compress screen edges: the style passes work on the packed picture, the mask is a native one.
+                if (styles.facesOnly && !spatial)
+                    if (ID3D12Resource* mask = SkinMaskForStyle(cfg.DlssNrSkinMaskSource.value_or_default()))
+                    {
+                        paint.SkinMaskModel = 1u;
+                        SetSkinMask(mask);
+                    }
 
                 // The smooth canvas in its tiled build where there is one (the same picture, about 3x faster)
                 ID3D12PipelineState* pipeline =
@@ -5677,9 +5836,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     // Read the exposure scan's candidates on the pass's own command list, once a frame, with what is known about the
     // frame's brightness for its recording: Automatic's raw reading (Automatic only) and the game's exposure (read on
-    // Game exposure, paired on Automatic while scanning). The first view of a multi-monitor frame only.
+    // Game exposure, paired on Automatic while scanning). The first view of a multi-monitor frame only. Not on a
+    // finished picture (NoteFinishedPicture): Tick then only lets go of what the scan holds, without recording a copy.
     if (!g_viewSecondary)
     {
+        DlssNr::ExposureScan::NoteFinishedPicture(frame.FinishedPicture);
         DlssNr::ExposureScan::FrameExposure scanFrame;
         scanFrame.handed = (ID3D12Resource*) frame.ExposureTexture;
         scanFrame.meter = whitePointSource == 3 ? g_nr.autoExposureRawValue : 0.0f;
@@ -6140,6 +6301,39 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     // The model's own time: the passes alone, so the detail reuse work above counts as surrounding work (and a reused
     // frame's model time is about zero).
+    // The model tap's counter before the model runs: a skin map is fresh when it moved (DlssNr_SkinMask.inl)
+    unsigned long long skinEvalBefore = 0;
+    if (ModelTap::Enabled())
+    {
+        ModelTap::Output tapNow {};
+        if (ModelTap::GetOutput(tapNow, 0))
+            skinEvalBefore = tapNow.evaluation;
+    }
+
+    // The per-region look's control texture, from the held skin mask (one frame behind, DlssNr_RegionLook.h)
+    ID3D12Resource* regionTexture = nullptr;
+    if (g_nr.regionActive && !reused && !cached)
+    {
+        const auto base = PassTuning(cfg, 0);
+        RegionFrame region;
+        region.pass = this;
+        region.cmd = cmdList;
+        region.device = device;
+        region.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
+        region.width = modelWidth;
+        region.height = modelHeight;
+        region.ratios = DlssNrRegionLook::MakeRatios(
+            base.tone, base.structure, cfg.DlssNrRegionToneSkin.value_or_default(),
+            cfg.DlssNrRegionStructureSkin.value_or_default(), cfg.DlssNrRegionToneRest.value_or_default(),
+            cfg.DlssNrRegionStructureRest.value_or_default(), cfg.DlssNrRegionLookMaxGap.value_or_default());
+        regionTexture = RegionLookPrepare(region);
+        if (regionTexture == nullptr)
+        {
+            g_nr.regionFailed = true;
+            LOG_WARN("DLSS-NR per-region look: the control texture could not be made; off from the next call");
+        }
+    }
+
     GpuMarkers::Mark(cmdList, L"NR: model passes begin");
     if (g_ngxTime != nullptr)
         g_ngxTime->Start(cmdList);
@@ -6149,26 +6343,38 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     {
         void* const passFeature = pass == 0 ? g_nr.feature : g_nr.passFeature[pass];
         const bool passReset = g_nr.reset || (pass > 0 && g_nr.passNeedsReset[pass]);
-        const auto tuning = PassTuning(cfg, pass);
+        const auto tuning = TunedPass(cfg, pass);
 
         MakeModelWritable(passOutput);
-        // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how often to compute the bottleneck,
-        // and the frame slot (successfulDispatches counts NR frames and is constant across one frame's passes, so all passes compute on the
-        // same frame and all reuse on the next; see DlssNrVitReuse.h for why the passes must not be offset)
-        // While detail reuse runs, full frames are every other frame: a ViT slot keyed to them would compute only
-        // every fourth game frame (or never, on the odd parity), so the bottleneck is computed every time.
-        // The edit cache likewise: the model runs one frame in N.
-        // Copy mode (DlssNrVitReuse.h): the plain set always reuses through our own copy of the ViT output. A Vulkan game
-        // reaching this through the D3D12 bridge (IFeature_VkwDx12) uses it for the fp8 set too: on the native Vulkan path
-        // the kept result was overwritten between frames (dark scenes flashed), and the copy does not depend on it staying.
+        // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how
+        // often to compute the bottleneck, and the frame slot (successfulDispatches counts NR frames and is constant
+        // across one frame's passes, so all passes compute on the same frame and all reuse on the next; see
+        // DlssNrVitReuse.h for why the passes must not be offset). While detail reuse runs, full frames are every other
+        // frame: a ViT slot keyed to them would compute only every fourth game frame (or never, on the odd parity), so
+        // the bottleneck is computed every time. The edit cache likewise: the model runs one frame in N. Copy mode
+        // (DlssNrVitReuse.h): the plain set always reuses through our own copy of the ViT output. A Vulkan game
+        // reaching this through the D3D12 bridge (IFeature_VkwDx12) uses it for the fp8 set too: on the native Vulkan
+        // path the kept result was overwritten between frames (dark scenes flashed), and the copy does not depend on it
+        // staying. D3D12 games use it for the fp8 set only when [DlssNr] VitReuseCopyFp8 asks (TechvibeCoder07, PR
+        // #364).
         const bool vitEveryFrame = reusePlan.active || cachePlan.runs;
         const unsigned copySets =
-            DlssNrVitReuse::kCopyPlain | (State::Instance().api == Vulkan ? DlssNrVitReuse::kCopyFp8 : 0u);
+            DlssNrVitReuse::CopySets(State::Instance().api == Vulkan, cfg.DlssNrVitReuseCopyFp8.value_or_default());
         DlssNrNative::BeginEvaluate(passFeature, passReset,
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
                                     (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull), cmdList,
-                                    cfg.DlssNrKernelProfile.value_or_default(), copySets);
+                                    cfg.DlssNrKernelProfile.value_or_default(), copySets, (int) pass);
+        // The control texture goes to the first pass only, and is taken back as soon as the look is off
+        if (g_nr.setControlMask != nullptr)
+        {
+            ID3D12Resource* const handOver = pass == 0 ? regionTexture : nullptr;
+            if (handOver != nullptr || g_nr.regionHandedOver)
+            {
+                g_nr.setControlMask(g_nr.capabilityParams, handOver);
+                g_nr.regionHandedOver = handOver != nullptr;
+            }
+        }
         result = g_nr.evaluate(
             cmdList, passFeature, g_nr.capabilityParams, passInput, modelDepth, spatial ? modelMotion : evalMotion,
             passOutput, modelWidth, modelHeight, evalGuideW, evalGuideH, evalMotionW, evalMotionH,
@@ -6411,6 +6617,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
 
     bool composed = false;
+    // Skin softening: the model's mask this call made (null: none)
+    ID3D12Resource* scatterMask = nullptr;
 
     // Once, a few seconds in, so it lands after the values have been written at least once.
     static bool tuningReported = false;
@@ -6429,7 +6637,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                      (uint32_t) r);
         };
 
-        const auto lastTuning = PassTuning(cfg, effectivePasses - 1);
+        const auto lastTuning = TunedPass(cfg, effectivePasses - 1);
         LOG_INFO("DLSS-NR parameter-table readback for pass {} (not proof of visual effect)", effectivePasses);
         report("DLSSNR.Intensity", lastTuning.intensity);
         report("DLSSNR.LocalStructureStrength", lastTuning.structure);
@@ -6470,13 +6678,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         resolveParams.Width = width;
         resolveParams.Height = height;
         resolveParams.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
-        const auto strength = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f; };
         resolveParams.SkinProtection = cfg.DlssNrSkinProtection.value_or_default();
         resolveParams.ShowSkinMask = cfg.DlssNrShowSkinMask.value_or_default();
-        resolveParams.SkinDetail = strength(cfg.DlssNrSkinDetail.value_or_default());
-        resolveParams.SkinColour = cfg.DlssNrSkinToneEnabled.value_or_default() ? strength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
-        resolveParams.EnvironmentDetail = strength(cfg.DlssNrEnvironmentDetail.value_or_default());
-        resolveParams.EnvironmentColour = strength(cfg.DlssNrEnvironmentColour.value_or_default());
+        resolveParams.SkinDetail = SkinStrength(cfg.DlssNrSkinDetail.value_or_default());
+        resolveParams.SkinColour =
+            cfg.DlssNrSkinToneEnabled.value_or_default() ? SkinStrength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
+        resolveParams.EnvironmentDetail = SkinStrength(cfg.DlssNrEnvironmentDetail.value_or_default());
+        resolveParams.EnvironmentColour = SkinStrength(cfg.DlssNrEnvironmentColour.value_or_default());
         resolveParams.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
         // Replace's detail injection puts back the game frame's own fine texture, which is what a style removed:
         // off while the picture was restyled, so Replace shows the model's painting of the restyled picture.
@@ -6735,10 +6943,60 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
+        // The skin controls' mask (t6): the model's, when [DlssNr] SkinMaskSource has one for this frame, else none and
+        // the shader runs its colour test as it always did. Made on this list right before the resolve's own dispatch
+        // (SetSkinMask is for the next dispatch only), by the ordinary resolve and by Superior's.
+        const auto prepareSkinMask = [&]
+        {
+            // (also made for "Faces only", which reads the mask of the call before: it follows the same mask as the
+            // skin controls, with or without them on)
+            const bool facesWantsMask = inputStyles.facesOnly && inputPassCount > 0 && !spatial;
+            if (cfg.DlssNrSkinProtection.value_or_default() || cfg.DlssNrShowSkinMask.value_or_default() ||
+                facesWantsMask || g_nr.regionActive || scatterRun)
+            {
+                SkinMaskFrame skin;
+                skin.pass = this;
+                skin.cmd = cmdList;
+                skin.device = device;
+                skin.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
+                skin.stability = DlssNrSkinMask::ClampStability(cfg.DlssNrSkinMaskStability.value_or_default());
+                skin.width = width;
+                skin.height = height;
+                skin.modelW = modelWidth;
+                skin.modelH = modelHeight;
+                skin.picture = resolveOriginal;
+                skin.motion = motionIn;
+                skin.motionW = (unsigned int) motionWidth;
+                skin.motionH = (unsigned int) motionHeight;
+                skin.motionBaseX = (unsigned int) motionBaseX;
+                skin.motionBaseY = (unsigned int) motionBaseY;
+                skin.mvScaleX = g_nr.guideMvScaleX;
+                skin.mvScaleY = g_nr.guideMvScaleY;
+                skin.passthrough = !isHdrBuffer;
+                skin.whitePoint = resolveParams.WhitePoint;
+                if (spatial)
+                    skin.packed = &EdgeCompression::Layout();
+                skin.modelRan = !reused && !cached && effectivePasses > 0;
+                skin.evalBefore = skinEvalBefore;
+                skin.reset = g_nr.reset || frame.Reset; // the game's reset flag and ours (a format or placement change)
+                if (ID3D12Resource* mask = SkinMaskPrepare(skin))
+                {
+                    scatterMask = mask;
+                    resolveParams.SkinMaskModel = 1u;
+                    SetSkinMask(mask);
+                }
+            }
+            else
+                SkinMaskNoteRoute(DlssNrSkinMask::Why::ControlsOff);
+        };
+
         // A cached frame of the edit cache writes the output from the carried edit instead (the cache runs only where
         // the output takes a UAV, so resolveTarget is the output there)
         if (cached)
-            EditCache::ApplyCached(cacheFrame, resolveTarget);
+        {
+            EditCache::ApplyCached(cacheFrame, resolveTarget); // carries the refresh frame's edit, so the mask it was
+                                                               // made with: the last decision stands
+        }
         // Supersampling under SuperiorAtNative steadies the pair the down-leg averaged to native; without it (down-leg
         // failed) the ordinary resolve below takes the supersampled pair, as with Superior off.
         else if (superiorGeneration && (!superiorSupersample || superDownOk) &&
@@ -6775,6 +7033,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             auto* pso = SuperiorResolvePipeline(resolveParams, !signedResidual, !signedResidual && g.shaping, g.packed,
                                                 g.warpCache.Get() != nullptr);
             const bool lowReady = (gains.high == 1.0f && gains.low == 1.0f) || low != nullptr;
+            if (residual && lowReady && pso)
+                prepareSkinMask();
             composed = residual && lowReady && pso &&
                        DispatchPass(cmdList, resolveParams, shapingProxy, residual, resolveOriginal,
                                     g.packed ? (g.warpCache.Get() ? g.warpCache.Get() : g.warp.Get()) : motionIn,
@@ -6799,6 +7059,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
         else
         {
+            prepareSkinMask();
             // The game's depth rides in the sixth slot (t5, the resolve's depth fade); the stand-in is the source.
             const bool dispatched = DispatchPass(
                 cmdList, resolveParams, resolveProxy, resolveAnswer, resolveOriginal, motionIn, exposureTex,
@@ -6958,6 +7219,96 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
+    // Skin softening (DlssNr_SkinScatter.h): after the resolve and its skin / non-skin strength edit, before the
+    // post-NR grade, on the model's skin mask only. Same scratch / dispatch / copy-back as the grade below. Only on a
+    // frame NR composed (a failed evaluation leaves the game's own image untouched). The mask is the one this call
+    // made, or the last one while it is young enough (cached frames of the edit cache and calls the model skipped); a
+    // frame with none keeps the picture as it is and says why. It sits outside the edit cache's anchor, so cached
+    // frames get it too and the picture does not alternate.
+    {
+        DlssNrSkinScatter::Facts facts;
+        facts.wanted = cfg.DlssNrSkinScatter.value_or_default();
+        facts.d3d12 = State::Instance().api != Vulkan;
+        facts.preparing = facts.wanted && facts.d3d12 && SkinScatterPreparing();
+        facts.pipelineFailed = facts.wanted && facts.d3d12 && _scatterPipelineFailed;
+        const bool decides = !facts.wanted || !facts.d3d12 || composed;
+        ID3D12Resource* scatterUse = nullptr;
+        if (scatterRun && composed)
+            scatterUse = scatterMask != nullptr ? scatterMask : SkinMaskForStyle(DlssNrSkinMask::kModel);
+        facts.modelMask = scatterUse != nullptr;
+
+        bool scratchReady = false;
+        if (decides && facts.wanted && facts.d3d12 && facts.modelMask)
+        {
+            if (g_nr.lutScratch != nullptr && g_nr.lutScratch->GetDesc().Format != desc.Format)
+            {
+                KeepExactFormat(g_nr.lutScratch, g_nr.lutScratchSpare, desc.Format);
+                g_nr.lutScratchFailed = false;
+            }
+            if (g_nr.lutScratch == nullptr && !g_nr.lutScratchFailed)
+            {
+                // Made on the render thread (a committed texture is quick, but the time is logged to show it)
+                const auto allocStart = std::chrono::steady_clock::now();
+                g_nr.lutScratch = CreateScratch(device, desc.Format, width, height);
+                g_nr.lutScratchFailed = g_nr.lutScratch == nullptr;
+                if (g_nr.lutScratchFailed)
+                    LOG_ERROR("DLSS-NR: could not allocate the scratch target of the skin softening; it stays off");
+                else
+                    LOG_INFO("DLSS-NR skin softening: scratch target made in {:.1f} ms",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - allocStart)
+                                 .count());
+            }
+            scratchReady = g_nr.lutScratch != nullptr && SkinScatterPipelineReady();
+            facts.pass = scratchReady;
+        }
+
+        bool softened = false;
+        if (scratchReady && DlssNrSkinScatter::Decide(facts) == DlssNrSkinScatter::Why::On)
+        {
+            const D3D12_RESOURCE_STATES priorTargetState = targetState;
+            TransitionTarget(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            const D3D12_RESOURCE_DESC picture = target->GetDesc();
+            DlssNrSkinScatter::Constants sc {};
+            sc.Width = width;
+            sc.Height = height;
+            sc.TexelW = 1.0f / (float) std::max<UINT64>(picture.Width, 1);
+            sc.TexelH = 1.0f / (float) std::max<UINT>(picture.Height, 1);
+            sc.Radius = DlssNrSkinScatter::RadiusPixels(cfg.DlssNrSkinScatterRadius.value_or_default(), height);
+            sc.Strength = DlssNrSkinScatter::ClampStrength(cfg.DlssNrSkinScatterStrength.value_or_default());
+            sc.Detail = DlssNrSkinScatter::ClampDetail(cfg.DlssNrSkinScatterDetail.value_or_default());
+            sc.Red = DlssNrSkinScatter::ClampRed(cfg.DlssNrSkinScatterRed.value_or_default());
+            sc.WhiteInv = isHdrBuffer ? 1.0f / std::max(whitePoint, 1e-4f) : 0.0f;
+            sc.MaskFloor = DlssNrSkinScatter::kMaskFloor;
+            sc.MaskW = (UINT) scatterUse->GetDesc().Width;
+            sc.MaskH = scatterUse->GetDesc().Height;
+
+            softened = DispatchSkinScatter(cmdList, sc, target, scatterUse, g_nr.lutScratch);
+            if (softened)
+            {
+                TransitionTarget(D3D12_RESOURCE_STATE_COPY_DEST);
+                Barrier(cmdList, g_nr.lutScratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE);
+                DlssNr::CopyActiveColor(cmdList, target, g_nr.lutScratch, DlssNr::ColorExtent { width, height });
+                Barrier(cmdList, g_nr.lutScratch, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            TransitionTarget(priorTargetState);
+            if (!softened)
+                facts.pass = false;
+        }
+
+        if (decides)
+        {
+            const DlssNrSkinScatter::Why why = DlssNrSkinScatter::Decide(facts);
+            static std::atomic<int> lastWhy { -1 };
+            DlssNrSkinScatter::gStatusWhy = (uint32_t) why;
+            DlssNrSkinScatter::gStatusSeen = true;
+            if ((int) why != lastWhy.exchange((int) why) && why != DlssNrSkinScatter::Why::Off)
+                LOG_INFO("DLSS-NR skin softening: {}", DlssNrSkinScatter::WhyText(why));
+        }
+    }
+
     // The post-NR LUT stack (memory/plans/2026-10-31-nr-lut-chain.md): grades NR's returned picture, which the model
     // never sees, so it cannot move the exposure meter, skin detection or reuse. Same scratch / dispatch / copy-back as
     // the Inputs LUT above, with the same white point so a linear HDR frame lands in the LUT's 0-1 domain the same way.
@@ -6971,10 +7322,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (!postLutWanted)
         {
             ReleasePostLut();
-            if (g_nr.lutScratch != nullptr && cfg.DlssNrLutFile.value_or_default().empty())
+            if (g_nr.lutScratch != nullptr && cfg.DlssNrLutFile.value_or_default().empty() && !scatterWanted)
                 ParkNrResource(g_nr.lutScratch);
             // Also when making the scratch failed after its old format moved to the spare
-            if (cfg.DlssNrLutFile.value_or_default().empty())
+            if (cfg.DlssNrLutFile.value_or_default().empty() && !scatterWanted)
                 ParkNrResource(g_nr.lutScratchSpare);
         }
         else if (composed)
@@ -7187,12 +7538,21 @@ void RetryAfterFailure()
 }
 
 #include "DlssNr_Late.inl"
+#include "DlssNr_FinishedDx11.inl"
 
 // Reads the game's parameter block and runs the pass on what it finds.
 //
 // This is the call site's job, not the pass's. A caller that has the resources in hand -- a
 // reprojection stage, a frame generation path, anything that is not the upscaler seam -- calls
 // RunPass directly and never touches an NGX parameter block.
+// When NR last ran at the game's upscaler call (before or after SR, not Finished Picture): the present-side Finished
+// Picture pass shares this pass's model on a D3D11 game (DLSS on 12) and on the Vulkan bridge, and must not release it
+// while this placement uses it (UpscalerSeamUsedMs)
+std::atomic<double> g_seamUsedMs { 0.0 };
+// When Finished Picture last ran NR at the present of a Vulkan game on the frame generation bridge
+// (NoteFinishedPresentRan)
+std::atomic<double> g_presentFpRanMs { 0.0 };
+
 void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* params, bool beforeUpscale,
                       ID3D12CommandQueue* timingQueue, bool rayReconstruction, unsigned long long submissionEpoch,
                       uint32_t gameFeature)
@@ -7411,11 +7771,35 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
     {
         if (!cfg.DlssNrEnabled.value_or_default())
         { DeferredSr::Cancel(); Late::Cancel(); return; }
+        // A D3D11 game's DLSS w/Dx12 (frame generation off): nothing at this seam. Its guides are copied after the
+        // call returns, at the D3D11 upscaler entry (dlssnr/DlssNr_FinishedDx11.cpp), for every D3D11 upscaler alike,
+        // and NR runs at the game's present (native/NativeDriverDx11.cpp). Running before SR stays refused there.
+        // With OptiScaler's frame generation too (Dx11wDx12SC): NR runs at its present, before frame generation takes
+        // the picture (NativeMotionDx11::OnFGPresent), as native D3D12 Finished Picture runs before FG
+        if (timingQueue && State::Instance().api == API::DX11 &&
+            (State::Instance().swapchainInteropApi == SwapchainInteropApi::None ||
+             State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12))
+        {
+            DeferredSr::Cancel();
+            Late::Cancel();
+            return;
+        }
+        // A Vulkan game on the frame generation bridge ("Bridge, game's upscaler"): this is its DLSS on the bridge's
+        // D3D12 device. Its guides were taken on the game's Vulkan command buffer before the call
+        // (IFeature_VkwDx12::Evaluate, dlssnr/DlssNr_FinishedVk.h) and NR runs at the game's present, before the bridge
+        // hands the picture to frame generation (native/NativeDriverVk.cpp): nothing at this seam
+        if (State::Instance().api == API::Vulkan &&
+            State::Instance().swapchainInteropApi == SwapchainInteropApi::VkwDx12)
+        {
+            DeferredSr::Cancel();
+            Late::Cancel();
+            return;
+        }
         if (timingQueue || State::Instance().swapchainInteropApi != SwapchainInteropApi::None)
         {
             DeferredSr::Cancel();
             Late::Cancel();
-            Late::Say("Finished Picture needs a native DirectX 12 or Vulkan game.");
+            Late::Say("Finished Picture does not run through this swap chain bridge.");
             return;
         }
         // Refuse before capture, pre-SR NR and private DLSS, not only when Present discards output.
@@ -7446,6 +7830,17 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
         return;
     }
     Late::Cancel();
+    // Just switched from Finished Picture on the Vulkan bridge: its last list (on the bridge's queue, not this one) may
+    // still use the pass, so this placement waits until it has settled (no GPU wait between the two queues)
+    if (cfg.DlssNrEnabled.value_or_default() && State::Instance().swapchainInteropApi == SwapchainInteropApi::VkwDx12 &&
+        FinishedVkRules::OtherPlacementSettling(Util::MillisecondsNow(),
+                                                g_presentFpRanMs.load(std::memory_order_relaxed)))
+    {
+        DeferredSr::Cancel();
+        return;
+    }
+    if (cfg.DlssNrEnabled.value_or_default())
+        g_seamUsedMs.store(Util::MillisecondsNow(), std::memory_order_relaxed);
     if (!cfg.DlssNrEnabled.value_or_default() || !cfg.DlssNrDeferredDlss.value_or_default() || rayReconstruction)
     {
         DeferredSr::Cancel();
@@ -7860,6 +8255,17 @@ void EvaluateBeforeUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramet
     EvaluateInternal(cmdList, params, true, timingQueue, rayReconstruction, submissionEpoch, gameFeature);
 }
 
+// The same reads EvaluateInternal makes to place the pass: Finished Picture takes it to the present, Deferred DLSS
+// (not for Ray Reconstruction) runs its own, Run before SR puts it before the upscaler (not for Ray Reconstruction)
+bool RunsAfterUpscaleInList(bool rayReconstruction)
+{
+    const Config& cfg = *Config::Instance();
+
+    return cfg.DlssNrEnabled.value_or_default() && !FinishedPictureEffective() &&
+           !(cfg.DlssNrDeferredDlss.value_or_default() && !rayReconstruction) &&
+           !(cfg.DlssNrRunBeforeSr.value_or_default() && !rayReconstruction);
+}
+
 // The pass. Resources in, nothing read from anywhere the caller cannot see.
 
 void ProbeD3D11(void* d3d11Device)
@@ -8137,6 +8543,14 @@ void Shutdown()
     CalibrationShutdown();
     EdgeCompression::Shutdown();
 
+    // The plausibility rule's readback buffers (a copy into one may still be in flight) go through the retire list like
+    // the rest, then everything parked is freed; its verdict and pending samples are dropped
+    for (ID3D12Resource*& buf : g_nr.skinPlausBuf)
+        ParkNrResource(buf);
+    SkinPlausibilityReset();
+    g_nr.skinPlausKey = 0;
+    g_nr.skinPlausDevice = nullptr;
+
     g_nrRetired.FreeAll(FreeNrRetiredNow);
 
     if (g_nr.feature != nullptr && g_nr.release != nullptr)
@@ -8230,6 +8644,14 @@ void Shutdown()
         g_nr.colorSmall->Release();
         g_nr.colorSmall = nullptr;
     }
+
+    for (ID3D12Resource** r : { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens, &g_nr.skinScores[0],
+                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy })
+        if (*r != nullptr)
+        {
+            (*r)->Release();
+            *r = nullptr;
+        }
 
     if (g_nr.superUp != nullptr)
     {
@@ -8390,6 +8812,19 @@ void Shutdown()
     g_compose.reset();
 }
 
+double UpscalerSeamUsedMs() { return g_seamUsedMs.load(std::memory_order_relaxed); }
+void NoteFinishedPresentRan() { g_presentFpRanMs.store(Util::MillisecondsNow(), std::memory_order_relaxed); }
+
+void MarkNrListSingleSubmit(ID3D12GraphicsCommandList* cmd)
+{
+    if (cmd == nullptr)
+        return;
+
+    std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
+    NrLifetime().MarkSingleSubmit(cmd);
+    SuperiorRun::MarkSingleSubmit(cmd);
+}
+
 bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoch)
 {
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
@@ -8412,6 +8847,8 @@ bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoc
         g_compose.reset();
     }
 
+    // The guide runner's own list, reset before it records again
+    MarkNrListSingleSubmit(cmd);
     return holds;
 }
 } // namespace DlssNr

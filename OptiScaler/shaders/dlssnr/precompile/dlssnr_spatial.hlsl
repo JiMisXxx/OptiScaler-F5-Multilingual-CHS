@@ -75,15 +75,48 @@ RWTexture2D<float4> gTarget1 : register(u1); // RGBA16F unpacked model answer
 float4 SamplePackedColour(float2 nativePixel, float2 workPixel)
 {
     float2 nativeUv = nativePixel / gNativeWorkSize.xy;
-    float2 footprint = PwFootprint(workPixel);
-    float spread = 0.375 * saturate((max(footprint.x, footprint.y) - 1.0) / 0.3);
-    if (spread <= 0.0) return gSource0.SampleLevel(gLinearClamp, nativeUv, 0);
-    float2 delta = spread * footprint / gNativeWorkSize.xy;
-    return 0.2 * (gSource0.SampleLevel(gLinearClamp, nativeUv, 0) +
-                  gSource0.SampleLevel(gLinearClamp, nativeUv + float2(-delta.x, -delta.y), 0) +
-                  gSource0.SampleLevel(gLinearClamp, nativeUv + float2( delta.x, -delta.y), 0) +
-                  gSource0.SampleLevel(gLinearClamp, nativeUv + float2(-delta.x,  delta.y), 0) +
-                  gSource0.SampleLevel(gLinearClamp, nativeUv + float2( delta.x,  delta.y), 0));
+    // gOptions.y is the colour filter: 1 classic 5-tap footprint filter (the default), 2 area packing
+    if (gOptions.y != 2u)
+    {
+        float2 footprint = PwFootprint(workPixel);
+        float spread = 0.375 * saturate((max(footprint.x, footprint.y) - 1.0) / 0.3);
+        if (spread <= 0.0) return gSource0.SampleLevel(gLinearClamp, nativeUv, 0);
+        float2 delta = spread * footprint / gNativeWorkSize.xy;
+        return 0.2 * (gSource0.SampleLevel(gLinearClamp, nativeUv, 0) +
+                      gSource0.SampleLevel(gLinearClamp, nativeUv + float2(-delta.x, -delta.y), 0) +
+                      gSource0.SampleLevel(gLinearClamp, nativeUv + float2( delta.x, -delta.y), 0) +
+                      gSource0.SampleLevel(gLinearClamp, nativeUv + float2(-delta.x,  delta.y), 0) +
+                      gSource0.SampleLevel(gLinearClamp, nativeUv + float2( delta.x,  delta.y), 0));
+    }
+
+    // Area packing ([DlssNr] SpatialAreaPacking, from TechvibeCoder07's PR #364): the native area under this work
+    // pixel, integrated with up to 4x4 bilinear taps per axis
+    float2 p0 = PwUnpack(workPixel - 0.5);
+    float2 p1 = PwUnpack(workPixel + 0.5);
+    float2 span = max(abs(p1 - p0), 1.0.xx);
+    if (all(span <= 1.02))
+        return gSource0.SampleLevel(gLinearClamp, nativeUv, 0);
+
+    // Per axis one bilinear tap for each native pixel the span covers (at most 1 px apart, so the taps add up to a box
+    // and skip no texel), up to 4 per axis: 2 taps on an edge squeezed to half, 1 in a middle at 100%
+    int nx = clamp(int(ceil(span.x)), 1, 4);
+    int ny = clamp(int(ceil(span.y)), 1, 4);
+    float2 invNative = 1.0 / gNativeWorkSize.xy;
+    float2 lo = min(p0, p1);
+    float2 hi = max(p0, p1);
+    float invNx = 1.0 / float(nx);
+    float invNy = 1.0 / float(ny);
+    float4 sum = 0.0;
+    [loop] for (int y = 0; y < ny; ++y)
+    {
+        float vy = lerp(lo.y, hi.y, (float(y) + 0.5) * invNy) * invNative.y;
+        [loop] for (int x = 0; x < nx; ++x)
+        {
+            float vx = lerp(lo.x, hi.x, (float(x) + 0.5) * invNx) * invNative.x;
+            sum += gSource0.SampleLevel(gLinearClamp, float2(vx, vy), 0);
+        }
+    }
+    return sum * (invNx * invNy);
 }
 
 [numthreads(8, 8, 1)]
