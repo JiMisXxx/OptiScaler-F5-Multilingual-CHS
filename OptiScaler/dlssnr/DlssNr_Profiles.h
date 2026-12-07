@@ -105,6 +105,7 @@ inline constexpr std::string_view kKeptKeys[] = {
     "RegionToneRest",
     "RegionStructureRest",
     "RegionLookMaxGap",
+    "RegionLookPass",
     "SkinToneEnabled",
     "SkinDetail",
     "SkinColour",

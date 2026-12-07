@@ -457,6 +457,10 @@ class Config
     // Largest difference between the skin value and the rest value of tone, and of structure, in the per-region look
     // (model units, 0..3, 3 = no limit in effect). Not a number reads as 1. See shaders/dlssnr/DlssNr_RegionLook.h.
     CustomOptional<float> DlssNrRegionLookMaxGap { 1.0f };
+    // Which model pass follows the regions (with several passes): 0 = every pass, 1..30 = that pass, a number above the
+    // requested pass count = the last one (the menu's "Last pass" is 30). Out of range reads as 30. Default 1: the
+    // first pass, as the single pass of before. See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<uint32_t> DlssNrRegionLookPass { 1 };
     // Depth fade: the final resolve keeps less of NR's result on faraway surfaces, very near ones and sky, from the
     // game's depth (off by default, and a no-op on a frame without depth). Distances are 0..1 on a log scale from the
     // near plane (see shaders/dlssnr/precompile/dlssnr_depthfade.hlsli); strengths are the share of NR's result kept,

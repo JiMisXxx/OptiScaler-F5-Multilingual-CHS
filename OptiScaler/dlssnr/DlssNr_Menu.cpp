@@ -5613,7 +5613,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
             config->DlssNrRegionLookMode = on ? DlssNrRegionLook::kModeOn : DlssNrRegionLook::kModeOff;
         HelpMarker("Skin and the rest get their own Local tone and Local structure, inside the model.\n"
                    "The sliders below multiply your Local values per region (0 to 3, product capped at 3).\n"
-                   "Direct3D 12, one model pass only.\n"
+                   "Direct3D 12. With several passes, Apply on below says which pass follows the regions.\n"
                    "The model runs in its second mode: the Skin structure control no longer applies and the picture "
                    "differs slightly even at equal values.\n"
                    "Skin edges follow the previous frame, so they lag on fast movement. Without a model mask, "
@@ -5621,6 +5621,68 @@ static void RenderPassesPage(Config* config, float menuResScale)
                    "Values above 2 are untested.\n"
                    "Works inside the model. The strength sliders further down scale its output.");
         ImGui::EndDisabled();
+
+        // With several model passes: which pass gets the separate values (the others keep their own settings). "Last
+        // pass" is stored as 30 so it follows a changed pass count; it is shown with the pass it means right now.
+        const unsigned int regionPasses = config->DlssNrUseProxy.value_or_default()
+                                              ? 1u
+                                              : std::clamp(config->DlssNrPasses.value_or_default(), 1u, passLimit);
+        const uint32_t regionPassSetting = DlssNrRegionLook::ClampPass(config->DlssNrRegionLookPass.value_or_default());
+        const unsigned int regionChosen = DlssNrRegionLook::ResolvedPass(regionPassSetting, regionPasses);
+        if (regionPasses > 1)
+        {
+            std::vector<std::string> names { "Every pass" };
+            std::vector<uint32_t> values { DlssNrRegionLook::kPassEvery };
+            for (unsigned int p = 1; p <= regionPasses && p < DlssNrRegionLook::kPassLast; ++p)
+            {
+                names.push_back("Pass " + std::to_string(p));
+                values.push_back(p);
+            }
+            names.push_back("Last pass (pass " + std::to_string(regionPasses) + ")");
+            values.push_back(DlssNrRegionLook::kPassLast);
+            int choice = (int) names.size() - 1; // a number above the pass count is the last pass too
+            for (size_t i = 0; i < values.size(); ++i)
+                if (values[i] == regionPassSetting)
+                    choice = (int) i;
+            std::vector<const char*> items;
+            for (const std::string& name : names)
+                items.push_back(name.c_str());
+
+            ImGui::BeginDisabled(unavailable || !on);
+            if (ImGui::Combo("Apply on##regionpass", &choice, items.data(), (int) items.size()))
+                config->DlssNrRegionLookPass = values[(size_t) choice];
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset##regionpass"))
+                config->DlssNrRegionLookPass = DlssNrRegionLook::kPassDefault;
+            HelpMarker("Which model pass gets separate skin values. Last pass: nothing after it changes them. Every "
+                       "pass: structure differences add up. Skin structure does not apply on the chosen pass. Each "
+                       "pass uses its own Local tone and Local structure times the multipliers below. Changing this "
+                       "rebuilds the model.");
+            ImGui::EndDisabled();
+
+            if (on && !unavailable)
+            {
+                // A later pass has Local tone 0 unless it was given one, so the tone multipliers do nothing there
+                for (unsigned int p = regionChosen == 0 ? 0u : regionChosen - 1u; p < regionPasses; ++p)
+                {
+                    if (DlssNr::Profiles::PassTuning(*config, p).tone <= 0.0f)
+                    {
+                        ImGui::TextColored(kWarnAmber, "Pass %u has Local tone 0: the tone sliders do nothing there",
+                                           p + 1);
+                        break;
+                    }
+                    if (regionChosen != 0)
+                        break;
+                }
+                const auto passState = (DlssNrRegionLook::PassState) DlssNrRegionLook::gStatusPassState.load();
+                if (passState == DlssNrRegionLook::PassState::NotBuiltYet)
+                    ImGui::TextColored(kWarnAmber, "Pass %u is not built yet: no separate values until it is",
+                                       DlssNrRegionLook::gStatusChosenPass.load());
+                else if (passState == DlssNrRegionLook::PassState::BuildFailed)
+                    ImGui::TextColored(kWarnAmber, "Pass %u could not be built: no separate values on it",
+                                       DlssNrRegionLook::gStatusChosenPass.load());
+            }
+        }
 
         ImGui::BeginDisabled(unavailable || !on);
         const auto multiplier = [](const char* label, const char* id, CustomOptional<float>& option)
@@ -5662,20 +5724,26 @@ static void RenderPassesPage(Config* config, float menuResScale)
         // nowhere: everything takes the non-skin ones
         const bool modelMaskNow = DlssNrSkinMask::gStatusSeen.load() &&
                                   (DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load() == DlssNrSkinMask::Why::None;
+        // With several passes the values are the first following pass's (pass 1 when every pass is chosen)
+        char modelGets[48] = "Model gets";
+        if (DlssNrRegionLook::gStatusPasses.load() > 1)
+            std::snprintf(modelGets, sizeof(modelGets), "Model gets (pass %u of %u)",
+                          std::max(1u, DlssNrRegionLook::gStatusChosenPass.load()),
+                          DlssNrRegionLook::gStatusPasses.load());
         if (regionWhy == DlssNrRegionLook::Why::None && !modelMaskNow)
         {
             ImGui::TextColored(kWarnAmber, "no model mask now: everything gets the non-skin values");
-            ImGui::TextDisabled("Model gets: tone %.2f, structure %.2f%s", DlssNrRegionLook::gStatusValues[1].load(),
+            ImGui::TextDisabled("%s: tone %.2f, structure %.2f%s", modelGets, DlssNrRegionLook::gStatusValues[1].load(),
                                 DlssNrRegionLook::gStatusValues[3].load(),
                                 DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
         }
         else if (regionWhy == DlssNrRegionLook::Why::None)
-            ImGui::TextDisabled("Model gets: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s",
+            ImGui::TextDisabled("%s: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s", modelGets,
                                 DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
                                 DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load(),
                                 DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
         else if (on && !unavailable)
-            ImGui::TextDisabled("Model gets: waiting for the look to run");
+            ImGui::TextDisabled("%s: waiting for the look to run", modelGets);
         ImGui::TextDisabled("Per-region look: %s", DlssNrRegionLook::WhyText(regionWhy));
     }
 
