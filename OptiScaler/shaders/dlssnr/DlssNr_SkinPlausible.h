@@ -54,7 +54,7 @@ inline Verdict Judge(const float* scores, uint32_t cols, uint32_t rows, uint32_t
     if (picRows == 0 || picRows > rows)
         picRows = rows;
     const uint64_t n = (uint64_t) picCols * picRows;
-    double near = 0.0, far = 0.0;
+    double nearSum = 0.0, farSum = 0.0; // (not near / far: windows.h defines those)
     uint64_t nearN = 0;
     for (uint32_t y = 0; y < picRows; ++y)
         for (uint32_t x = 0; x < picCols; ++x)
@@ -68,26 +68,26 @@ inline Verdict Judge(const float* scores, uint32_t cols, uint32_t rows, uint32_t
             }
             if (x + 1 < picCols)
             {
-                near += std::fabs((double) s - scores[(size_t) y * cols + x + 1]);
+                nearSum += std::fabs((double) s - scores[(size_t) y * cols + x + 1]);
                 ++nearN;
             }
             if (y + 1 < picRows)
             {
-                near += std::fabs((double) s - scores[(size_t) (y + 1) * cols + x]);
+                nearSum += std::fabs((double) s - scores[(size_t) (y + 1) * cols + x]);
                 ++nearN;
             }
             // a fixed far partner of this token (a scatter that does not depend on the picture)
             const uint64_t i = (uint64_t) y * picCols + x;
             const uint64_t k = (i * 7919ull + 104729ull) % n;
             const float partner = scores[(size_t) (k / picCols) * cols + (size_t) (k % picCols)];
-            far += std::fabs((double) s - partner);
+            farSum += std::fabs((double) s - partner);
         }
     if (nearN == 0 || n < 64)
         return v;
-    v.spread = (float) (far / (double) n);
+    v.spread = (float) (farSum / (double) n);
     if (!(v.spread >= kMinSignal))
         return v; // too flat to say anything: not bad, not good
-    v.ratio = (float) ((near / (double) nearN) / (double) v.spread);
+    v.ratio = (float) ((nearSum / (double) nearN) / (double) v.spread);
     v.sign = v.ratio > kBadRatio ? -1 : (v.ratio <= kGoodRatio ? 1 : 0);
     return v;
 }
