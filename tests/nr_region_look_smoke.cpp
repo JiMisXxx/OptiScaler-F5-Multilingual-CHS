@@ -153,6 +153,12 @@ int main()
     expect(Decide(Good()) == Why::None, "the good case runs");
     {
         Facts f = Good();
+        f.engineRunsPass0 = true;
+        expect(Decide(f) == Why::NvfpEngine, "the NVFP4 engine running pass 1 takes no control texture");
+    }
+
+    {
+        Facts f = Good();
         f.mode = kModeOff;
         expect(Decide(f) == Why::Off, "mode 0 is off");
         f.mode = 7;

@@ -24,6 +24,8 @@ const char* VitKernelSet();
 bool VitPlainKernels();
 // True once a ViT run has been seen (VitPlainKernels then says which set).
 bool VitKernelsSeen();
+// A different kernel set was latched: Reuse bottleneck forgets what it kept and what turned it off.
+void VitReenable();
 // Vulkan (DlssNrNative_Vk.cpp): the model's VK_NVX_binary_import calls, from the Vulkan hook table
 // (VulkanwDx12_Hooks.cpp), so Reuse bottleneck and the kernel set work there too. `function` is a VkCuFunctionNVX,
 // `commandBuffer` a VkCommandBuffer.

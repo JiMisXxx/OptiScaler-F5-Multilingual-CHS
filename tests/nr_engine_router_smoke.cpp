@@ -1,0 +1,460 @@
+// x64 MSVC: cl /std:c++20 /EHsc /W4 /WX /O2 tests/nr_engine_router_smoke.cpp
+// Engine sets (OptiScaler/dlssnr/DlssNr_EngineRouter.h) with stub backends: which backend a pass goes to, that a feature is
+// released by the one that made it, the fallback after a failed create (and the retry), the Reuse cadence on VitEvery = 2
+// and its off switch at 1, a saved result whose list was discarded is not reused, devices handed over once.
+#include "../OptiScaler/dlssnr/DlssNr_EngineRouter.h"
+
+#include <cstdio>
+
+using namespace DlssNr::EngineRouter;
+using DlssNr::EngineRules::SaveState;
+
+static int failures = 0;
+#define CHECK(c)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(c))                                                                                                      \
+        {                                                                                                              \
+            printf("FAIL line %d: %s\n", __LINE__, #c);                                                                \
+            ++failures;                                                                                                \
+        }                                                                                                              \
+    } while (0)
+
+// Stub backends
+static int g_nextFeature = 0x1000;
+static int g_engineCreates, g_fwdCreates, g_engineEvals, g_fwdEvals, g_engineReleases, g_fwdReleases;
+static bool g_engineCreateFails = false, g_configureFails = false, g_engineEvalFails = false;
+static int g_reuseMode = 0;               // what the plugin was last asked for
+static std::vector<int> g_modes;          // the mode of every engine evaluation
+static int g_configuredWeights = -1;
+static std::wstring g_configuredDir;
+static const char* g_error = "";
+
+static void* __cdecl EngineCreate(const wchar_t*, const wchar_t*, ID3D12Device*, ID3D12GraphicsCommandList*, void*,
+                                  unsigned, unsigned, int, float, int, float, float, float, int, int)
+{
+    ++g_engineCreates;
+    return g_engineCreateFails ? nullptr : (void*) (intptr_t) (g_nextFeature += 0x10);
+}
+static void* __cdecl FwdCreate(const wchar_t*, const wchar_t*, ID3D12Device*, ID3D12GraphicsCommandList*, void*, unsigned,
+                               unsigned, int, float, int, float, float, float, int, int)
+{
+    ++g_fwdCreates;
+    return (void*) (intptr_t) (g_nextFeature += 0x10);
+}
+static int __cdecl EngineEval(ID3D12GraphicsCommandList*, void*, void*, ID3D12Resource*, ID3D12Resource*,
+                              ID3D12Resource*, ID3D12Resource*, unsigned, unsigned, unsigned, unsigned, unsigned,
+                              unsigned, unsigned, unsigned, unsigned, unsigned, int, int, float, int, float, float, float,
+                              int, float, float)
+{
+    ++g_engineEvals;
+    g_modes.push_back(g_reuseMode);
+    return g_engineEvalFails ? 0 : 1;
+}
+static int __cdecl FwdEval(ID3D12GraphicsCommandList*, void*, void*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*,
+                           ID3D12Resource*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                           unsigned, unsigned, int, int, float, int, float, float, float, int, float, float)
+{
+    ++g_fwdEvals;
+    return 1;
+}
+static void __cdecl EngineRelease(void*) { ++g_engineReleases; }
+static void __cdecl FwdRelease(void*) { ++g_fwdReleases; }
+static const char* EngineError() { return g_error; }
+static int ConfigureStub(const wchar_t* dir, int weights)
+{
+    g_configuredDir = dir;
+    g_configuredWeights = weights;
+    return g_configureFails ? 0 : 1;
+}
+static void SetReuseStub(int mode) { g_reuseMode = mode; }
+static int g_releasedDevices = 0;
+static void ReleaseDeviceStub(ID3D12Device*) { ++g_releasedDevices; }
+static int g_retireCalls = 0;
+static unsigned long long g_retireTicket = 0; // what the stub hands out (0 = nothing set aside)
+static unsigned long long RetireIdleStub(ID3D12Device*, unsigned, unsigned)
+{
+    ++g_retireCalls;
+    return g_retireTicket;
+}
+
+// The save watcher: tests choose what happens to the list
+static std::shared_ptr<std::atomic<int>> g_watched;
+static bool g_watcherWorks = true;
+static int g_addRefs = 0;
+static bool Watcher(ID3D12GraphicsCommandList*, const std::shared_ptr<std::atomic<int>>& state)
+{
+    g_watched = state;
+    return g_watcherWorks;
+}
+static void AddRef(ID3D12Device*) { ++g_addRefs; }
+
+static void Setup(Router& r, bool latched = true, bool ready = true)
+{
+    r.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+    Plugin p;
+    p.create = EngineCreate;
+    p.evaluate = EngineEval;
+    p.release = EngineRelease;
+    p.error = EngineError;
+    p.configure = ConfigureStub;
+    p.setReuse = SetReuseStub;
+    p.releaseDevice = ReleaseDeviceStub;
+    p.retireIdle = RetireIdleStub;
+    r.SetPlugin(p);
+    r.SetWatcher(Watcher, AddRef);
+    r.SetState(latched, ready, L"C:\\pack\\nvfp4");
+}
+
+static void* CreateOn(Router& r, int preset, ID3D12Device* device = nullptr)
+{
+    return r.Create(L"", L"", device, nullptr, nullptr, 1280, 720, preset, 1.f, 0, 1.f, 1.f, -1.f, 0, 0);
+}
+static int Eval(Router& r, void* feature, int reset = 0)
+{
+    return r.Evaluate(nullptr, feature, nullptr, nullptr, nullptr, nullptr, nullptr, 2560, 1440, 2560, 1440, 2560, 1440,
+                      0, 0, 0, 0, 0, reset, 1.f, 0, 1.f, 1.f, -1.f, 0, 0.f, 0.f);
+}
+static void Reset()
+{
+    g_engineCreates = g_fwdCreates = g_engineEvals = g_fwdEvals = g_engineReleases = g_fwdReleases = 0;
+    g_engineCreateFails = g_configureFails = g_engineEvalFails = false;
+    g_reuseMode = 0;
+    g_modes.clear();
+    g_watched.reset();
+    g_watcherWorks = true;
+    g_addRefs = 0;
+    g_releasedDevices = 0;
+    g_error = "";
+}
+
+int main()
+{
+    ID3D12Device* const dev = (ID3D12Device*) 0x1234;
+
+    // Base: not an engine set, or not ready -> the forwarder for every pass
+    {
+        Reset();
+        Router r;
+        Setup(r, false, false);
+        void* f = CreateOn(r, 1);
+        CHECK(g_fwdCreates == 1 && g_engineCreates == 0 && !r.Owns(f));
+        CHECK(Eval(r, f) == 1 && g_fwdEvals == 1 && g_engineEvals == 0);
+        r.Release(f);
+        CHECK(g_fwdReleases == 1 && g_engineReleases == 0);
+    }
+    // Latched but still being checked (not ready): Base runs, then the engine once ready
+    {
+        Reset();
+        Router r;
+        Setup(r, true, false);
+        void* f = CreateOn(r, 1);
+        CHECK(g_fwdCreates == 1 && !r.Owns(f));
+        r.SetState(true, true, L"C:\\pack\\nvfp4");
+        void* g = CreateOn(r, 1, dev);
+        CHECK(g_engineCreates == 1 && r.Owns(g) && r.EngineFeatures() == 1 && r.FeaturesOnDevice(dev) == 1);
+        // the old Base feature still goes to the forwarder
+        CHECK(Eval(r, f) == 1 && g_fwdEvals == 1);
+        r.Release(f);
+        r.Release(g);
+        CHECK(g_fwdReleases == 1 && g_engineReleases == 1 && r.EngineFeatures() == 0);
+    }
+    // Preset routing and the weights number
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        r.SetWeights(10);
+        void* a = CreateOn(r, 1, dev);
+        void* b = CreateOn(r, 2, dev);
+        void* d = CreateOn(r, 0, dev);
+        CHECK(r.Owns(a) && !r.Owns(b) && !r.Owns(d));
+        CHECK(g_engineCreates == 1 && g_fwdCreates == 2);
+        CHECK(g_configuredWeights == 10 && g_configuredDir == L"C:\\pack\\nvfp4");
+        CHECK(g_addRefs == 1); // one reference per device, not per feature
+        void* a2 = CreateOn(r, 1, dev);
+        CHECK(g_addRefs == 1 && r.FeaturesOnDevice(dev) == 2);
+        r.Release(a);
+        r.Release(a2);
+        r.Release(b);
+        r.Release(d);
+        CHECK(g_engineReleases == 2 && g_fwdReleases == 2);
+        const auto devices = r.TakeDevices();
+        CHECK(devices.size() == 1 && devices[0] == dev && r.TakeDevices().empty());
+    }
+    // A device taken while a feature lives on it is given back and reported again when the last feature goes
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* a = CreateOn(r, 1, dev);
+        const auto taken = r.TakeDevices(); // what a park does while pass 1 is alive
+        CHECK(taken.size() == 1 && r.FeaturesOnDevice(dev) == 1);
+        CHECK(r.TakeIdleDevices().empty());
+        CHECK(r.GiveBackDevice(dev)); // the router owns the reference again
+        CHECK(r.TakeIdleDevices().empty()); // a feature still lives there
+        r.Release(a);
+        const auto idle = r.TakeIdleDevices(); // released with the last feature
+        CHECK(idle.size() == 1 && idle[0] == dev && r.TakeIdleDevices().empty() && r.TakeDevices().empty());
+        // noted again while the caller held it: the caller drops its own reference
+        void* b = CreateOn(r, 1, dev);
+        const auto again = r.TakeDevices();
+        CHECK(again.size() == 1);
+        void* c = CreateOn(r, 1, dev); // noted again (a new reference is taken)
+        CHECK(!r.GiveBackDevice(dev));
+        r.Release(b);
+        r.Release(c);
+    }
+    // A ticket for set-aside buffers carries a reference on its device (the device may be destroyed before it is freed)
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        g_retireTicket = 7;
+        const int refsBefore = g_addRefs;
+        void* a = CreateOn(r, 1, dev); // one for the device, one for the ticket the create's retire call made
+        CHECK(g_addRefs == refsBefore + 2);
+        const auto tickets = r.TakeRetired();
+        CHECK(tickets.size() == 1 && tickets[0].ticket == 7 && tickets[0].device == dev);
+        g_retireTicket = 0;
+        r.Release(a);
+    }
+    // When a device's engine objects are released, its tickets go with them: each one's reference is dropped by the
+    // caller, and the tickets are not handed out again
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        g_retireTicket = 9;
+        void* a = CreateOn(r, 1, dev); // makes one ticket on dev
+        CHECK(r.DropRetiredFor(dev) == 1);
+        CHECK(r.DropRetiredFor(dev) == 0 && r.TakeRetired().empty());
+        g_retireTicket = 0;
+        r.Release(a);
+    }
+    // A failed create asks the engine to set aside the buffers of its size at once
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* a = CreateOn(r, 1, dev);
+        const int before = g_retireCalls;
+        g_engineCreateFails = true;
+        void* f = CreateOn(r, 1, dev);
+        CHECK(!r.Owns(f) && g_retireCalls > before);
+        g_engineCreateFails = false;
+        r.Release(a);
+        r.Release(f);
+    }
+    // A failed create: Base for that pass and for every one after it until the player tries again
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        g_engineCreateFails = true;
+        g_error = "no memory. Nothing was shown.";
+        void* f = CreateOn(r, 1, dev);
+        CHECK(!r.Owns(f) && g_engineCreates == 1 && g_fwdCreates == 1);
+        CHECK(r.FailedEarlier() && r.FailureReason() == g_error);
+        g_engineCreateFails = false;
+        void* g = CreateOn(r, 1, dev);
+        CHECK(!r.Owns(g) && g_engineCreates == 1); // not tried again
+        r.Retry();
+        r.SetState(true, true, L"C:\\pack\\nvfp4"); // the page's try again
+        void* h = CreateOn(r, 1, dev);
+        CHECK(r.Owns(h) && g_engineCreates == 2 && !r.FailedEarlier());
+        r.Release(h);
+        r.Release(f);
+        r.Release(g);
+    }
+    // Configure failing counts as a failed create
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        g_configureFails = true;
+        void* f = CreateOn(r, 1, dev);
+        CHECK(!r.Owns(f) && g_engineCreates == 0 && r.FailedEarlier());
+        r.Release(f);
+    }
+    // Reuse cadence, VitEvery = 2: save (slot 0), reuse (slot 1), save (slot 2)...
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* f = CreateOn(r, 1, dev);
+        for (long long slot = 0; slot < 6; ++slot)
+        {
+            r.SetHints({ 2, slot, false });
+            CHECK(Eval(r, f) == 1);
+        }
+        // 2 = save, 1 = reuse
+        CHECK((g_modes == std::vector<int> { 2, 1, 2, 1, 2, 1 }));
+        CHECK(g_reuseMode == 0); // nothing leaks into the next call
+        const auto c = r.GetCounters();
+        CHECK(c.saves == 3 && c.reuses == 3 && c.plain == 0);
+        r.Release(f);
+    }
+    // VitEvery = 1: never saves, never reuses, no watcher work at all
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* f = CreateOn(r, 1, dev);
+        for (long long slot = 0; slot < 4; ++slot)
+        {
+            r.SetHints({ 1, slot, false });
+            Eval(r, f);
+        }
+        CHECK((g_modes == std::vector<int> { 0, 0, 0, 0 }));
+        CHECK(!g_watched && r.GetCounters().saves == 0);
+        r.Release(f);
+    }
+    // A saved result whose list was discarded is not reused: the next evaluation computes and saves again
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* f = CreateOn(r, 1, dev);
+        r.SetHints({ 2, 0, false });
+        Eval(r, f); // save
+        auto first = g_watched;
+        CHECK(first && first->load() == (int) SaveState::Pending);
+        first->store((int) SaveState::Discarded); // the list was reset without being executed
+        r.SetHints({ 2, 1, false });
+        Eval(r, f); // would be a reuse; must save instead
+        CHECK((g_modes == std::vector<int> { 2, 2 }));
+        // and when the list did execute, the next one reuses
+        g_watched->store((int) SaveState::Done);
+        r.SetHints({ 2, 3, false });
+        Eval(r, f);
+        CHECK(g_modes.back() == 1);
+        r.Release(f);
+    }
+    // No watcher (the list hooks are off): saved results are never reused
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        g_watcherWorks = false;
+        void* f = CreateOn(r, 1, dev);
+        for (long long slot = 0; slot < 4; ++slot)
+        {
+            r.SetHints({ 2, slot, false });
+            Eval(r, f);
+        }
+        CHECK((g_modes == std::vector<int> { 2, 2, 2, 2 }));
+        r.Release(f);
+    }
+    // A forced full frame (Reuse detail, edit cache) and a reset frame
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* f = CreateOn(r, 1, dev);
+        r.SetHints({ 2, 0, false });
+        Eval(r, f); // save
+        r.SetHints({ 2, 1, true });
+        Eval(r, f); // forced: compute, keep nothing
+        r.SetHints({ 2, 3, false });
+        Eval(r, f, 1); // reset: save
+        CHECK((g_modes == std::vector<int> { 2, 0, 2 }));
+        r.Release(f);
+    }
+    // A failed evaluation forgets the saved result
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* f = CreateOn(r, 1, dev);
+        r.SetHints({ 2, 0, false });
+        Eval(r, f);
+        g_engineEvalFails = true;
+        g_error = "device lost";
+        r.SetHints({ 2, 1, false });
+        CHECK(Eval(r, f) == 0 && r.LastError() == "device lost");
+        g_engineEvalFails = false;
+        r.SetHints({ 2, 3, false });
+        Eval(r, f);
+        CHECK(g_modes.back() == 2); // saves again instead of reusing what was lost
+        r.ClearLastEngineCall();
+        CHECK(r.LastError().empty());
+        r.Release(f);
+    }
+    // A Base call after an engine failure shows its own text, not the engine's old one (and the failure reason stays)
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* f = CreateOn(r, 1, dev);
+        void* base = CreateOn(r, 2, dev); // Preset B: the forwarder
+        g_engineEvalFails = true;
+        g_error = "engine words";
+        CHECK(Eval(r, f) == 0 && r.LastError() == "engine words");
+        g_engineEvalFails = false;
+        CHECK(Eval(r, base) == 1);
+        CHECK(r.LastError().empty()); // the forwarder reports nothing here: no stale engine text
+        CHECK(r.FailureReason() == "engine words");
+        r.Release(f);
+        r.Release(base);
+    }
+    // An engine evaluation that fails is said once (TakeEvalFailure), the engine stops being used (WouldRun false) and the
+    // next create goes to the forwarder; the session is not marked failed
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        void* f = CreateOn(r, 1, dev);
+        CHECK(r.WouldRun() && !r.TakeEvalFailure());
+        r.ClearEvalFailure();
+        g_engineEvalFails = true;
+        g_error = "device lost";
+        CHECK(Eval(r, f) == 0);
+        CHECK(r.TakeEvalFailure() && !r.TakeEvalFailure());
+        CHECK(!r.WouldRun());
+        g_engineEvalFails = false;
+        r.Release(f);
+        const int engineBefore = g_engineCreates;
+        void* g = CreateOn(r, 1, dev);
+        CHECK(g_engineCreates == engineBefore && !r.Owns(g)); // the DLL's own kernels now
+        r.Release(g);
+    }
+    // The hook before an engine create runs only for a create the engine takes, and the device is already counted
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        static int hooks = 0;
+        hooks = 0;
+        r.SetBeforeEngine(+[]() { ++hooks; });
+        void* base = CreateOn(r, 2, dev); // Preset B: the forwarder
+        CHECK(hooks == 0);
+        void* f = CreateOn(r, 1, dev);
+        CHECK(hooks == 1 && r.Owns(f));
+        r.Release(f);
+        r.Release(base);
+        // retired buffers are handed over once
+        CHECK(r.TakeRetired().empty());
+    }
+    // Ten set switches: engine -> Base -> engine ..., every feature released by the backend that made it
+    {
+        Reset();
+        Router r;
+        Setup(r);
+        for (int i = 0; i < 10; ++i)
+        {
+            const bool engine = (i % 2) == 0;
+            r.SetState(engine, engine, L"C:\\pack\\nvfp4");
+            void* f = CreateOn(r, 1, dev);
+            CHECK(r.Owns(f) == engine);
+            r.SetHints({ 2, 0, false });
+            Eval(r, f);
+            r.Release(f);
+        }
+        CHECK(g_engineCreates == 5 && g_fwdCreates == 5 && g_engineReleases == 5 && g_fwdReleases == 5);
+        CHECK(r.EngineFeatures() == 0 && g_addRefs == 1);
+    }
+
+    printf(failures ? "nr_engine_router_smoke: %d FAILED\n" : "nr_engine_router_smoke: OK\n", failures);
+    return failures ? 1 : 0;
+}

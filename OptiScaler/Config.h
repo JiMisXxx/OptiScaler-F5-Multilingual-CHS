@@ -404,6 +404,8 @@ class Config
     // or Default (small model). The old single [DlssNr] WeightsSet is migrated when the file has neither new key.
     CustomOptional<std::string> DlssNrWeightsSetA { std::string() };
     CustomOptional<std::string> DlssNrWeightsSetB { std::string() };
+    // Live kernel set: a folder in OptiScaler\nr_kernels, empty or auto = Base (the model DLL's own).
+    CustomOptional<std::string> DlssNrKernelSet { std::string() };
     CustomOptional<float> DlssNrIntensity { 1.0f };
     // 0 default (standard), 1 natural, 2 cinematic -- the model's own processing profiles.
     CustomOptional<uint32_t> DlssNrStyle { 0 };

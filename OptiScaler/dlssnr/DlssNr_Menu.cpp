@@ -14,6 +14,10 @@
 #include <shaders/dlssnr/DlssNr_SkinMask.h>
 #include <shaders/dlssnr/DlssNr_RegionLook.h>
 #include <shaders/dlssnr/DlssNr_SkinScatter.h>
+#include <chrono>
+#include "DlssNr_KernelSet.h"
+#include "DlssNr_KernelRegs.h"
+#include "DlssNr_Engine.h"
 #include "DlssNr_Weights.h"
 #include "PassProfiles.h"
 #include "DlssNrNative.h"
@@ -701,7 +705,9 @@ static const char* ModelWeightsCardWarning(Config* config)
     // Selection reaches the model on the D3D12 path (native D3D12, or a D3D11/Vulkan bridge to it) and on native
     // Vulkan; a D3D11 game not bridged to D3D12 does not reach it.
     const auto& state = State::Instance();
-    const bool reachesModel = DlssNr::IsRunningVk() || state.swapchainApi != API::DX11 ||
+    // (what the forwarder reported wins: a build that ran through it has reached the model)
+    const bool reachesModel = DlssNr::IsRunningVk() || DlssNr::KernelSet::Current().featureBuilt ||
+                              state.swapchainApi != API::DX11 ||
                               state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12;
     const bool anySet =
         !config->DlssNrWeightsSetA.value_or_default().empty() || !config->DlssNrWeightsSetB.value_or_default().empty();
@@ -718,7 +724,9 @@ static const char* ModelWeightsCardWarning(Config* config)
 }
 
 // cardHelp: the card's one HelpMarker, drawn on the first combo's line
-static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp)
+// kernelSetLine: the Kernels page says in one line of its own what became of this model's set under the active kernel
+// set, so the outcome line below stays out
+static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp, bool kernelSetLine = false)
 {
     static std::vector<DlssNr::WeightsRules::Set> sets;
     auto& option = modelA ? config->DlssNrWeightsSetA : config->DlssNrWeightsSetB;
@@ -800,11 +808,487 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp)
     if (DlssNr::Weights::NeedsNewerForwarderFor(modelA ? found.aBin : found.bBin, modelA ? found.a : found.b))
         warn("Not in use: this set needs the forwarder from this release (nvngx.dll_dlssnr.dll). The DLL's own weights "
              "run.");
-    else if (const auto outcome = DlssNr::Weights::Outcome(modelA, current); DlssNr::WeightsOutcome::NotInUse(outcome))
+    else if (const auto outcome = DlssNr::Weights::Outcome(modelA, current);
+             !kernelSetLine && DlssNr::WeightsOutcome::NotInUse(outcome))
         warn(DlssNr::WeightsOutcome::MenuLine(outcome));
 }
 
-// The card above the passes: the weights are shared by every pass, so they are not part of Pass 1
+// [DlssNr] KernelSet: the folders in OptiScaler\nr_kernels that hold a set.txt, scanned again at most every two seconds
+// (the navigation asks every frame whether the Kernels page shows).
+static std::chrono::steady_clock::time_point g_folderScannedAt {}; // reset: scan at once (a set was just written)
+static std::vector<std::string> KernelSetFolders()
+{
+    static std::vector<std::string> names;
+    auto& scannedAt = g_folderScannedAt;
+    const auto now = std::chrono::steady_clock::now();
+    if (scannedAt != std::chrono::steady_clock::time_point {} && now - scannedAt < std::chrono::seconds(2))
+        return names;
+    scannedAt = now;
+    std::vector<DlssNr::KernelSetRules::Folder> found;
+    std::error_code ec;
+    // No throwing iteration: a folder that vanishes or cannot be read mid-scan ends the scan
+    std::filesystem::directory_iterator it(DlssNr::KernelSet::Root(), ec);
+    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+    {
+        std::error_code ec2;
+        if (!it->is_directory(ec2))
+            continue;
+        found.push_back({ wstring_to_string(it->path().filename().wstring()),
+                          std::filesystem::is_regular_file(it->path() / L"set.txt", ec2) });
+    }
+    names = DlssNr::KernelSetRules::List(found);
+    return names;
+}
+
+bool DlssNr::KernelsPageVisible(::Config* config)
+{
+    const std::string configured = config->DlssNrKernelSet.value_or_default();
+    const size_t listed = KernelSetFolders().size();
+    // No sets and none chosen: nothing to show, and the forwarder is not looked at
+    if (listed == 0 && DlssNr::KernelSetRules::IsBase(configured))
+        return false;
+    return DlssNr::KernelSetRules::PageVisible(DlssNr::KernelSet::ProbeForwarder(), listed, configured);
+}
+
+// The adapter's name without the vendor's words, as the status line has it ("RTX 3070")
+static std::string ShortGpuName()
+{
+    std::string name = IdentifyGpu::getPrimaryGpu().name;
+    for (const char* prefix : { "NVIDIA GeForce ", "NVIDIA " })
+        if (name.rfind(prefix, 0) == 0)
+        {
+            name.erase(0, strlen(prefix));
+            break;
+        }
+    return name;
+}
+
+// The Parts card of the Kernels page (register controls): one row per part of the network with what its
+// kernels use. Editing a part writes "My <set>" (a text file next to the shipped sets) and selects it; the shipped set
+// never changes. Greyed out while Neural Rendering is on, hidden on Base. The rules and files are in
+// DlssNr_KernelRegs.h. Not here: a Time column (it needs the kernel profile on).
+static std::string g_partsWriteNote; // why the last edit could not be saved (shown until the next edit)
+
+static void KernelPartsCard(Config* config, float menuResScale)
+{
+    using namespace DlssNr::KernelRegs;
+    const std::string configured = config->DlssNrKernelSet.value_or_default();
+    const std::string chosen = DlssNr::KernelSetRules::Effective(configured);
+    if (chosen.empty())
+        return; // Base: nothing to list
+    // An engine set (its own plugin) has no kernels of ours to edit
+    if (DlssNr::Engine::ReadManifest(DlssNr::KernelSet::Root(), chosen).valid)
+        return;
+
+    // The table is read from files, so it is kept for a moment and read again at once after an edit
+    static Table table;
+    static std::string builtFor;
+    static unsigned builtEpoch = ~0u;
+    static int builtSm = -1;
+
+    static std::chrono::steady_clock::time_point builtAt {};
+    const int sm = CurrentSm();
+    const auto now = std::chrono::steady_clock::now();
+    const unsigned epoch = Epoch();
+    if (builtFor != chosen || builtSm != sm || builtEpoch != epoch || now - builtAt > std::chrono::seconds(2))
+    {
+        table = BuildTable(chosen, sm);
+        builtFor = chosen;
+        builtSm = sm;
+        builtEpoch = epoch;
+        builtAt = now;
+    }
+
+    NrCard card("Parts##card", menuResScale);
+    if (!card.IsOpen())
+        return;
+    const ImVec4 amber(1.0f, 0.8f, 0.0f, 1.0f);
+    const bool nrOn = config->DlssNrEnabled.value_or_default();
+    if (!table.valid)
+    {
+        ImGui::TextWrapped("%s", table.note.empty() ? "This set has no list of parts." : table.note.c_str());
+        return;
+    }
+
+    ImGui::TextWrapped("What each part of the network runs. Registers are the only setting here.");
+    HelpMarker(
+        "Registers: fast memory each thread may use. Used and Spills are what the compiler really did; Blocks is "
+        "how many fit one core of this GPU at once.");
+    if (ImGui::TreeNodeEx("How to use, and is it safe?", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        ImGui::TextWrapped("1. Turn Neural Rendering off.");
+        ImGui::TextWrapped(
+            "2. Pick a Registers preset, or type a number in a row and press Enter (64 to 255). It is saved "
+            "as \"My <set>\"; the shipped set never changes.");
+        ImGui::TextWrapped("3. Turn Neural Rendering on and wait for \"Edited kernels are running\". Used, Spills and "
+                           "Blocks then show the new result.");
+        ImGui::TextWrapped(
+            "4. Compare the GPU time in the same scene. Lower fits more blocks at once but can add spills, "
+            "which are slow. Higher is the reverse. Reset puts a part back.");
+        ImGui::TextWrapped(
+            "No danger to the GPU: clocks, voltage, power limits and fans are not touched. No file is changed; the "
+            "model DLL is patched in memory, so do not use this in online games with anti-cheat. A bad value "
+            "normally only runs slower, and a part rebuilt from close (not exact) source can change the picture a "
+            "little. "
+            "\"Kept the old value\" means that row could not be used (it did not compile or fit) and the "
+            "previous kernels still run.");
+        ImGui::TextWrapped(
+            "Worst case is a game crash or driver reset, so save your game first. If that happens right "
+            "after edited kernels start twice in a row, the next start runs Base. If it happens later, choose "
+            "Base yourself.");
+        ImGui::TreePop();
+    }
+
+    int edited = -1, newValue = 0;
+    int presetChosen = -1; // 0 = this GPU's own, else the architecture whose limits are asked for
+    ImGui::BeginDisabled(nrOn);
+    {
+        // The limits of another GPU generation on this GPU: every kernel gets the limit the same kernel has there (a
+        // part that is mixed there stays mixed). The code compiled is this GPU's own; only the limits change.
+        std::string own = "This GPU's own";
+        const char* shownName = table.choice == 0 ? own.c_str() : table.choice == -1 ? "Custom" : nullptr;
+        std::string asName;
+        if (!shownName)
+        {
+            asName = std::string("As ") + ArchLabel(table.choice);
+            shownName = asName.c_str();
+        }
+        if (ImGui::BeginCombo("Registers", shownName))
+        {
+            if (ImGui::Selectable(own.c_str(), table.choice == 0))
+                presetChosen = 0;
+            for (const int other : { 86, 75, 120 })
+            {
+                if (other == sm || !table.valid)
+                    continue;
+                const std::string name = std::string("As ") + ArchLabel(other);
+                if (ImGui::Selectable(name.c_str(), table.choice == other))
+                    presetChosen = other;
+            }
+            if (table.choice == -1)
+                ImGui::Selectable("Custom", true); // shown only while the parts differ from all of those
+            ImGui::EndCombo();
+        }
+        HelpMarker("As RTX 30 / RTX 20 / RTX 50: every kernel of every editable part gets the register limit the same "
+                   "kernel has on that GPU generation, so a part that is mixed there stays mixed. The code is still "
+                   "this GPU's own. Writes \"My <set>\". Typing a number in a row changes that part only.");
+    }
+    if (ImGui::BeginTable("##kernelparts", 6, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
+    {
+        ImGui::TableSetupColumn("Part", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        ImGui::TableSetupColumn("Format", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableSetupColumn("Registers", ImGuiTableColumnFlags_WidthStretch, 3.6f);
+        ImGui::TableSetupColumn("Used", ImGuiTableColumnFlags_WidthStretch, 0.7f);
+        ImGui::TableSetupColumn("Spills", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+        ImGui::TableSetupColumn("Blocks", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableHeadersRow();
+        for (int i = 0; i < (int) table.rows.size(); i++)
+        {
+            const Row& r = table.rows[(size_t) i];
+            ImGui::PushID(i);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.label);
+            if (r.closeSource && ImGui::IsItemHovered())
+                ImGui::SetTooltip("Rebuilt from close source: the picture can differ slightly from the shipped set.");
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.format.empty() ? "-" : r.format.c_str());
+            ImGui::TableNextColumn();
+            if (!r.editable)
+            {
+                // No source for this part's kernels: its value is shown as text, nothing to edit
+                ImGui::TextDisabled("%s", r.own.c_str());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("No source for this part's kernels in this set: it cannot be edited.");
+            }
+            else
+            {
+                // Typed (Enter) or stepped by 8; snapped to a value the compiler step takes (64 to 248 by 8, or 255)
+                int value = r.shownRegs;
+                ImGui::SetNextItemWidth(ImGui::GetFrameHeight() * 2.0f + ImGui::CalcTextSize("000000").x);
+                if (ImGui::InputInt("##regs", &value, 8, 8, ImGuiInputTextFlags_EnterReturnsTrue))
+                {
+                    const int limited = std::clamp(value, 64, 255);
+                    const int snapped = limited >= 252 ? 255 : (limited + 4) / 8 * 8;
+                    // A row of mixed values shows its highest: typing that one makes them all the same, so it is an
+                    // edit
+                    const bool same = r.regs ? snapped == r.regs : snapped == r.shownRegs && !r.mixed;
+                    if (!same)
+                    {
+                        edited = i;
+                        newValue = snapped;
+                    }
+                }
+                if (!r.regs)
+                {
+                    ImGui::SameLine();
+                    // with a source the text already says "(as RTX 30)": the number is the range asked for
+                    ImGui::TextDisabled("%s", r.src ? r.own.c_str() : r.mixed ? "own, mixed" : "own");
+                }
+                if (r.regs || r.src)
+                {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Reset"))
+                    {
+                        edited = i;
+                        newValue = 0;
+                    }
+                }
+            }
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.used.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.spills.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.blocks.c_str());
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+
+    // The preset that is already shown writes nothing (no "My <set>" folder for a click that changes no kernel)
+    if (presetChosen == table.choice)
+        presetChosen = -1;
+    if (edited >= 0 || presetChosen >= 0)
+    {
+        int regs[ksetregs::kParts] = {}, src[ksetregs::kParts] = {};
+        StartingRegs(table, regs, src);
+        if (presetChosen >= 0)
+        {
+            // Every editable part; one that cannot be edited keeps this GPU's value
+            for (int i = 0; i < (int) table.rows.size(); i++)
+                if (table.rows[(size_t) i].editable)
+                {
+                    regs[i] = 0;
+                    src[i] = presetChosen;
+                }
+        }
+        else
+        {
+            regs[edited] = newValue;
+            src[edited] = 0;
+        }
+        std::string why;
+        const std::string name = WriteCustom(table.parent, regs, src, &why);
+        if (!name.empty())
+            config->DlssNrKernelSet = name;
+        builtAt = {};           // read the files again at once
+        g_folderScannedAt = {}; // and list the folders again: the first edit made a "My <set>" folder
+        g_partsWriteNote = why;
+    }
+
+    if (nrOn)
+        ImGui::TextDisabled("Turn off Neural Rendering to change the kernel set.");
+    std::string text;
+    const int code = Status(text);
+    if (code == 1 || code == 3)
+        ImGui::TextColored(amber, "%s", text.c_str());
+    // "Kept the old value" after a refused compile is remembered on disk: Try again forgets it
+    if (code == 3 && !nrOn && ImGui::SmallButton("Try again"))
+    {
+        DlssNr::KernelRegs::TryAgain(chosen);
+        DlssNr::KernelSet::NoteSwitch();
+        DlssNr::KernelSet::Retry(); // also clears the compile failures kept on disk
+        DlssNr::RetryAfterFailure();
+    }
+    else if (code == 2)
+        ImGui::TextColored(ImVec4(0.35f, 0.88f, 0.38f, 1.0f), "Edited kernels are running.");
+    // A set held back after a dead session is said, with Try again, in the Kernel set card above
+    if (!g_partsWriteNote.empty())
+        ImGui::TextColored(ImVec4(0.92f, 0.30f, 0.25f, 1.0f), "%s", g_partsWriteNote.c_str());
+    if (!table.note.empty())
+        ImGui::TextColored(amber, "%s", table.note.c_str());
+    if (!table.keepNote.empty())
+        ImGui::TextDisabled("%s", table.keepNote.c_str());
+    if (!table.sameNote.empty())
+        ImGui::TextDisabled("%s", table.sameNote.c_str());
+}
+
+// The Kernels page: the kernel set, and what the forwarder did with it. The set can only be changed while Neural
+// Rendering is off (it is latched at the player's switch). The Parts card below lists the network's parts.
+static void RenderKernelsPage(Config* config, float menuResScale)
+{
+    if (NrCard card("Kernel set##card", menuResScale); card.IsOpen())
+    {
+        const std::string configured = config->DlssNrKernelSet.value_or_default();
+        const std::string chosen = DlssNr::KernelSetRules::Effective(configured);
+        const bool nrOn = config->DlssNrEnabled.value_or_default();
+        static const std::string base = "Base (the DLL's own)";
+        const auto sets = KernelSetFolders();
+        const std::string listed = DlssNr::KernelSetRules::Listed(sets, chosen);
+        std::string shown = chosen.empty() ? base : chosen;
+        if (!chosen.empty() && listed.empty())
+            shown += " (folder not found)";
+
+        // Locked on the player's switch, not on whether a model exists right now: with it off, going back to Base is
+        // always possible
+        ImGui::BeginDisabled(DlssNr::KernelSetRules::Locked(nrOn));
+        if (ImGui::BeginCombo("Kernel set", shown.c_str()))
+        {
+            if (ImGui::Selectable(base.c_str(), chosen.empty()))
+                config->DlssNrKernelSet = std::string();
+            for (const auto& name : sets)
+                if (ImGui::Selectable(name.c_str(), !listed.empty() && name == listed))
+                {
+                    if (name == listed)
+                        DlssNr::KernelSet::Retry(); // the same set chosen again reads a refused one afresh
+                    config->DlssNrKernelSet = name;
+                }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        HelpMarker(
+            "Which kernels and weights Neural Rendering runs. Base: the DLL's own. A kernel set is a folder in "
+            "OptiScaler\\nr_kernels, run in memory on the model DLL (nvngx_dlssnr.dll); the file on disk is never "
+            "changed. It can only be changed while Neural Rendering is off and is used when it is turned on "
+            "(a short hitch); every pass uses the same set. The model DLL is patched in memory, so do not use a kernel "
+            "set in online games with anti-cheat.");
+        if (nrOn)
+            ImGui::TextDisabled("Turn off Neural Rendering to change the kernel set.");
+
+        const auto& state = State::Instance();
+        const auto snap = DlssNr::KernelSet::Current();
+        // What the forwarder reported wins; the graphics API only answers before anything was built (and on native
+        // Vulkan, which never reaches the forwarder's model)
+        const bool reachesModel =
+            !DlssNr::IsRunningVk() && (snap.featureBuilt || state.swapchainApi != API::DX11 ||
+                                       state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12);
+        DlssNr::KernelSetRules::StatusInput in;
+        in.configured = configured;
+        in.latched = DlssNr::KernelSet::Latched(configured);
+        in.nrOn = nrOn;
+        in.forwarderOld = !DlssNr::KernelSet::CurrentExports().Available();
+        in.reachesModel = reachesModel;
+        in.state = snap.state;
+        in.reason = snap.reason;
+        in.sm = snap.sm;
+        in.gpu = ShortGpuName();
+        in.builtWith = snap.builtWith;
+        in.featureBuilt = snap.featureBuilt;
+        in.createFailed = snap.createFailed;
+        in.heldBack = DlssNr::KernelRegs::HeldBack(configured);
+
+        // An engine set (its own plugin, not the forwarder's kernel sets): what it reports, and which passes it serves
+        const auto manifest = DlssNr::Engine::ReadManifest(DlssNr::KernelSet::Root(), chosen);
+        const bool engineChosen = manifest.valid || DlssNr::Engine::EngineSetLatched();
+        const unsigned passCount =
+            config->DlssNrUseProxy.value_or_default() ? 1u : std::max(1u, config->DlssNrPasses.value_or_default());
+        std::vector<unsigned> passPresets;
+        for (unsigned pass = 0; pass < std::min(passCount, 3u); ++pass)
+            passPresets.push_back(DlssNr::Profiles::PassPreset(*config, pass));
+        in.engineSet = DlssNr::Engine::EngineSetLatched();
+        if (in.engineSet)
+        {
+            in.engine = DlssNr::Engine::Input();
+            in.engine.gpuName = in.gpu;
+            in.engine.featureBuilt = snap.featureBuilt;
+            in.engine.anyPassOnEngine = std::find(passPresets.begin(), passPresets.end(), 1u) != passPresets.end();
+        }
+        const auto status = DlssNr::KernelSetRules::StatusFor(in);
+        using Severity = DlssNr::KernelSetRules::Severity;
+        const ImVec4 colour = status.severity == Severity::Good      ? ImVec4(0.35f, 0.88f, 0.38f, 1.0f)
+                              : status.severity == Severity::Warning ? ImVec4(1.0f, 0.8f, 0.0f, 1.0f)
+                              : status.severity == Severity::Error   ? ImVec4(0.92f, 0.30f, 0.25f, 1.0f)
+                                                                     : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+        const auto line = [](const ImVec4& textColour, const std::string& text)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, textColour);
+            ImGui::TextWrapped("%s", text.c_str());
+            ImGui::PopStyleColor();
+        };
+        const ImVec4 amber(1.0f, 0.8f, 0.0f, 1.0f);
+        line(colour, status.text);
+        if (status.retry)
+        {
+            if (ImGui::SmallButton("Try again"))
+            {
+                DlssNr::KernelRegs::TryAgain(chosen); // a set held back after a dead session may run again
+                DlssNr::KernelSet::NoteSwitch();      // and the next look latches it
+                DlssNr::KernelSet::Retry();           // read from disk again at the next build
+                DlssNr::Engine::Retry();              // an engine set: check its files and plugin again
+                DlssNr::RetryAfterFailure();
+            }
+        }
+        if (!status.note.empty())
+            line(amber, status.note);
+
+        if (engineChosen)
+        {
+            // Only Preset A runs on the engine; every other pass keeps the DLL's own kernels, said per pass
+            for (const auto& text : DlssNr::EngineRules::PassLines(passPresets))
+                line(amber, text);
+            ImGui::TextDisabled("Preset A runs this set; Preset B and Default run the DLL's own kernels.");
+
+            // The weights this set offers (names from its manifest), kept in the same Preset A weights setting
+            auto& option = config->DlssNrWeightsSetA;
+            const std::string current = option.value_or_default();
+            const std::string listedName =
+                manifest.valid ? DlssNr::EngineRules::WeightsListed(manifest, current) : std::string();
+            const std::string shownWeights = current.empty()      ? std::string("Original (the set's own)")
+                                             : listedName.empty() ? current + " (not offered by this set)"
+                                                                  : listedName;
+            if (ImGui::BeginCombo("Preset A weights", shownWeights.c_str()))
+            {
+                if (ImGui::Selectable("Original (the set's own)", current.empty()))
+                    option = std::string();
+                for (const auto& w : manifest.weights)
+                    if (ImGui::Selectable(w.first.c_str(), w.first == listedName))
+                        option = w.first;
+                ImGui::EndCombo();
+            }
+            HelpMarker("This set offers its own weights; a name it does not list runs the set's original weights.");
+            line(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
+                 "Reuse bottleneck: follows Performance > Reuse (every 2nd frame at most), with this set too.");
+            // 2xPass / 3xPass hold two / three passes in one: more passes on top repeat the work
+            if ((DlssNr::KernelSetRules::EqualsNoCase(current, "2xPass") ||
+                 DlssNr::KernelSetRules::EqualsNoCase(current, "3xPass")) &&
+                passCount > 1)
+                line(amber, current + " already runs several passes in one: set Passes to 1.");
+        }
+
+        // The model weights, shared by every pass. A weights set works on a kernel set when it holds a file for
+        // that kernel set's layout; the note comes from what the forwarder really served, not from the folder.
+        for (const bool modelA : { true, false })
+        {
+            if (engineChosen && modelA)
+                continue; // the combo above lists this set's own names
+            const auto& chosenOption = modelA ? config->DlssNrWeightsSetA : config->DlssNrWeightsSetB;
+            const bool setOwnWeights = !chosenOption.value_or_default().empty() && status.severity == Severity::Good &&
+                                       !snap.builtWith.empty() && snap.weights[modelA ? 0 : 1] == 3;
+            ModelWeightsCombo(
+                config, modelA,
+                modelA ? "A weights set is a folder in OptiScaler\\nr_weights. Every pass on that preset uses it: "
+                         "Preset A is the main model, Preset B and Default the small model. Stock: the "
+                         "weights of the DLL or the kernel set. A set needs a file for the layout in use "
+                         "(the 8-digit number in the file name); without one the stock weights run. Can "
+                         "be changed while Neural Rendering is on (a short hitch)."
+                       : nullptr,
+                setOwnWeights);
+            if (setOwnWeights)
+            {
+                // One line: the kernel set and why its own weights run (the outcome's short words when there are some)
+                const auto outcome = DlssNr::Weights::Outcome(modelA, chosenOption.value_or_default());
+                const std::string why = DlssNr::WeightsOutcome::NotInUse(outcome)
+                                            ? std::string(DlssNr::WeightsOutcome::ShortText(outcome))
+                                            : std::string("no file for this kernel set");
+                line(amber, std::string(modelA ? "Model A" : "Model B") + " weights set not used with " +
+                                snap.builtWith + " (" + why + "): its own weights run");
+            }
+        }
+        if (const char* warning = ModelWeightsCardWarning(config); warning != nullptr)
+            line(amber, warning);
+        // The set is in force only for the instant OptiScaler builds its own feature; nothing of ours sees a game that
+        // builds its own Neural Rendering from the same DLL on another thread, so the page says so instead of guarding
+        // it.
+        line(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
+             "Test feature: a game that builds its own Neural Rendering at that same instant is not guarded.");
+    }
+    KernelPartsCard(config, menuResScale);
+}
+
+// The card above the passes (shown when the Kernels page is not: it carries the weights then): the weights are shared
+// by every pass, so they are not part of Pass 1
 static void ModelWeightsCard(Config* config, float menuResScale)
 {
     if (NrCard card("Model weights (all passes)", menuResScale); card.IsOpen())
@@ -817,7 +1301,6 @@ static void ModelWeightsCard(Config* config, float menuResScale)
             "weights run and OptiScaler.log says why. Changing a set rebuilds Neural Rendering (a short hitch). "
             "DirectX 12 and Vulkan (native or bridged); DirectX 11 only when bridged to DirectX 12.");
         ModelWeightsCombo(config, false, nullptr);
-
         if (const char* line = ModelWeightsCardWarning(config); line != nullptr)
         {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.0f, 1.0f));
@@ -831,6 +1314,8 @@ static void ApplyPassPreset(Config* config, unsigned int passes)
 {
     const PassPresetUndo before = PassPresetUndo::Read(config);
 
+    if (!config->DlssNrEnabled.value_or_default())
+        DlssNr::NoteNrSwitch(); // the kernel set is latched at the switch
     config->DlssNrEnabled = true;
     config->DlssNrPrecision = 0u; // NVIDIA (FP8)
     config->DlssNrApplyModel = true;
@@ -1528,7 +2013,10 @@ static void RenderEnableToggle(Config* config)
 {
     bool enabled = config->DlssNrEnabled.value_or_default();
     if (ImGui::Checkbox("Enable Neural Rendering", &enabled))
+    {
         config->DlssNrEnabled = enabled;
+        DlssNr::NoteNrSwitch(); // the kernel set is latched at the switch
+    }
 
     HelpMarker("Turns DLSS Neural Rendering on. Needs nvngx_dlssnr.dll and the included nvngx.dll_dlssnr.dll.");
 
@@ -3836,13 +4324,18 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         // (used by some modified DLSS-NR DLLs). Only the one for the kernels actually running is used.
         // Once a frame has shown which set runs, only its checkbox is drawn (the other stays in the ini).
         const char* kernelSet = DlssNrNative::VitKernelSet();
-        const bool kernelsSeen = DlssNrNative::VitKernelsSeen();
-        const bool plainKernels = DlssNrNative::VitPlainKernels();
+        // An NVFP4 engine pass reuses the bottleneck through its own plugin, on the same [DlssNr] VitEvery setting
+        const bool engineRuns = DlssNr::Engine::EngineRunning();
+        const bool kernelsSeen = engineRuns || DlssNrNative::VitKernelsSeen();
+        const bool plainKernels = !engineRuns && DlssNrNative::VitPlainKernels();
         bool vitReuse = config->DlssNrVitEvery.value_or_default() > 1;
         bool vitReusePlain = config->DlssNrVitEveryPlain.value_or_default() > 1;
         if (!kernelsSeen || !plainKernels)
         {
-            if (ImGui::Checkbox(kernelsSeen ? "Reuse bottleneck" : "Reuse bottleneck: FP8 kernels", &vitReuse))
+            if (ImGui::Checkbox(engineRuns    ? "Reuse bottleneck##engine"
+                                : kernelsSeen ? "Reuse bottleneck"
+                                              : "Reuse bottleneck: FP8 kernels",
+                                &vitReuse))
                 config->DlssNrVitEvery = vitReuse ? 2u : 1u;
             HelpMarker("Reuses the model's slowest-changing stage every other frame. Saves about a tenth of NR's GPU "
                        "time; fast motion can look slightly softer. On by default.");
@@ -3855,7 +4348,7 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
             HelpMarker("Reuses the model's slowest-changing stage every other frame, for the plain FP16 kernels (used "
                        "by some modified DLSS-NR DLLs). On by default.");
         }
-        ImGui::TextDisabled("Kernel set in use: %s", kernelSet);
+        ImGui::TextDisabled("Kernel set in use: %s", engineRuns ? "NVFP4 engine (Preset A)" : kernelSet);
         if (precisionChoice > 0 && DlssNr::IsRunningVk())
         {
             // The hybrid rewrites the model's kernels through NvAPI's D3D12 entry points; on Vulkan the model runs
@@ -3885,6 +4378,13 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         }
         if (detailReuseRunning)
             ImGui::TextDisabled("Bottleneck reuse: off while Reuse detail between frames runs");
+        else if (engineRuns)
+        {
+            const auto counters = DlssNr::Engine::Route().GetCounters();
+            ImGui::TextDisabled("Bottleneck reuse (NVFP4): %s, %u reused, %u computed",
+                                vitReuse ? "every other frame" : "off", counters.reuses,
+                                counters.saves + counters.plain);
+        }
         else if (DlssNrNative::VitPlainKernels() ? vitReusePlain : vitReuse)
             ImGui::TextUnformatted(("Bottleneck reuse: " + DlssNrNative::VitStatus()).c_str());
 
@@ -5476,7 +5976,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
                    "the game.");
     }
 
-    ModelWeightsCard(config, menuResScale);
+    if (DlssNr::KernelSetRules::WeightsCardOnPassesPage(DlssNr::KernelsPageVisible(config)))
+        ModelWeightsCard(config, menuResScale);
 
     // Pass 2 and Pass 3 only while they run, as the passes after them; their settings are kept while hidden.
     const unsigned int runningPasses = std::clamp(config->DlssNrPasses.value_or_default(), 1u, passLimit);
@@ -5594,7 +6095,11 @@ static void RenderPassesPage(Config* config, float menuResScale)
         const bool inUse = !vulkanApi && seen && why == DlssNrSkinMask::Why::None;
         // The reason a model mask is not in use is said once: as the warning when the model's mask was asked for,
         // else as the plain "Mask in use" line
-        if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
+        const bool engineOn = DlssNr::Engine::Route().WouldRun();
+        if (engineOn)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                               "Model mask unavailable: the NVFP4 engine set runs Preset A (colour test is used)");
+        else if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
                                vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
         else if (vulkanApi)
@@ -5633,9 +6138,12 @@ static void RenderPassesPage(Config* config, float menuResScale)
     if (NrCard card("Tone and structure per region", menuResScale, false); card.IsOpen())
     {
         const bool tapOn = ModelTap::Enabled();
-        const bool unavailable = vulkanApi || !tapOn;
+        const bool engineOn = DlssNr::Engine::Route().WouldRun();
+        const bool unavailable = vulkanApi || !tapOn || engineOn;
         ImGui::TextUnformatted("Skin and the rest get their own values.");
-        if (vulkanApi)
+        if (engineOn)
+            ImGui::TextColored(kWarnAmber, "Not available while the NVFP4 engine set runs Preset A.");
+        else if (vulkanApi)
             ImGui::TextColored(kWarnAmber, "Direct3D 12 only: not available on this API");
         else if (!tapOn)
             ImGui::TextColored(kWarnAmber, "Needs ModelSkinMask=true in OptiScaler.ini (a restart).");
@@ -6585,6 +7093,9 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
         break;
     case Page::NrF5Low:
         RenderF5LowPage(config, nr);
+        break;
+    case Page::NrKernels:
+        RenderKernelsPage(config, menuResScale);
         break;
     default:
         IM_ASSERT(false && "not a Neural Rendering page");

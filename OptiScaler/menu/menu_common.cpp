@@ -1973,6 +1973,7 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
         {
             inputDlssNr = false;
             config->DlssNrEnabled = !config->DlssNrEnabled.value_or_default();
+            DlssNr::NoteNrSwitch(); // the kernel set is latched at the switch
             LOG_DEBUG("Neural Rendering toggle key pressed, setting DlssNrEnabled to {}",
                       config->DlssNrEnabled.value_or_default());
 
@@ -9823,7 +9824,12 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
         if (nrNodeOpen)
         {
             for (int p = static_cast<int>(Page::NrF5Low); p < static_cast<int>(MenuPages::kPageCount); p++)
+            {
+                if (static_cast<Page>(p) == Page::NrKernels && !DlssNr::KernelsPageVisible(ctx.config))
+                    continue;
+
                 navItem(static_cast<Page>(p));
+            }
 
             ImGui::TreePop();
         }
@@ -9933,6 +9939,7 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
         case Page::NrOutput:
         case Page::NrPasses:
         case Page::NrDebug:
+        case Page::NrKernels:
             DlssNr::RenderMenu(ctx.config, ctx.menuResScale, page);
             break;
         default:
