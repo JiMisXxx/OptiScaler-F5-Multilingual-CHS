@@ -18,12 +18,15 @@
 // Off unless [DlssNr] ModelSkinMask=true (read once at start). When off nothing is hooked, created or allocated: the
 // wrapper calls return at once. When on, it never takes the game down: anything it does not recognise or cannot do
 // leaves the model alone, says why once in the log, and a run of failures switches it off for that model file
-// (ModelTapCore.h). The barrier between the model's kernels is only used for kernel sets that were tested
-// (the profile table, ModelTapProfiles.h); any other model stays unread, with one log line that gives its kernel set.
+// (ModelTapCore.h). Kernel sets that were tested (the profile table, ModelTapProfiles.h) with the stock weight records
+// are verified reads. Any other model whose launches pass the structural checks is read as well while
+// [DlssNr] ModelSkinMaskAnyModel is on (the default), tagged "unverified model" in the log and the status; the renderer
+// then judges its map (DlssNr_SkinPlausible.h) and falls back to the colour test when it looks like noise. With the
+// option off an unlisted kernel set stays unread, with one log line that gives its kernel set.
 //
 // Two networks have a readout: the main one (Model A) and the small one (Model B, ModelTapDataB.h), told apart by the
-// number of blocks before the writer. Model B's kernel set is not on its tested list yet (a placeholder that never
-// matches), so it is learned but not read until a game run has named its set in the log.
+// number of blocks before the writer; both read the stock fp8 stage tensor and the plain fp16 one that some modified
+// DLSS-NR DLLs use (plain FP16 kernels).
 //
 // Reading the scores (for the stories that use them): GetOutput gives the buffer and the grid of the latest read of one
 // pass (pass 0 unless Pass2Preset / Pass3Preset run more passes in one frame; every pass has its own buffer). The
@@ -85,6 +88,13 @@ struct Output
     unsigned cols = 0, rows = 0;       // token grid of the latest read
     unsigned long long evaluation = 0; // counts up with every read of this pass; 0 = nothing read yet
     int pass = 0;
+    // What the latest read was made of. A verified read (a listed kernel set and the stock weight records) never needs
+    // a second opinion; the others may be judged. modelKey names the model (file, kernel set, network, storage): a
+    // verdict about a map belongs to it and is dropped when it changes.
+    bool verified = false;
+    int net = -1; // 0 = Model A, 1 = Model B
+    int elem = 1; // bytes per value of the tensor: 1 = fp8, 2 = plain fp16
+    unsigned long long modelKey = 0;
 };
 constexpr int kPasses = 3;
 // The latest read of `pass` (0..2) on `onlyDevice` (any device when null). False when nothing was read yet (or the tap
@@ -109,6 +119,7 @@ void SetInstallProbe(
     void (*fn)(void* trampoline)); // runs after the view hook's trampoline is built, before the patch is live
 bool ViewTrampolineSet();          // the view hook's trampoline is stored
 void FailViewInstalls(int n);      // the next n tries to install the view hook are refused (as if Detours were busy)
+void FailFp16Kernel(bool on);      // our plain fp16 readout kernel cannot be made (the fp8 one can)
 } // namespace Testing
 #endif
 } // namespace ModelTap

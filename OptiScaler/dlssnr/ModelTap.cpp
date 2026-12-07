@@ -200,6 +200,7 @@ struct ModInfo
     HMODULE h = nullptr;
     std::wstring path;
     std::string id = "unknown model file";
+    std::string name = "unknown model file"; // the file name without the folder, for lines that must stay short
     std::atomic<int> weights { 0 }; // 0 not looked up, 1 the readout belongs to this file, -1 it does not
     bool told = false;
 };
@@ -213,6 +214,10 @@ struct Own
     int state = 0;                                         // 0 free, 1 ready, 2 being made, -1 failed
     unsigned cols[kPass] = {}, rows[kPass] = {};
     unsigned long long evaluation[kPass] = {};
+    // what the latest read of each pass was made of (ModelTap::Output)
+    bool verified[kPass] = {};
+    int net[kPass] = { -1, -1, -1 }, elem[kPass] = { 1, 1, 1 };
+    unsigned long long key[kPass] = {};
 };
 
 struct FnRec
@@ -245,6 +250,7 @@ thread_local bool tl_inCreateUav = false;
 #ifdef MODEL_TAP_TESTING
 void (*g_installProbe)(void*) = nullptr;
 std::atomic<int> g_failInstalls { 0 };
+std::atomic<bool> g_failFp16 { false };
 #endif
 
 class Impl final : public Host
@@ -253,11 +259,11 @@ class Impl final : public Host
     Impl() : tracker_(this, ProfileForNet(0)->stageBlocks, 5, 2, (int) ProfileForNet(1)->stageBlocks)
     {
         tracker_.TryAnyModel(Config::Instance()->DlssNrModelSkinMaskAnyModel.value_or_default());
-        for (int k = 0; k < 256; k++)
-        {
-            weightsBuffer_[k] = ProfileForNet(0)->weights[LogicalOf(k)];
-            weightsBufferB_[k] = ProfileForNet(1)->weights[LogicalOf(k)];
-        }
+        // the readout of each network and storage, in the kernel's buffer channel order
+        for (int net = 0; net < 2; net++)
+            for (int elem = 1; elem <= 2; elem++)
+                for (int k = 0; k < 256; k++)
+                    weightsBuffer_[net][elem - 1][k] = ReadoutFor(net, elem).weights[LogicalOf(k)];
         for (const auto& r : ModelTapData::kRecords)
             records_.push_back({ r.length, r.prefix, r.full });
         HMODULE self = nullptr;
@@ -269,8 +275,17 @@ class Impl final : public Host
     // ---- Host (called by the tracker, lock held) ----
     bool Copy(void* dst, const void* src, size_t n) override { return src && SafeCopy(dst, src, n); }
     bool ViewHookUp() override { return uavHooked_.load(); }
-    bool InKnownRange(unsigned long long p, unsigned long long size) override
+    bool InKnownRange(unsigned long long p, unsigned long long size, bool newestOnly) override
     {
+        if (newestOnly)
+        { // ranges_ is ordered oldest to newest (a view made again moves its range to the end): only the newest range
+          // that holds the pointer decides, because a freed buffer's range stays in the list and a new smaller arena
+          // may sit inside it
+            for (auto r = ranges_.rbegin(); r != ranges_.rend(); ++r)
+                if (p >= r->first && p - r->first < r->second)
+                    return size <= r->second && p - r->first <= r->second - size;
+            return false;
+        }
         for (auto& r : ranges_)
             if (p >= r.first && size <= r.second && p - r.first <= r.second - size)
                 return true;
@@ -281,6 +296,7 @@ class Impl final : public Host
     unsigned long long NowMs() override { return GetTickCount64(); }
     void Log(const char* line) override { LOG_INFO("[ModelTap] {}", line); }
     const char* ModId(int mod) override { return mods_[mod].id.c_str(); }
+    const char* ModName(int mod) override { return mods_[mod].name.c_str(); }
 
     TapLock lock;
 
@@ -303,6 +319,9 @@ class Impl final : public Host
             char id[MAX_PATH * 2] = {};
             WideCharToMultiByte(CP_UTF8, 0, path, -1, id, (int) sizeof id - 1, nullptr, nullptr);
             mods_[idx].id = id;
+            const size_t cut = mods_[idx].id.find_last_of("\\/");
+            mods_[idx].name =
+                (cut == std::string::npos ? mods_[idx].id : mods_[idx].id.substr(cut + 1)) + "#" + std::to_string(idx);
             added = true;
         }
         if (idx && how && !mods_[idx].told)
@@ -585,12 +604,16 @@ class Impl final : public Host
         UavInfo u = {};
         if (!p || !SafeCopy(&u, p, sizeof u) || !u.va || !u.size || u.size > (64ull << 30))
             return;
+        // The list runs from the oldest range to the newest. A range seen again (the same view made once more) takes
+        // the new size and moves to the end: it is the newest again.
         bool have = false;
-        for (auto& r : ranges_)
-            if (r.first == u.va)
+        for (size_t i = 0; i < ranges_.size(); i++)
+            if (ranges_[i].first == u.va)
             {
-                r.second = u.size;
+                ranges_.erase(ranges_.begin() + i);
+                ranges_.push_back({ u.va, u.size });
                 have = true;
+                break;
             }
         if (!have)
         {
@@ -755,12 +778,27 @@ class Impl final : public Host
             auto createFunction = (CreateFunctionFn) api.createFunction;
             const int r1 = createModule ? createModule(dev, ptx.data(), (unsigned) ptx.size(), &c.module) : -999;
             const int r2 = (r1 == 0 && createFunction) ? createFunction(dev, c.module, "model_tap_read", &c.fn) : -999;
-            const int r3 =
-                (r2 == 0 && createFunction) ? createFunction(dev, c.module, "model_tap_read_f16", &c.fn16) : -999;
-            if (r1 != 0 || r2 != 0 || r3 != 0 || !c.fn || !c.fn16)
+            if (r1 != 0 || r2 != 0 || !c.fn)
             {
                 c.fail = R_MODULE;
-                snprintf(c.detail, sizeof c.detail, "module %d, functions %d / %d", r1, r2, r3);
+                snprintf(c.detail, sizeof c.detail, "module %d, function %d", r1, r2);
+            }
+            else
+            { // the plain fp16 readout is a second kernel: if only that one cannot be made, only plain FP16 models lose
+              // their reading (said once, when one is met), the fp8 reader goes on
+                int r3 = createFunction ? createFunction(dev, c.module, "model_tap_read_f16", &c.fn16) : -999;
+#ifdef MODEL_TAP_TESTING
+                if (g_failFp16.load())
+                    r3 = -7; // a test's refused kernel
+#endif
+                if (r3 != 0)
+                {
+                    c.fn16 = nullptr;
+                    LOG_INFO(
+                        "[ModelTap] our plain fp16 readout kernel could not be made (status {}): plain FP16 models "
+                        "will not be read, the fp8 reader is not affected",
+                        r3);
+                }
             }
         }
         QueryPerformanceCounter(&t1);
@@ -828,6 +866,11 @@ class Impl final : public Host
                 c.plan->act = act;
                 c.plan->fn = act.elem == 2 ? own_[oi].fn16 : own_[oi].fn;
                 c.plan->dst = own_[oi].va[act.pass];
+                if (!c.plan->fn)
+                { // no kernel for this storage on this device: this read does not happen (one log line, no failure)
+                    c.plan->read = false;
+                    tracker_.Note(R_FP16);
+                }
             }
         }
         curDev_ = nullptr;
@@ -856,6 +899,19 @@ class Impl final : public Host
             const int ps = c.plan->act.pass;
             o.cols[ps] = c.plan->act.cols;
             o.rows[ps] = c.plan->act.rows;
+            o.verified[ps] = c.plan->act.verified;
+            o.net[ps] = c.plan->act.net;
+            o.elem[ps] = c.plan->act.elem;
+            // names the model: the file, its kernel set, the network and the storage (a map is judged per model)
+            unsigned long long k = 1469598103934665603ull;
+            for (const char* s = c.self->mods_[c.plan->act.mod].name.c_str(); *s; ++s)
+                k = (k ^ (unsigned char) *s) * 1099511628211ull;
+            const unsigned long long parts[3] = { c.plan->act.set, (unsigned long long) c.plan->act.net,
+                                                  (unsigned long long) c.plan->act.elem };
+            for (unsigned long long x : parts)
+                for (int b = 0; b < 8; b++)
+                    k = (k ^ ((x >> (8 * b)) & 0xFF)) * 1099511628211ull;
+            o.key[ps] = k;
             ++o.evaluation[ps];
         }
     }
@@ -885,12 +941,13 @@ class Impl final : public Host
         p.ntok = pl.act.ntok;
         p.nfrag = pl.act.ntok / 32;
         // the readout of the network this evaluation belongs to (0 = Model A, the main network; 1 = Model B, the small
-        // one)
-        const bool modelB = pl.act.net == 1;
-        const Profile* profile = ProfileForNet(modelB ? 1 : 0);
-        p.bias = profile->bias;
-        p.gain = profile->gain;
-        memcpy(p.w, modelB ? weightsBufferB_ : weightsBuffer_, sizeof p.w);
+        // one) for the storage of its tensor
+        const int net = pl.act.net == 1 ? 1 : 0;
+        const int elem = pl.act.elem == 2 ? 2 : 1;
+        const Readout readout = ReadoutFor(net, elem);
+        p.bias = readout.bias;
+        p.gain = readout.gain;
+        memcpy(p.w, weightsBuffer_[net][elem - 1], sizeof p.w);
         LaunchParams k = { pl.fn, { (pl.act.ntok + 127) / 128, 1, 1 }, { 128, 1, 1 }, 0, &p, (unsigned) sizeof p };
         sc.status = launch(list, &k, 1); // the original call: our own hook never sees it
         if (!CallGuarded(&SettleThunk, &sc))
@@ -1033,6 +1090,10 @@ class Impl final : public Host
         out.rows = best->rows[pass];
         out.evaluation = best->evaluation[pass];
         out.pass = pass;
+        out.verified = best->verified[pass];
+        out.net = best->net[pass];
+        out.elem = best->elem[pass];
+        out.modelKey = best->key[pass];
         return true;
     }
     std::string StatusText()
@@ -1110,8 +1171,7 @@ class Impl final : public Host
     std::atomic<unsigned long long> uavNextMs_ { 0 };
     Own own_[kMaxOwn];
     std::vector<RecEntry> records_;
-    float weightsBuffer_[256] = {};
-    float weightsBufferB_[256] = {};
+    float weightsBuffer_[2][2][256] = {}; // [network][storage - 1][buffer channel]
     bool ownFullSaid_ = false;
     ID3D12Device* curDev_ = nullptr; // the device of the launch being analysed (lock held)
     const void* features_[kPass] = {};
@@ -1315,6 +1375,7 @@ bool WaitWeights(int ms) { return Get().WaitWeights(ms); }
 bool LockIsFree() { return Get().lock.TryLock(); }
 void SetInstallProbe(void (*fn)(void*)) { g_installProbe = fn; }
 void FailViewInstalls(int n) { g_failInstalls.store(n); }
+void FailFp16Kernel(bool on) { g_failFp16.store(on); }
 bool ViewTrampolineSet() { return Get().trampoline_.load() != nullptr; }
 } // namespace Testing
 #endif

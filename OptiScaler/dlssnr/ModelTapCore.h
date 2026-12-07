@@ -14,9 +14,12 @@
 // has been seen LearnCount times with the expected follower, because the follower is only known afterwards.
 //
 // Tested kernel sets: the reader puts a barrier between kernels that hand work to each other through flags of their
-// own, and that is proven only on the kernels listed in the profile table (ModelTapProfiles.h). An evaluation shape
-// whose kernel set (KernelSetHash below) is not in that list is learned but never read; the log gives its hash so it
-// can be added after a test run.
+// own, and that is proven only on the kernels listed in the profile table (ModelTapProfiles.h). A shape whose kernel
+// set (KernelSetHash below) is on that list, with the stock weight records, is a verified read. Any other shape that
+// passes the structural checks is read as well while [DlssNr] ModelSkinMaskAnyModel is on (the default), tagged
+// "unverified model": it must also launch its writer where the guessed network does (profile table), else it is taken
+// as an unknown network and not read. With the option off an unlisted set is learned but never read. The log gives the
+// hash either way so it can be added after a test run.
 //
 // Passes: with several Neural Rendering passes in one frame (Pass2Preset / Pass3Preset) every pass is a feature of its
 // own with its own tensor address, so the address alternates A, B, A, B on the same model file. The glue names the pass
@@ -126,10 +129,11 @@ inline size_t ByteIndex(unsigned ntok, unsigned t, unsigned bufferChannel)
     return (ct * nfrag + (t >> 5)) * 512 + (size_t) (t & 31) * 16 + j;
 }
 
-// The plain fp16 form of the same tensor (kernels without the _fp8 suffix), ASSUMED, not seen on a capture: the same
-// tile scheme with 8 two-byte values per 16-byte tile, so 32 channel tiles per token, and the same channel permutation
-// applied to the buffer channel index. A model that lays it out differently shows up as an implausible mask (the
-// plausibility rule falls back to the colour test).
+// The plain fp16 form of the same tensor (kernels without the _fp8 suffix, used by some modified DLSS-NR DLLs): the
+// same tile scheme with 8 two-byte values per 16-byte tile, so 32 channel tiles per token, and the same channel
+// permutation applied to the buffer channel index. This was assumed, not seen on a capture, and it held in a game run:
+// on such a model (Model A) the mask was judged as good as with the stock one. A different layout would give a wrong
+// mask; the plausibility rule (DlssNr_SkinPlausible.h) catches noise and scrambled token order, not a channel mix-up.
 inline size_t ByteIndex16(unsigned ntok, unsigned t, unsigned bufferChannel)
 {
     const size_t nfrag = ntok / 32, ct = bufferChannel >> 3, j = bufferChannel & 7;
@@ -238,7 +242,8 @@ inline const char* ReasonText(Reason r)
         "token grid in the writer's parameters is out of bounds",
         "writer's launch grid does not agree with its token grid",
         "tensor does not lie inside an address range the model was seen to obtain",
-        "(unused since the fp16 reader: the model stores 2 bytes per value)",
+        "our readout kernel for plain fp16 tensors could not be made: plain FP16 models are not read (the stock fp8 "
+        "reader is not affected)",
         "several kernels in one NvAPI call: the reader needs one launch per call",
         "no readout for a loaded model file",
         "our kernel module could not be created on this GPU / driver",
@@ -284,13 +289,18 @@ struct Host
     virtual ~Host() = default;
     // Copies n bytes of the game's memory (a guarded read: false when it cannot be read)
     virtual bool Copy(void* dst, const void* src, size_t n) = 0;
-    virtual bool InKnownRange(unsigned long long p, unsigned long long bytes) = 0;
+    // The tensor [p, p + bytes) lies inside an address range the model was seen to obtain. `newestOnly`: only the
+    // newest range that contains p may decide (ranges of buffers the model freed stay in the list, and a new smaller
+    // arena can sit inside an old big one): asked for reads that are not verified
+    virtual bool InKnownRange(unsigned long long p, unsigned long long bytes, bool newestOnly) = 0;
     virtual bool ViewHookUp() { return true; } // the buffer ranges can be learned at all
     virtual int Weights(int mod) = 0;          // 0 not looked up yet, 1 ready, -1 none for this model file
     virtual bool OwnReady() = 0;               // our module and buffers exist
     virtual unsigned long long NowMs() = 0;
     virtual void Log(const char* line) = 0;
     virtual const char* ModId(int mod) = 0;
+    // The model file for log lines that must stay short: its name without the folder
+    virtual const char* ModName(int mod) { return ModId(mod); }
 };
 
 struct Action
@@ -299,6 +309,7 @@ struct Action
     int mod = 0, pass = 0;
     int net = 0;           // which network's readout: 0 = the main network (Model A), 1 = the small one (Model B)
     bool verified = false; // a kernel set on the table AND the stock weight records: the read is of a verified model
+    unsigned long long set = 0; // the kernel set of the evaluation shape (KernelSetHash)
     int elem = 1;          // bytes per value of the tensor: 1 = fp8 (stock kernels), 2 = fp16 (plain fp16 kernels)
     unsigned long long src = 0;
     unsigned ntok = 0, rows = 0, cols = 0;
@@ -489,6 +500,7 @@ class Tracker
         int net = 0;  // 0 = main network, 1 = small network, -1 = a block count the reader does not know
         int elem = 1;
         bool verified = false; // the kernel set is on the table
+        unsigned writerOrd = 0; // the writer's launch number in the evaluation (the first launch after the clear is 1)
         unsigned launches =
             0; // launches of the whole evaluation (counter clear to post block), 0 = not seen to the end
     };
@@ -618,7 +630,7 @@ inline void Tracker::Fail(int mod, Reason r, const char* detail)
         std::snprintf(line, sizeof line,
                       "reader switched off after %d failures in a row for model file %s (last: %s); it starts again "
                       "when a model is created again or an evaluation shape is learned",
-                      m.failRun, host_->ModId(mod), ReasonText(r));
+                      m.failRun, host_->ModName(mod), ReasonText(r));
         host_->Log(line);
     }
 }
@@ -633,7 +645,8 @@ inline void Tracker::SwitchOff(int mod, Reason r)
         m.lastFail = r;
         m.direct = true;
         char line[512];
-        std::snprintf(line, sizeof line, "reader switched off for model file %s: %s", host_->ModId(mod), ReasonText(r));
+        std::snprintf(line, sizeof line, "reader switched off for model file %s: %s", host_->ModName(mod),
+                      ReasonText(r));
         host_->Log(line);
     }
 }
@@ -742,7 +755,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                 std::snprintf(line, sizeof line,
                               "model file %s runs several Neural Rendering passes in one frame (multipass): the "
                               "tensor address is followed and the scores kept per pass",
-                              host_->ModId(fi.mod));
+                              host_->ModName(fi.mod));
                 host_->Log(line);
             }
         }
@@ -785,8 +798,14 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                     if (s->good == learnCount_)
                     {
                         lastSet_ = s->setHash;
-                        char line[320];
+                        s->writerOrd = e->ordinal - 1;
+                        char line[512];
                         s->verified = SetVerified(s->setHash, s->net);
+                        // A shape that is not on the table is a guess: the network came from the block count alone
+                        // (zero "chained" launches is taken for the small network). It must also launch its writer
+                        // where that network does, else it is some other network and has no readout.
+                        const bool launchFits =
+                            s->verified || !tryAny_ || s->net < 0 || WriterLaunchFits(s->net, s->writerOrd);
                         if (!s->verified)
                         { // not on the table: the line to add (once per kernel set and storage), learned before
                           // anything is skipped
@@ -801,11 +820,11 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                                 std::snprintf(line, sizeof line,
                                               "hash line: net=%c elem=%d launches=%u writer=%u set=0x%016llx file=%s",
                                               s->net == 1 ? 'B' : (s->net == 0 ? 'A' : '?'), s->elem, s->launches,
-                                              e->ordinal - 1, s->setHash, host_->ModId(mi));
+                                              e->ordinal - 1, s->setHash, host_->ModName(mi));
                                 host_->Log(line);
                             }
                         }
-                        if (m.disabled && SetAllowed(s->setHash, s->net))
+                        if (m.disabled && launchFits && SetAllowed(s->setHash, s->net))
                         { // a shape of a known kernel set was learned after the reader gave up: it starts again
                             m.disabled = false;
                             m.failRun = 0;
@@ -815,6 +834,28 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                         { // a block count the reader has no readout for: nothing to read, but the hash line is out
                             s->good = -1;
                             unknownLayout_ = true;
+                        }
+                        else if (!launchFits)
+                        { // the writer is not where the guessed network has it: not a network the reader knows
+                            s->good = -1;
+                            unknownLayout_ = true;
+                            bool said = false;
+                            for (int i = 0; i < setSaidN_; i++)
+                                said |= setSaid_[i] == s->setHash;
+                            if (!said)
+                            {
+                                if (setSaidN_ < 8)
+                                    setSaid_[setSaidN_++] = s->setHash;
+                                std::snprintf(
+                                    line, sizeof line,
+                                    "kernel set %016llx (model file %s): taken for %s by its block count, but "
+                                    "its writer is launch %u and %s has it at %u or %u: not a network the "
+                                    "reader knows, no readout for it",
+                                    s->setHash, host_->ModName(mi), s->net == 1 ? "Model B" : "Model A", s->writerOrd,
+                                    s->net == 1 ? "Model B" : "Model A", ProfileForNet(s->net)->writerLaunches[0],
+                                    ProfileForNet(s->net)->writerLaunches[1]);
+                                host_->Log(line);
+                            }
                         }
                         else if (!SetAllowed(s->setHash, s->net))
                         { // learned, but never read: the barrier has not been tested with these kernels
@@ -831,7 +872,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                                               "kernel set not tested yet: %016llx (model file %s, %s, %u launches, "
                                               "the writer is launch %u): unknown kernel set, the reader stays off "
                                               "for it",
-                                              s->setHash, host_->ModId(mi), s->net == 1 ? "Model B" : "Model A",
+                                              s->setHash, host_->ModName(mi), s->net == 1 ? "Model B" : "Model A",
                                               s->launches, e->ordinal - 1);
                                 host_->Log(line);
                             }
@@ -841,7 +882,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                             std::snprintf(line, sizeof line,
                                           "evaluation shape learned for model file %s (%s, profile %s%s, writer is "
                                           "launch %u of the evaluation, kernel set %016llx): reading starts",
-                                          host_->ModId(mi), s->net == 1 ? "Model B" : "Model A", ProfileName(s->net),
+                                          host_->ModName(mi), s->net == 1 ? "Model B" : "Model A", ProfileName(s->net),
                                           s->verified ? "" : ", unverified model", e->ordinal - 1, s->setHash);
                             host_->Log(line);
                         }
@@ -858,9 +899,9 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             else
                 Note(R_FOLLOWER);
         }
-        else if (!e->failed && (e->acted || !e->readAsked))
-            m.failRun = 0; // a followed evaluation was right, nothing failed in it (and our read, if one was asked for,
-                           // went through)
+        else if (!e->failed && e->net >= 0 && (e->acted || !e->readAsked))
+            m.failRun = 0; // a followed evaluation of a network we read was right, nothing failed in it (and our read,
+                           // if one was asked for, went through). One we do not read (net < 0) proves nothing.
     }
     switch (fi.kind)
     {
@@ -906,7 +947,7 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
                 std::snprintf(line, sizeof line,
                               "evaluations of model file %s are skipped: no readout for it (other model files are not "
                               "affected)",
-                              host_->ModId(mi));
+                              host_->ModName(mi));
                 host_->Log(line);
             }
             break;
@@ -990,7 +1031,8 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
             break;
         }
         const unsigned long long bytes = (unsigned long long) ntok * 256 * fi.elem;
-        if (!host_->InKnownRange(ptr, bytes))
+        const bool verifiedRead = s->verified && e->stockWeights;
+        if (!host_->InKnownRange(ptr, bytes, !verifiedRead))
         {
             if (!host_->ViewHookUp())
             { // the ranges cannot be known yet: wait, this is no failure
@@ -1026,7 +1068,8 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         act.pass = ps;
         act.net = net;
         act.elem = fi.elem;
-        act.verified = s->verified && e->stockWeights;
+        act.verified = verifiedRead;
+        act.set = s->setHash;
         act.src = ptr;
         act.ntok = ntok;
         act.rows = rows;

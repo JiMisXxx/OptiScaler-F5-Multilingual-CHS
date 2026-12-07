@@ -6,7 +6,7 @@
 #   dst[t] = bias + gain * sum_k w[k] * value[k]        (float32; w is in the buffer's own channel order)
 #   gen_kernel.py [output file]      (default: OptiScaler/dlssnr/ModelTapKernel.h; tests/model_tap_gen_smoke.cpp regenerates it and compares)
 # A second entry, model_tap_read_f16, does the same for the plain fp16 form of the tensor (kernels without the _fp8 suffix): 8 two-byte values per
-# 16-byte tile, 32 channel tiles per token, the same fragment scheme (ASSUMED layout, see ModelTapCore.h ByteIndex16); weights are in buffer channel order.
+# 16-byte tile, 32 channel tiles per token, the same fragment scheme (assumed layout, held in a game run on a model with plain FP16 kernels: see ModelTapCore.h ByteIndex16); weights are in buffer channel order.
 # Reads src, writes dst only. The parameter block is 1056 bytes: src 0, dst 8, ntok 16, nfrag 20, bias 24, gain 28, w 32..1055.
 import os
 L = []

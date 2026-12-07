@@ -416,8 +416,8 @@ static std::vector<Step> Evaluation(const Shape& s, unsigned long long tensorVa)
     }
     v.push_back({ "cc_cb_clear", std::vector<unsigned char>(16), { 4, 1, 1 }, { 256, 1, 1 } });
     v.push_back({ "cc_tinlayout_fused_pre_block_swin_1h_32_1_ds" + sfx, std::vector<unsigned char>(32), { 8, 8, 1 }, { 32, 1, 1 } });
-    for (int i = 0; i < s.extra; i++)
-        v.push_back({ "cc_fused_swin_2h_64_" + std::to_string(i) + "_main" + sfx, std::vector<unsigned char>(40), { 8, 8, 1 }, { 128, 1, 1 } });
+    for (int i = 0; i < s.extra; i++) // (eight distinct kernels at most: a long evaluation does not need a long list of modules)
+        v.push_back({ "cc_fused_swin_2h_64_" + std::to_string(i % 8) + "_main" + sfx, std::vector<unsigned char>(40), { 8, 8, 1 }, { 128, 1, 1 } });
     v.push_back({ "cc_fused_swin_8h_256_0_upsample" + sfx, std::vector<unsigned char>(40), { 8, 8, 1 }, { 128, 1, 1 } });
     for (int i = 0; i < s.chained; i++)
         v.push_back({ "cc_fused_swin_8h_256_" + std::to_string(i + 1) + "_chained" + sfx, std::vector<unsigned char>(40), { 8, 8, 1 }, { 128, 1, 1 } });
@@ -548,20 +548,20 @@ static std::vector<float> Fetch(ID3D12Resource* res, unsigned ntok)
     g_rb->Unmap(0, &none);
     return out;
 }
-static const float* WBuffer(bool modelB = false)
+// The readout the tap must use: Model A one set; Model B the earlier fit for the stock fp8 tensors and the joint fit for the plain fp16 ones
+static const float* WBuffer(bool modelB = false, bool fp16 = false)
 {
-    static float w[2][256];
+    static float w[2][2][256];
     static bool done = false;
     if (!done)
     {
-        for (int k = 0; k < 256; k++)
-        {
-            w[0][k] = ModelTapData::kWeights[LogicalOf(k)];
-            w[1][k] = ModelTapDataB::kWeights[LogicalOf(k)];
-        }
+        for (int net = 0; net < 2; net++)
+            for (int e = 0; e < 2; e++)
+                for (int k = 0; k < 256; k++)
+                    w[net][e][k] = ReadoutFor(net, e + 1).weights[LogicalOf(k)];
         done = true;
     }
-    return w[modelB ? 1 : 0];
+    return w[modelB ? 1 : 0][fp16 ? 1 : 0];
 }
 // max relative difference to the CPU reference; -1 if the tap has nothing for this pass
 static double CompareScores(int pass, const std::vector<unsigned char>& ten, unsigned ntok, unsigned cols, unsigned rows, unsigned long long* evalOut = nullptr, bool modelB = false, bool fp16 = false)
@@ -577,10 +577,9 @@ static double CompareScores(int pass, const std::vector<unsigned char>& ten, uns
     double mx = 0;
     for (unsigned t = 0; t < ntok; t++)
     {
-        const double ref = fp16 ? ReferenceScore16(ten.data(), ntok, t, WBuffer(modelB), modelB ? ModelTapDataB::kBias : ModelTapData::kBias,
-                                                   modelB ? ModelTapDataB::kGain : ModelTapData::kGain)
-                         : modelB ? ReferenceScore(ten.data(), ntok, t, WBuffer(true), ModelTapDataB::kBias, ModelTapDataB::kGain)
-                                  : ReferenceScore(ten.data(), ntok, t, WBuffer(), ModelTapData::kBias, ModelTapData::kGain);
+        const Readout ro = ReadoutFor(modelB ? 1 : 0, fp16 ? 2 : 1);
+        const double ref = fp16 ? ReferenceScore16(ten.data(), ntok, t, WBuffer(modelB, true), ro.bias, ro.gain)
+                                : ReferenceScore(ten.data(), ntok, t, WBuffer(modelB, false), ro.bias, ro.gain);
         const double d = std::fabs(got[t] - ref) / (std::max)(1.0, std::fabs(ref));
         mx = (!(d == d)) ? 1e9 : (std::max)(mx, d);
     }
@@ -670,6 +669,7 @@ static bool Exact(unsigned rows, unsigned cols, const char* label)
     Check(std::string(ModelTap::Status()) == "reading Model A (stock)", "status says reading Model A (stock): " + ModelTap::Status());
     {
         Output od;
+        Check(GetOutput(od, 0, dev) && od.verified && od.net == 0 && od.elem == 1 && od.modelKey != 0, "the output says verified, Model A, fp8, and names the model");
         Check(GetOutput(od, 0, dev) && od.device == dev, "asked for our device: its read");
         Check(!GetOutput(od, 0, (ID3D12Device*) (uintptr_t) 0x10), "asked for another device: nothing");
     }
@@ -1057,6 +1057,92 @@ static bool CasePendingStale()
     return true;
 }
 
+// ---- a freed buffer's range must not vouch for a new, smaller arena ----
+// The tap's list of address ranges keeps the ranges of buffers the model freed. A new arena that is smaller sits inside an old
+// big range: for a read that is not verified only the newest range that holds the pointer may decide. A wrapper below the
+// tap's hook rewrites what the driver reports for one view, which is how the test makes "a new smaller arena inside the old
+// big one" without a second real allocation at an address of the test's choosing.
+static NvUavInfo* g_fakeInfo = nullptr;
+static unsigned long long g_fakeVa = 0, g_fakeSize = 0;
+static void STDMETHODCALLTYPE RewriteHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* c, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, D3D12_CPU_DESCRIPTOR_HANDLE h)
+{
+    g_cntOrig(d, r, c, v, h);
+    if (g_fakeInfo)
+    {
+        g_fakeInfo->va = g_fakeVa;
+        g_fakeInfo->size = g_fakeSize;
+        g_fakeInfo = nullptr;
+    }
+}
+// reports `va`/`size` as the range of the next view this thread makes
+static void ReportRange(unsigned long long va, unsigned long long size)
+{
+    NvUavInfo info = {};
+    info.version = (unsigned) sizeof info | (2u << 16);
+    cap(dev, &info);
+    g_fakeInfo = &info;
+    g_fakeVa = va;
+    g_fakeSize = size;
+    ID3D12Resource* buf = MakeBuffer(1 << 20, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u = {};
+    u.Format = DXGI_FORMAT_R32_TYPELESS;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.NumElements = (1 << 20) / 4;
+    u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    dev->CreateUnorderedAccessView(buf, nullptr, &u, NextDescriptor());
+    g_fakeInfo = nullptr;
+}
+static bool StaleRange(bool verified)
+{
+    HookBefore(RewriteHook); // before the tap's own hook goes in (the first capture)
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape s;
+    s.fp8 = verified;
+    s.extra = 130; // an unlisted Model A shape needs its writer at launch 139
+    if (verified)
+        Allow(s);
+    Arena a = MakeArena(); // the big range
+    std::vector<unsigned char> ten = verified ? RandomTensor(s.ntok(), 31) : RandomTensor16(s.ntok(), 31);
+    PutTensor(a, s.tensorOffset, ten);
+    // a newer, smaller arena inside it: the tensor's start is inside it, near its end, and the tensor does not fit
+    ReportRange(a.va + (512ull << 10), (512ull << 10) + (100ull << 10));
+    Play(in, s, a, 4);
+    Output o;
+    const unsigned long long reads = GetOutput(o, 0) ? o.evaluation : 0;
+    if (verified)
+    {
+        Check(reads == 2, "stock fp8 read: the old big range still counts (stock path unchanged), 2 reads of 4 (" + std::to_string(reads) + ")");
+        Check(!LogHas("does not lie inside an address range"), "stock fp8 read: no range complaint");
+        Check(o.verified, "the read says it is verified");
+        return true;
+    }
+    Check(reads == 0, "plain fp16 read (not verified): the newest range holding the pointer is too small, no read (" + std::to_string(reads) + ")");
+    Check(LogHas("does not lie inside an address range"), "R_RANGE is said");
+    Check(!LogHas("switched off"), "two failures do not switch it off");
+    // the same view made again: its range is the newest again (and a range seen again takes its new size)
+    ID3D12Resource* big = a.res;
+    NvUavInfo again = {};
+    again.version = (unsigned) sizeof again | (2u << 16);
+    cap(dev, &again);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u = {};
+    u.Format = DXGI_FORMAT_R32_TYPELESS;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.NumElements = (UINT) (a.size / 4);
+    u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    dev->CreateUnorderedAccessView(big, nullptr, &u, NextDescriptor());
+    Check(again.va == a.va, "(the big arena's view was made again)");
+    Play(in, s, a, 4);
+    GetOutput(o, 0);
+    Check(o.evaluation >= 2 && !o.verified, "after the big range is the newest again the plain fp16 read goes through, not verified (" + std::to_string(o.evaluation) + ")");
+    const double mx = CompareScores(0, ten, s.ntok(), s.cols, s.rows, nullptr, false, true);
+    Check(mx >= 0 && mx < 1e-4, "and its scores are exact");
+    return true;
+}
+static bool CaseStaleRangeUnverified() { return StaleRange(false); }
+static bool CaseStaleRangeVerified() { return StaleRange(true); }
+
 // ---- cases in which the reader must stay off ----
 // plays `evals` evaluations of `s` with the model file A and reports whether any read happened
 static unsigned long long Negative(const Shape& s, bool allow, int evals, bool tensor = true)
@@ -1098,6 +1184,7 @@ static bool CaseUntestedSetTried()
     Inst in;
     in.dll = &g_modA;
     Shape s; // (not allowed on purpose)
+    s.extra = 130; // an unlisted Model A shape needs its writer at launch 139
     Arena a = MakeArena();
     auto ten = RandomTensor(s.ntok(), 12346);
     PutTensor(a, s.tensorOffset, ten);
@@ -1148,7 +1235,7 @@ static bool CaseNegSmallNet()
 }
 static Shape ModelBShape();
 static bool Fp16Exact(bool modelB, unsigned rows, unsigned cols)
-{ // plain fp16 kernels: tensor of 2-byte values in the assumed layout, scores equal the CPU reference with the same weights
+{ // plain fp16 kernels: tensor of 2-byte values in the layout the readout expects, scores equal the CPU reference with the same weights
     Prepare();
     Inst in;
     in.dll = &g_modA;
@@ -1166,6 +1253,48 @@ static bool Fp16Exact(bool modelB, unsigned rows, unsigned cols)
     Check(mx >= 0 && mx < 1e-4, "fp16 tensor: scores equal the CPU reference (max relative difference " + std::to_string(mx) + ")");
     Check(evals == 6, "fp16 tensor: 6 reads of 8 (" + std::to_string(evals) + ")");
     Check(!LogHas("switched off") && !LogHas("2 bytes per value"), "fp16 tensor: nothing refused, nothing switched off");
+    {
+        Output od;
+        Check(GetOutput(od, 0) && od.elem == 2 && od.net == (modelB ? 1 : 0) && od.verified, "the output says plain fp16, the network, verified (the set was allowed)");
+    }
+    return true;
+}
+static bool CaseFp16KernelFailure()
+{ // our plain fp16 readout kernel cannot be made: only plain FP16 models lose their reading, the fp8 reader goes on
+    ModelTap::Testing::FailFp16Kernel(true);
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape s8;
+    Shape s16;
+    s16.fp8 = false;
+    s16.tensorOffset = 8ull << 20;
+    Allow(s8);
+    Allow(s16);
+    Arena a = MakeArena();
+    auto t8 = RandomTensor(s8.ntok(), 51);
+    auto t16 = RandomTensor16(s16.ntok(), 52);
+    PutTensor(a, s8.tensorOffset, t8);
+    PutTensor(a, s16.tensorOffset, t16);
+    Play(in, s8, a, 6);
+    unsigned long long before = 0;
+    double mx = CompareScores(0, t8, s8.ntok(), s8.cols, s8.rows, &before);
+    Check(mx >= 0 && mx < 1e-4 && before == 4, "the fp8 reader reads exactly (" + std::to_string(mx) + ", " + std::to_string(before) + " reads)");
+    Check(LogCount("plain fp16 readout kernel could not be made") == 1, "one line says the fp16 kernel could not be made");
+    Check(!LogHas("our kernel module could not be created") && !LogHas("switched off"), "it is no module failure and nothing is switched off");
+    Play(in, s16, a, 8);
+    unsigned long long afterFp16 = 0;
+    Output o;
+    if (GetOutput(o, 0))
+        afterFp16 = o.evaluation;
+    Check(afterFp16 == before, "plain fp16 evaluations are not read (" + std::to_string(afterFp16) + " reads, was " + std::to_string(before) + ")");
+    Check(LogHas("plain FP16 models are not read"), "the skipped fp16 read says why, once");
+    Check(LogCount("our readout kernel for plain fp16 tensors could not be made") == 1, "said once");
+    Check(!LogHas("switched off") && ModelTap::Status().find("off") == std::string::npos, "the reader is not off: " + ModelTap::Status());
+    Play(in, s8, a, 4);
+    unsigned long long after = 0;
+    mx = CompareScores(0, t8, s8.ntok(), s8.cols, s8.rows, &after);
+    Check(mx >= 0 && mx < 1e-4 && after > afterFp16, "the fp8 reader keeps reading after fp16 evaluations were passed over (" + std::to_string(after) + ")");
     return true;
 }
 static bool CaseFp16ModelA() { return Fp16Exact(false, 72, 128); }
@@ -1361,13 +1490,13 @@ static bool CaseSmallNetInTurn()
     Check(LogHas("switched off after 5 failures") && off.find("reading") == 0 && off.find("1 model file off (off after") != std::string::npos, "real failures switch it off, the status names it: " + off);
     return true;
 }
-// The small network (Model B): another block count, another grid, its own readout; its kernel set is a placeholder on the
-// tested list, so it is read only after the test lets it
+// The small network (Model B): another block count, another grid, its own readout; this test shape's kernel set is not on
+// the tested list, so it is read only after the test lets it. Its writer is launch 71, where Model B has it.
 static Shape ModelBShape()
 {
     Shape b;
     b.chained = (int) ModelTapDataB::kStageBlocks;
-    b.extra = 2;
+    b.extra = 68;
     b.rows = 48;
     b.cols = 88;
     return b;
@@ -1390,10 +1519,27 @@ static bool CaseModelB()
     Check(LogHas("Model B") && LogHas("reading starts"), "the learned line names Model B");
     Check(std::string(ModelTap::Status()) == "reading Model B (stock)", "status says reading Model B (stock): " + ModelTap::Status());
     Check(OnceEach() && !LogHas("switched off") && !LogHas("block count"), "nothing skipped, nothing switched off");
+    {
+        // the stock fp8 tensors of Model B are read with the EARLIER fit, not the joint one: the scores differ from the
+        // joint fit's reference by more than rounding
+        Output od;
+        Check(GetOutput(od, 0) && od.net == 1 && od.elem == 1 && od.verified, "the output says Model B, fp8, verified");
+        auto got = Fetch(od.scores, b.ntok());
+        double worstJoint = 0;
+        for (unsigned t = 0; t < b.ntok(); t++)
+        {
+            float w[256];
+            for (int k = 0; k < 256; k++)
+                w[k] = ModelTapDataB::kWeights[LogicalOf(k)];
+            const double joint = ReferenceScore(ten.data(), b.ntok(), t, w, ModelTapDataB::kBias, ModelTapDataB::kGain);
+            worstJoint = (std::max)(worstJoint, std::fabs(got[t] - joint));
+        }
+        Check(worstJoint > 1e-3, "stock Model B scores are not the joint fit's (largest difference " + std::to_string(worstJoint) + ")");
+    }
     return true;
 }
 static bool CaseModelBUnlisted()
-{ // not allowed (the placeholder never matches): learned, never read, one line that names the hash and the launch counts
+{ // not allowed, option off: learned, never read, one line that names the hash and the launch counts
     Prepare();
     Inst in;
     in.dll = &g_modA;
@@ -1428,6 +1574,24 @@ static bool CaseModelBUnlistedTried()
     Check(mx >= 0 && mx < 1e-4 && evals == 6, "Model B read with its own weights (" + std::to_string(mx) + ", " + std::to_string(evals) + ")");
     Check(LogCount("hash line: net=B elem=1") == 1, "the hash line names Model B");
     Check(std::string(ModelTap::Status()) == "reading Model B (unverified model)", "status: " + ModelTap::Status());
+    return true;
+}
+static bool CaseUnlistedWrongLaunch()
+{ // an unlisted shape with no chained launches is guessed to be Model B, but its writer is not at launch 71: not read
+    Prepare();
+    Inst in;
+    in.dll = &g_modA;
+    Shape b = ModelBShape();
+    b.extra = 130; // the writer is launch 133
+    Arena a = MakeArena();
+    auto ten = RandomTensor(b.ntok(), 81);
+    PutTensor(a, b.tensorOffset, ten);
+    Play(in, b, a, 10);
+    Output o;
+    Check(!GetOutput(o, 0), "no read");
+    Check(LogCount("hash line: net=B elem=1") == 1, "the hash line is logged (first)");
+    Check(LogCount("not a network the reader knows") == 1, "one line says why it is not read");
+    Check(!LogHas("switched off") && OnceEach(), "nothing switched off, each reason once");
     return true;
 }
 static bool CaseUnknownLayoutTried()
@@ -1806,6 +1970,8 @@ static const Case kCases[] = {
     { "view_hook_plain", CaseViewHookPlain },
     { "view_hook_chained", CaseViewHookChained },
     { "pending_stale", CasePendingStale },
+    { "stale_range_unverified_fp16", CaseStaleRangeUnverified },
+    { "stale_range_verified_stock", CaseStaleRangeVerified },
     { "view_hook_reenter", CaseViewReenter },
     { "view_hook_install_window", CaseViewInstallWindow },
     { "untested_kernel_set", CaseUntestedSet },
@@ -1816,6 +1982,7 @@ static const Case kCases[] = {
     { "neg_small_network", CaseNegSmallNet },
     { "fp16_exact_model_a", CaseFp16ModelA },
     { "fp16_exact_model_b", CaseFp16ModelB },
+    { "fp16_kernel_failure", CaseFp16KernelFailure },
     { "neg_grid_zero", CaseNegGrid },
     { "neg_grid_absurd", CaseNegGridAbsurd },
     { "neg_token_count", CaseNegTokens },
@@ -1831,6 +1998,7 @@ static const Case kCases[] = {
     { "model_b_unlisted_placeholder", CaseModelBUnlisted },
     { "model_b_unlisted_tried", CaseModelBUnlistedTried },
     { "unknown_layout_tried", CaseUnknownLayoutTried },
+    { "unlisted_wrong_launch", CaseUnlistedWrongLaunch },
     { "model_b_in_turn_with_main", CaseModelBInTurn },
     { "fault_in_the_tap", CaseFault },
     { "foreign_launches", CaseForeign },

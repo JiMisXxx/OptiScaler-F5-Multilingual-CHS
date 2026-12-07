@@ -41,13 +41,26 @@ struct FakeHost : Host
         return true;
     }
     unsigned long long rangeLimit = ~0ull; // the longest tensor that lies inside the known range
-    bool InKnownRange(unsigned long long, unsigned long long bytes) override { return inRange && bytes <= rangeLimit; }
+    bool lastNewestOnly = false;           // what the latest range question asked for
+    int rangeAsks = 0;
+    bool InKnownRange(unsigned long long, unsigned long long bytes, bool newestOnly) override
+    {
+        lastNewestOnly = newestOnly;
+        ++rangeAsks;
+        return inRange && bytes <= rangeLimit;
+    }
     bool ViewHookUp() override { return hookUp; }
     int Weights(int) override { return weights; }
     bool OwnReady() override { return own; }
     unsigned long long NowMs() override { return now; }
     void Log(const char* line) override { lines.push_back(line); }
-    const char* ModId(int) override { return "model.dll"; }
+    // a long path, as a game folder can have: a line that carries it must not lose its tail (the hash)
+    const char* ModId(int) override
+    {
+        return "C:/Games/A Game With A Rather Long Folder Name/Binaries/Win64/Some Deep Place/"
+               "Another Deep Place/Optiscaler/nvngx_dlssnr.dll/the/path/goes/on/and/on/and/on/and/on/and/on/and/on/model.dll";
+    }
+    const char* ModName(int) override { return "model.dll#1"; }
     int Skipped(const char* text) const
     {
         int n = 0;
@@ -366,6 +379,7 @@ static void Negative(const char* label, Shape s, const char* text, int evals = 1
 static void AnyModel()
 {
     Shape s;
+    s.extra = 130; // the writer is launch 139 (1 pre + 130 + 1 upsample + 6 chained + the writer): where Model A has it
     {   // a kernel set that is not on the table: read, tagged "unverified model", one hash line
         Rig r(false, ModelTapData::kStageBlocks, 5, 2, true);
         for (int i = 0; i < 12; i++)
@@ -375,6 +389,20 @@ static void AnyModel()
         Check(r.host.Count("unverified model") == 1 && r.host.Count("reading starts") == 1, "the learned line says unverified model");
         const std::string st = Tracker::StatusLine(r.t.Snapshot(), true, true);
         Check(st == "reading Model A (unverified model)", "status: " + st);
+        // the lines name the file without its folder, so a long path cannot cut the hash off the end of a line
+        char hex[24];
+        std::snprintf(hex, sizeof hex, "%016llx", r.t.LastKernelSet());
+        Check(r.host.Count(hex) == 2 && r.host.Count("model.dll#1") == 2 && r.host.Count("Another Deep Place") == 0,
+              "the hash line and the learned line carry the whole hash and the short file name");
+        Check(r.host.lastNewestOnly, "an unverified read asks for the newest range only");
+    }
+    {   // a verified read may use any range (unchanged), and says so
+        Rig r(true, ModelTapData::kStageBlocks, 5, 2, true);
+        Shape v;
+        for (int i = 0; i < 6; i++)
+            r.Play(v);
+        Check(r.reads == 4 && r.last.verified && !r.host.lastNewestOnly, "a verified read asks for any range");
+        Check(r.last.set == r.t.LastKernelSet() && r.last.set != 0, "the action carries the kernel set");
     }
     {   // the same with the option off: the old rule (stays off, the old line)
         Rig r(false, ModelTapData::kStageBlocks, 5, 2, false);
@@ -426,6 +454,73 @@ static void AnyModel()
         for (int i = 0; i < 40; i++)
             r.Play(s);
         Check(r.host.Count("hash line:") == 1, "one hash line for 40 evaluations");
+    }
+    // A shape that is not on the table is a guess from the block count: its writer must be where that network has it.
+    {   // no chained launches is taken for Model B, but a writer at launch 133 is nobody's: not read, hash line first
+        Rig r(false, ModelTapData::kStageBlocks, 5, 2, true);
+        Shape x = s;
+        x.chained = 0; // 130 + 0 + 3 = launch 133
+        for (int i = 0; i < 12; i++)
+            r.Play(x);
+        Check(r.reads == 0, "zero chained, writer at launch 133: not read");
+        int hashAt = -1, whyAt = -1;
+        for (size_t i = 0; i < r.host.lines.size(); i++)
+        {
+            if (r.host.lines[i].find("hash line: net=B elem=1") != std::string::npos && hashAt < 0)
+                hashAt = (int) i;
+            if (r.host.lines[i].find("not a network the reader knows") != std::string::npos && whyAt < 0)
+                whyAt = (int) i;
+        }
+        Check(hashAt >= 0 && whyAt > hashAt, "the hash line is logged first, then why it is not read");
+        Check(r.host.Count("not a network the reader knows") == 1 && r.t.Snapshot().unknownLayout && !r.t.Disabled(1),
+              "one line, an unknown layout, the file stays on");
+    }
+    {   // zero chained and a writer at launch 71: Model B, read
+        Rig r(false, ModelTapData::kStageBlocks, 5, 2, true);
+        Shape x = s;
+        x.chained = 0;
+        x.extra = 68; // 1 + 68 + 1 + 0 + 1 = 71
+        x.rows = 48;
+        x.cols = 88;
+        for (int i = 0; i < 8; i++)
+            r.Play(x);
+        Check(r.reads == 6 && r.last.net == 1 && !r.last.verified, "writer at launch 71, no chained launches: read as Model B");
+    }
+    {   // Model A: 97 (bottleneck reused) and 139 are right, anything else is not
+        Shape a97 = s, a50 = s, a100 = s;
+        a97.extra = 88;
+        a50.extra = 41;
+        a100.extra = 91;
+        Rig r97(false, ModelTapData::kStageBlocks, 5, 2, true), r50(false, ModelTapData::kStageBlocks, 5, 2, true),
+            r100(false, ModelTapData::kStageBlocks, 5, 2, true);
+        for (int i = 0; i < 8; i++)
+        {
+            r97.Play(a97);
+            r50.Play(a50);
+            r100.Play(a100);
+        }
+        Check(r97.reads == 6, "Model A with the writer at launch 97: read");
+        Check(r50.reads == 0 && r100.reads == 0 && r50.host.Count("not a network the reader knows") == 1,
+              "Model A shape with the writer at launch 50 or 100: not read");
+    }
+    {   // a shape on the table is never asked about its launch number
+        Rig r(true, ModelTapData::kStageBlocks, 5, 2, true);
+        Shape x; // writer at launch 13
+        for (int i = 0; i < 6; i++)
+            r.Play(x);
+        Check(r.reads == 4 && r.host.Count("not a network the reader knows") == 0, "a verified shape reads whatever its launch number");
+    }
+    {   // an evaluation of a network we do not read proves nothing: it must not clear the run of failures
+        Rig r(true, ModelTapData::kStageBlocks, 5, 2, true);
+        Shape bad, odd;
+        bad.paramSize = 72;
+        odd.chained = 2;
+        for (int i = 0; i < 12; i++)
+        {
+            r.Play(bad);
+            r.Play(odd);
+        }
+        Check(r.t.Disabled(1), "five failures in a row switch the reader off even with unread networks in between");
     }
 }
 
@@ -1105,10 +1200,11 @@ static void Profiles()
     {
         const Profile& p = kProfiles[i];
         shapeOk &= (p.net == 0 || p.net == 1) && (p.elem == 1 || p.elem == 2);
-        namesOk &= p.name != nullptr && p.name[0] != 0 && p.fittedLook != nullptr && p.fittedLook[0] != 0;
-        weightsOk &= p.weights != nullptr && std::isfinite(p.bias) && std::isfinite(p.gain);
+        namesOk &= p.name != nullptr && p.name[0] != 0;
+        weightsOk &= p.weights != nullptr && std::isfinite(p.bias) && std::isfinite(p.gain) && p.weights16 != nullptr &&
+                     std::isfinite(p.bias16) && std::isfinite(p.gain16);
         for (int k = 0; weightsOk && k < 256; k++)
-            weightsOk &= std::isfinite(p.weights[k]);
+            weightsOk &= std::isfinite(p.weights[k]) && std::isfinite(p.weights16[k]);
         for (unsigned s = 0; s < p.setCount; s++)
         {
             setsOk &= p.sets[s] != 0;
@@ -1119,13 +1215,34 @@ static void Profiles()
         }
     }
     Check(shapeOk, "every profile: net 0 or 1, bytes per value 1 or 2");
-    Check(namesOk, "every profile has a name and a fitted look");
+    Check(namesOk, "every profile has a name");
     Check(weightsOk, "every profile has 256 finite weights, bias and gain");
     Check(setsOk, "kernel set hashes are non-zero and listed once across the table");
     Check(ProfileForNet(0) != nullptr && ProfileForNet(1) != nullptr && ProfileForNet(2) == nullptr, "a profile per network, none for others");
     Check(ProfileForNet(0)->stageBlocks == 6 && ProfileForNet(1)->stageBlocks == 0, "stage block counts: Model A 6, Model B 0");
-    Check(ProfileForNet(0)->weights == ModelTapData::kWeights && ProfileForNet(1)->weights == ModelTapDataB::kWeights,
+    Check(ProfileForNet(0)->weights == ModelTapData::kWeights && ProfileForNet(1)->weights == ModelTapDataB::kWeightsStock,
           "the stock profiles carry the stock readouts");
+    // Model A keeps one readout for both storages; Model B's stock fp8 tensors keep the earlier fit (ramp midpoint tuned in
+    // play), only its plain fp16 tensors use the joint fit
+    {
+        const Readout a1 = ReadoutFor(0, 1), a2 = ReadoutFor(0, 2), b1 = ReadoutFor(1, 1), b2 = ReadoutFor(1, 2);
+        Check(a1.weights == ModelTapData::kWeights && a2.weights == ModelTapData::kWeights && a1.bias == ModelTapData::kBias &&
+                  a2.bias == ModelTapData::kBias,
+              "Model A: one readout for fp8 and fp16");
+        Check(b1.weights == ModelTapDataB::kWeightsStock && b1.bias == ModelTapDataB::kBiasStock && b1.gain == ModelTapDataB::kGainStock,
+              "Model B, stock fp8 tensors: the earlier fit");
+        Check(b2.weights == ModelTapDataB::kWeights && b2.bias == ModelTapDataB::kBias && b2.gain == ModelTapDataB::kGain,
+              "Model B, plain fp16 tensors: the joint fit");
+        Check(std::fabs(ModelTapDataB::kBiasStock - 0.160405776f) < 1e-9f, "the earlier fit's bias is the one that was in play");
+        bool differ = false;
+        for (int k = 0; k < 256; k++)
+            differ |= ModelTapDataB::kWeights[k] != ModelTapDataB::kWeightsStock[k];
+        Check(differ && ModelTapDataB::kBias != ModelTapDataB::kBiasStock, "the two Model B sets are different sets");
+        Check(ReadoutFor(2, 1).weights == nullptr, "no readout for a network without a profile");
+    }
+    Check(WriterLaunchFits(0, 139) && WriterLaunchFits(0, 97) && WriterLaunchFits(1, 71) && !WriterLaunchFits(1, 139) &&
+              !WriterLaunchFits(0, 71) && !WriterLaunchFits(0, 0) && !WriterLaunchFits(2, 71),
+          "writer launch numbers: A 97 or 139, B 71");
     Check(ProfileForSet(0x73489de9ca4ba309ull, 0) == ProfileForNet(0) && ProfileForSet(0x4beb29b5778793cbull, 0) == ProfileForNet(0),
           "Model A's two kernel sets are listed");
     Check(ProfileForSet(0x023e4904a1f30236ull, 1) == ProfileForNet(1), "Model B's kernel set is listed");
