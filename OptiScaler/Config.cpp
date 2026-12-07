@@ -1333,6 +1333,8 @@ void Config::ReadDlssNr()
     DlssNrProbeD3D11.set_from_config(readBool("DlssNr", "ProbeD3D11"));
     DlssNrFrameStats.set_from_config(readBool("DlssNr", "FrameStats"));
     DlssNrKernelProfile.set_from_config(readBool("DlssNr", "KernelProfile"));
+    DlssNrModelSkinMask.set_from_config(readBool("DlssNr", "ModelSkinMask"));
+    DlssNrModelSkinMaskAnyModel.set_from_config(readBool("DlssNr", "ModelSkinMaskAnyModel"));
     DlssNrDebugView.set_from_config(readUInt("DlssNr", "DebugView"));
     DlssNrCompare.set_from_config(readUInt("DlssNr", "Compare"));
     DlssNrCompareSplit.set_from_config(readFloat("DlssNr", "CompareSplit"));
@@ -1488,7 +1490,20 @@ void Config::ReadDlssNr()
     DlssNrSkinColour.set_from_config(readFloat("DlssNr", "SkinColour"));
     DlssNrEnvironmentDetail.set_from_config(readFloat("DlssNr", "EnvironmentDetail"));
     DlssNrEnvironmentColour.set_from_config(readFloat("DlssNr", "EnvironmentColour"));
+    DlssNrSkinScatter.set_from_config(readBool("DlssNr", "SkinScatter"));
+    DlssNrSkinScatterStrength.set_from_config(readFloat("DlssNr", "SkinScatterStrength"));
+    DlssNrSkinScatterRadius.set_from_config(readFloat("DlssNr", "SkinScatterRadius"));
+    DlssNrSkinScatterDetail.set_from_config(readFloat("DlssNr", "SkinScatterDetail"));
+    DlssNrSkinScatterRed.set_from_config(readFloat("DlssNr", "SkinScatterRed"));
     DlssNrShowSkinMask.set_from_config(readBool("DlssNr", "ShowSkinMask"));
+    DlssNrSkinMaskSource.set_from_config(readUInt("DlssNr", "SkinMaskSource"));
+    DlssNrSkinMaskStability.set_from_config(readFloat("DlssNr", "SkinMaskStability"));
+    DlssNrRegionLookMode.set_from_config(readUInt("DlssNr", "RegionLookMode"));
+    DlssNrRegionToneSkin.set_from_config(readFloat("DlssNr", "RegionToneSkin"));
+    DlssNrRegionStructureSkin.set_from_config(readFloat("DlssNr", "RegionStructureSkin"));
+    DlssNrRegionToneRest.set_from_config(readFloat("DlssNr", "RegionToneRest"));
+    DlssNrRegionStructureRest.set_from_config(readFloat("DlssNr", "RegionStructureRest"));
+    DlssNrRegionLookMaxGap.set_from_config(readFloat("DlssNr", "RegionLookMaxGap"));
     DlssNrDepthFade.set_from_config(readBool("DlssNr", "DepthFade"));
     DlssNrDepthFadeFarStart.set_from_config(readFloat("DlssNr", "DepthFadeFarStart"));
     DlssNrDepthFadeFarEnd.set_from_config(readFloat("DlssNr", "DepthFadeFarEnd"));
@@ -1644,6 +1659,9 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
                  GetBoolValue(c.DlssNrFrameStats.value_for_config()).c_str());
     out.SetValue("DlssNr", "KernelProfile",
                  GetBoolValue(c.DlssNrKernelProfile.value_for_config()).c_str());
+    out.SetValue("DlssNr", "ModelSkinMask", GetBoolValue(c.DlssNrModelSkinMask.value_for_config()).c_str());
+    out.SetValue("DlssNr", "ModelSkinMaskAnyModel",
+                 GetBoolValue(c.DlssNrModelSkinMaskAnyModel.value_for_config()).c_str());
     out.SetValue("DlssNr", "WhitePointFromExposure",
                  GetBoolValue(c.DlssNrWhitePointFromExposure.value_for_config()).c_str());
     out.SetValue("DlssNr", "DebugView", GetIntValue(c.DlssNrDebugView.value_for_config()).c_str());
@@ -1809,7 +1827,23 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "SkinColour", GetFloatValue(c.DlssNrSkinColour.value_for_config()).c_str());
     out.SetValue("DlssNr", "EnvironmentDetail", GetFloatValue(c.DlssNrEnvironmentDetail.value_for_config()).c_str());
     out.SetValue("DlssNr", "EnvironmentColour", GetFloatValue(c.DlssNrEnvironmentColour.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatter", GetBoolValue(c.DlssNrSkinScatter.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterStrength",
+                 GetFloatValue(c.DlssNrSkinScatterStrength.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterRadius", GetFloatValue(c.DlssNrSkinScatterRadius.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterDetail", GetFloatValue(c.DlssNrSkinScatterDetail.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinScatterRed", GetFloatValue(c.DlssNrSkinScatterRed.value_for_config()).c_str());
     out.SetValue("DlssNr", "ShowSkinMask", GetBoolValue(c.DlssNrShowSkinMask.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinMaskSource", GetIntValue(c.DlssNrSkinMaskSource.value_for_config()).c_str());
+    out.SetValue("DlssNr", "SkinMaskStability", GetFloatValue(c.DlssNrSkinMaskStability.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionLookMode", GetIntValue(c.DlssNrRegionLookMode.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionToneSkin", GetFloatValue(c.DlssNrRegionToneSkin.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionStructureSkin",
+                 GetFloatValue(c.DlssNrRegionStructureSkin.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionToneRest", GetFloatValue(c.DlssNrRegionToneRest.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionStructureRest",
+                 GetFloatValue(c.DlssNrRegionStructureRest.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionLookMaxGap", GetFloatValue(c.DlssNrRegionLookMaxGap.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFade", GetBoolValue(c.DlssNrDepthFade.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarStart", GetFloatValue(c.DlssNrDepthFadeFarStart.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarEnd", GetFloatValue(c.DlssNrDepthFadeFarEnd.value_for_config()).c_str());
@@ -2138,11 +2172,24 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("Pass3SkinStructure", DlssNrPass3SkinStructure),
         NR_PROFILE_FIELD("Pass3AutoMask", DlssNrPass3AutoMask),
         NR_PROFILE_FIELD("SkinProtection", DlssNrSkinProtection),
+        NR_PROFILE_FIELD("SkinMaskSource", DlssNrSkinMaskSource),
+        NR_PROFILE_FIELD("SkinMaskStability", DlssNrSkinMaskStability),
+        NR_PROFILE_FIELD("RegionLookMode", DlssNrRegionLookMode),
+        NR_PROFILE_FIELD("RegionToneSkin", DlssNrRegionToneSkin),
+        NR_PROFILE_FIELD("RegionStructureSkin", DlssNrRegionStructureSkin),
+        NR_PROFILE_FIELD("RegionToneRest", DlssNrRegionToneRest),
+        NR_PROFILE_FIELD("RegionStructureRest", DlssNrRegionStructureRest),
+        NR_PROFILE_FIELD("RegionLookMaxGap", DlssNrRegionLookMaxGap),
         NR_PROFILE_FIELD("SkinToneEnabled", DlssNrSkinToneEnabled),
         NR_PROFILE_FIELD("SkinDetail", DlssNrSkinDetail),
         NR_PROFILE_FIELD("SkinColour", DlssNrSkinColour),
         NR_PROFILE_FIELD("EnvironmentDetail", DlssNrEnvironmentDetail),
         NR_PROFILE_FIELD("EnvironmentColour", DlssNrEnvironmentColour),
+        NR_PROFILE_FIELD("SkinScatter", DlssNrSkinScatter),
+        NR_PROFILE_FIELD("SkinScatterStrength", DlssNrSkinScatterStrength),
+        NR_PROFILE_FIELD("SkinScatterRadius", DlssNrSkinScatterRadius),
+        NR_PROFILE_FIELD("SkinScatterDetail", DlssNrSkinScatterDetail),
+        NR_PROFILE_FIELD("SkinScatterRed", DlssNrSkinScatterRed),
         NR_PROFILE_FIELD("DepthFade", DlssNrDepthFade),
         NR_PROFILE_FIELD("DepthFadeFarStart", DlssNrDepthFadeFarStart),
         NR_PROFILE_FIELD("DepthFadeFarEnd", DlssNrDepthFadeFarEnd),

@@ -80,9 +80,8 @@ cbuffer Params : register(b0)
     // Resolve only: gOriginal is the game's own texture (still in gInputEncoding), not the encode's kept copy.
     uint  gOriginalIsGameColour;
     // Resolve only: the depth fade (DlssNr_DepthFade.h, Block, same order). gDepthFadeFlags bit 0 = on and the game's
-    // depth is bound in gDepth, bit 1 = depth runs the other way round (far is 0). The shared Superior resolve blobs
-    // keep the cbuffer they were built with.
-#if !defined(DLSSNR_SUPERIOR_HOST_RESOLVE)
+    // depth is bound in gDepth, bit 1 = depth runs the other way round (far is 0). The Superior resolve blobs declare
+    // the same fields (unread there) so that gSkinMaskModel below lands where the host writes it.
     uint  gDepthFadeFlags;
     uint  gDepthFadeWidth;   // the depth's valid region
     uint  gDepthFadeHeight;
@@ -95,6 +94,10 @@ cbuffer Params : register(b0)
     float gDepthFadeNearEnd;
     float gDepthFadeNearStrength;
     float gDepthFadeSkyStrength;
+#if !defined(VK_MODE)
+    // 1 = the skin controls read the model's mask (t6, DlssNr_SkinMask.h) instead of the colour test. Direct3D 12 only:
+    // the Vulkan build of this file is exactly what it was.
+    uint  gSkinMaskModel;
 #endif
 };
 
@@ -354,6 +357,25 @@ SamplerState        gLinear   : register(s0);  // so the edit can be read at a d
 [[vk::binding(8, 0)]]
 #endif
 Texture2D<float4>   gDepth    : register(t5);
+#endif
+
+// The skin weight at a pixel of this dispatch: the model's mask when gSkinMaskModel is set (the mask is one value per
+// pixel of the resolve; an input style pass works at the model's size, so the mask is read at the same place of the
+// picture), else the colour test on `displayRgb`. The Vulkan build keeps the colour test. t6 is free in Superior's
+// resolves too (their sixth slot is t5).
+#if !defined(VK_MODE)
+Texture2D<float>    gSkinMask : register(t6);
+float SkinWeightAt(uint2 pixel, float3 displayRgb)
+{
+    if (gSkinMaskModel == 0u)
+        return SkinColourWeight(displayRgb);
+    uint mw, mh;
+    gSkinMask.GetDimensions(mw, mh);
+    const float2 uv = (float2(pixel) + 0.5) / float2(max(gWidth, 1u), max(gHeight, 1u));
+    return saturate(gSkinMask.Load(int3(min((uint2) (uv * float2(mw, mh)), uint2(mw - 1u, mh - 1u)), 0)));
+}
+#else
+float SkinWeightAt(uint2 pixel, float3 displayRgb) { return SkinColourWeight(displayRgb); }
 #endif
 
 // Where the live exposure is read from. D3D12 binds it at t4. Vulkan has no such descriptor, so it
@@ -934,9 +956,9 @@ float3 ApplyReplaceGuard(float3 v, float3 nativeOriginal, float referenceLuma, f
 // The input styles' "faces only" weight of a stored proxy value: the skin-colour test on the colour as it would be
 // displayed, as the resolve's skin protection classifies the frame (a tone-mapped frame's stored values are that already;
 // a linear HDR frame's are decoded and sRGB-encoded first, so every proxy curve classifies alike).
-float StyleSkinWeight(float3 stored)
+float StyleSkinWeight(uint2 pixel, float3 stored)
 {
-    return SkinColourWeight(gPassthrough != 0 ? stored : LinearToSrgb(saturate(DecodeProxyToLinear(stored))));
+    return SkinWeightAt(pixel, gPassthrough != 0 ? stored : LinearToSrgb(saturate(DecodeProxyToLinear(stored))));
 }
 
 // Experimental input style ([DlssNr] InputStyle = 3), the smooth canvas: a cross bilateral filter over the
@@ -1071,7 +1093,7 @@ float4 SmoothCanvasPixel(uint2 pixel)
     float amount = saturate(gTransferStrength);
 
     if (gSkinProtection != 0)
-        amount *= StyleSkinWeight(storedCentre);
+        amount *= StyleSkinWeight(pixel, storedCentre);
 
     return float4(lerp(centre.rgb, smoothed, amount), centre.a);
 }
@@ -1564,7 +1586,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
 
         // Faces only (the style pass's SkinProtection): as much of the style as the pixel looks like skin
         if (gSkinProtection != 0)
-            hinted = lerp(c, hinted, StyleSkinWeight(c));
+            hinted = lerp(c, hinted, StyleSkinWeight(id.xy, c));
 
         gTarget[id.xy] = float4(saturate(hinted), centre.a);
         return;
@@ -1635,7 +1657,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
 
         // Faces only (the style pass's SkinProtection): as much of the style as the pixel looks like skin
         if (gSkinProtection != 0)
-            amount *= StyleSkinWeight(saturate(centre.rgb));
+            amount *= StyleSkinWeight(id.xy, saturate(centre.rgb));
 
         gTarget[id.xy] = float4(lerp(centre.rgb, painted, amount), centre.a);
         return;
@@ -2309,7 +2331,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         // Classify the untouched frame, never NR's recoloured output. Controls
         // attenuate the final edit, including replace mode and all model passes.
         float3 displayRgb = gPassthrough != 0 ? original : LinearToSrgb(saturate(original));
-        float mask = SkinColourWeight(displayRgb);
+        float mask = SkinWeightAt(id.xy, displayRgb);
         float detail = lerp(gEnvironmentDetail, gSkinDetail, mask);
         float colour = lerp(gEnvironmentColour, gSkinColour, mask);
         float baseY = dot(max(originalSample.rgb, 0.0), kLuma);
@@ -2317,11 +2339,30 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         float wantedY = lerp(baseY, editedY, detail);
         float3 baseChroma = originalSample.rgb / max(baseY, 1e-6);
         float3 editedChroma = result / max(editedY, 1e-6);
+        float3 wantedChroma = lerp(baseChroma, editedChroma, colour);
+        // Strengths above 1 push the model's own change further (the sliders go to 2). Both extensions only act where
+        // the strength is above 1, so everything at 1 or below is the same arithmetic as before. Detail: the luma lerp
+        // extrapolates, so it may not drop under half of the darker endpoint. Colour: the chroma change fades out on dark
+        // pixels (their chroma ratio is noise, and an extension there swings through neutral to the opposite hue) and each
+        // channel keeps at least half of the smaller endpoint. The fade is set in linear light relative to the white
+        // point (measured on skin that sits at 0.04..0.23 there); a passthrough (display-encoded) frame is brought to that
+        // light first, so the same fade means the same pixels in SDR and HDR.
+        if (detail > 1.0)
+            wantedY = max(wantedY, 0.5 * min(baseY, editedY));
+        if (colour > 1.0)
+        {
+            float guardLuma = min(baseY, editedY) / normScale;
+            if (gPassthrough != 0)
+                guardLuma = SrgbToLinear(guardLuma.xxx).x;
+            const float fade = smoothstep(0.02, 0.10, guardLuma);
+            wantedChroma = max(editedChroma + (colour - 1.0) * fade * (editedChroma - baseChroma),
+                               0.5 * min(baseChroma, editedChroma));
+        }
         // Exact endpoints avoid changing the default image or fully protected pixels.
         if (detail == 0.0 && colour == 0.0)
             result = originalSample.rgb;
         else if (detail != 1.0 || colour != 1.0)
-            result = ClampAp1(lerp(baseChroma, editedChroma, colour) * wantedY);
+            result = ClampAp1(wantedChroma * wantedY);
         if (gShowSkinMask != 0)
             result = mask.xxx * normScale;
     }

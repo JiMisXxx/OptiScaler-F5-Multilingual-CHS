@@ -62,7 +62,7 @@ class ProductionBase
 class ProductionCompose : public ProductionBase
 {
   public:
-    static constexpr uint32_t kSrvCount = 6, kUavCount = 2;
+    static constexpr uint32_t kSrvCount = 7, kUavCount = 2;
     FrameDescriptorHeap _frameHeaps[DLSSNR_NUM_OF_HEAPS];
     ID3D12Resource* _constantBuffers[DLSSNR_NUM_OF_HEAPS] {};
     uint32_t _heapIndex = 0, _numThreadsX = 8, _numThreadsY = 8;

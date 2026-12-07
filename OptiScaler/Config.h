@@ -426,7 +426,37 @@ class Config
     CustomOptional<float> DlssNrSkinColour { 1.0f };
     CustomOptional<float> DlssNrEnvironmentDetail { 1.0f };
     CustomOptional<float> DlssNrEnvironmentColour { 1.0f };
+    // Skin softening (mask-driven spiral blur of the NR output, model mask only; off by default). Radius is in pixels
+    // at 1152 output lines (scaled with the output height); all clamped where read (DlssNr_SkinScatter.h).
+    CustomOptional<bool> DlssNrSkinScatter { false };
+    CustomOptional<float> DlssNrSkinScatterStrength { 0.5f };
+    CustomOptional<float> DlssNrSkinScatterRadius { 11.0f };
+    CustomOptional<float> DlssNrSkinScatterDetail { 0.6f };
+    CustomOptional<float> DlssNrSkinScatterRed { 1.0f };
     CustomOptional<bool> DlssNrShowSkinMask { false };
+    // Where the skin controls' mask comes from: 0 auto (the model's mask when the model tap has a fresh one, else the
+    // colour test), 1 colour test, 2 the model's mask (colour test when there is none). Out of range reads as auto.
+    // The model's mask needs [DlssNr] ModelSkinMask=true (restart) and Direct3D 12. See
+    // shaders/dlssnr/DlssNr_SkinMask.h.
+    CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
+    // How steady the model's skin mask is held on a still picture: 0 = off (the raw scores, exactly as before), 1 = the
+    // steadiest. A running average of each token's score before the ramp; a moving or changing token takes the raw
+    // score at once. Out of range or not a number reads as 0.9. See shaders/dlssnr/DlssNr_SkinMask.h.
+    CustomOptional<float> DlssNrSkinMaskStability { 0.9f };
+    // Per-region Local tone / Local structure through the model's own per-pixel control texture (test, Direct3D 12,
+    // needs ModelSkinMask=true and the forwarder from the same release): 0 off, 1 on. On, the model runs in its mode B
+    // (Skin structure no longer applies) and the skin mask of the call before drives the texture (one frame of lag).
+    // The four multipliers scale the Local tone / Local structure sliders for skin and for the rest, 0..3 (the
+    // product is capped at 3).
+    // See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<uint32_t> DlssNrRegionLookMode { 0 };
+    CustomOptional<float> DlssNrRegionToneSkin { 1.0f };
+    CustomOptional<float> DlssNrRegionStructureSkin { 1.0f };
+    CustomOptional<float> DlssNrRegionToneRest { 1.0f };
+    CustomOptional<float> DlssNrRegionStructureRest { 1.0f };
+    // Largest difference between the skin value and the rest value of tone, and of structure, in the per-region look
+    // (model units, 0..3, 3 = no limit in effect). Not a number reads as 1. See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<float> DlssNrRegionLookMaxGap { 1.0f };
     // Depth fade: the final resolve keeps less of NR's result on faraway surfaces, very near ones and sky, from the
     // game's depth (off by default, and a no-op on a frame without depth). Distances are 0..1 on a log scale from the
     // near plane (see shaders/dlssnr/precompile/dlssnr_depthfade.hlsli); strengths are the share of NR's result kept,
@@ -587,6 +617,15 @@ class Config
     // Diagnostic: log which NVIDIA kernels an NR evaluation launches (fp8-named or the plain fp16 ones) and how the GPU
     // time splits between kernel groups. 3 evaluations out of every 240 are timestamped; off by default.
     CustomOptional<bool> DlssNrKernelProfile { false };
+
+    // Direct3D 12, and Direct3D 11 games whose Neural Rendering runs on the paired Direct3D 12 device (DLSS on 12, not
+    // run there yet): read a skin score per token from inside NVIDIA's Neural Rendering model while it runs
+    // (dlssnr/ModelTap.h). Read once at start. Nothing uses the scores yet; off by default.
+    CustomOptional<bool> DlssNrModelSkinMask { false };
+    // The model tap's reader tries any model whose launches pass its structural checks (default), tagged "unverified
+    // model" when it is not on the table of tested ones or has other weights; false reads only tested models with the
+    // stock weights, as before. Read once at start.
+    CustomOptional<bool> DlssNrModelSkinMaskAnyModel { true };
 
     // 0 off, 1 the picture the model was shown, 2 its raw answer, 3 what it changed, amplified.
     CustomOptional<uint32_t> DlssNrDebugView { 0 };

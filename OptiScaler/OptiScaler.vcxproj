@@ -316,6 +316,13 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   <ItemGroup>
     <ClInclude Include="dlssnr\DlssNr_StreamlinePicture.h" />
     <ClInclude Include="dlssnr\DlssNr_GpuLifetime.h" />
+    <ClInclude Include="dlssnr\ModelTap.h" />
+    <ClInclude Include="dlssnr\ModelTapCore.h" />
+    <ClInclude Include="dlssnr\ModelTapData.h" />
+    <ClInclude Include="dlssnr\ModelTapDataB.h" />
+    <ClInclude Include="dlssnr\ModelTapProfiles.h" />
+    <ClInclude Include="dlssnr\ModelTapKernel.h" />
+    <ClInclude Include="dlssnr\ModelTapRecKey.h" />
     <ClInclude Include="dlssnr\DlssNr_AllocatorEpochs.h" />
     <ClInclude Include="dlssnr\DlssNr_GuidedShaping.h" />
     <ClInclude Include="dlssnr\DlssNr_InterPassPolicy.h" />
@@ -1242,6 +1249,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\dlssnr\DlssNr_Views.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Contexts.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Retire.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinMask.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinPlausible.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_RegionLook.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinScatter.h" />
     <ClCompile Include="shaders\dlssnr\DlssNr_Vk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNr_LutVk.cpp" />
     <ClCompile Include="shaders\dlssnr\DlssNrDetailReuse_Vk.cpp" />
@@ -1260,6 +1271,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="dlssnr\DlssNr_Proxy.cpp" />
     <ClCompile Include="dlssnr\DlssNr_StreamlinePicture.cpp" />
     <ClCompile Include="dlssnr\DlssNr_GpuLifetime.cpp" />
+    <ClCompile Include="dlssnr\ModelTap.cpp" />
     <ClCompile Include="dlssnr\DlssNr_AllocatorEpochs.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Menu.cpp" />
     <ClCompile Include="dlssnr\DlssNrNative.cpp">

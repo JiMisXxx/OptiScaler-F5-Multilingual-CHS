@@ -112,6 +112,8 @@ ue_low_latency_input_smoke
 vulkan_route_rule_smoke
 xefg_dynamic_count_smoke
 xess_ue_decode_smoke
+model_tap_core_smoke
+model_tap_gen_smoke
 nr_profiles_smoke -- OptiScaler\Config.cpp
 
 # Shader tests: compile the live shader (D3DCompile, WARP) and check its answers
@@ -125,6 +127,16 @@ nr_native_blend_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
 # nr_residual_compare_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
 # nr_skin_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl
 nr_detail_stats_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr_detail_stats.hlsl
+nr_skin_mask_smoke
+nr_skin_plausible_smoke
+nr_skin_mask_gpu
+nr_region_look_smoke
+nr_region_look_gpu
+nr_skin_stability_smoke
+nr_skin_stability_gpu
+nr_skin_scatter_smoke
+nr_skin_scatter_gpu
+nr_skin_mask_shader_smoke -- OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl --host
 
 # Not run yet (follow-ups):
 # - nr_interpass_clamp_smoke, nr_multipass_feedback_smoke, nr_skin_shader_smoke crash (0xC0000005) on
