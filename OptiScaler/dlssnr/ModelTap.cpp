@@ -902,11 +902,12 @@ class Impl final : public Host
             o.verified[ps] = c.plan->act.verified;
             o.net[ps] = c.plan->act.net;
             o.elem[ps] = c.plan->act.elem;
-            // names the model: the file, its kernel set, the network and the storage (a map is judged per model)
+            // names the model: the file, the network and the storage (a map is judged per model). Not the kernel set:
+            // with the bottleneck reused, one model alternates between two of them
             unsigned long long k = 1469598103934665603ull;
             for (const char* s = c.self->mods_[c.plan->act.mod].name.c_str(); *s; ++s)
                 k = (k ^ (unsigned char) *s) * 1099511628211ull;
-            const unsigned long long parts[3] = { c.plan->act.set, (unsigned long long) c.plan->act.net,
+            const unsigned long long parts[2] = { (unsigned long long) c.plan->act.net,
                                                   (unsigned long long) c.plan->act.elem };
             for (unsigned long long x : parts)
                 for (int b = 0; b < 8; b++)

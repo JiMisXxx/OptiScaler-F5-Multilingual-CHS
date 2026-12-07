@@ -150,7 +150,7 @@ bool SkinScoresEnsure(ID3D12Device* device, unsigned int count)
 // into a readback buffer of ours; a copy is looked at kSamplesBehind samples later (32 fresh maps, long after the GPU
 // finished it; the copy is of the model's own score buffer, which no fence of ours covers), and its spatial coherence
 // goes to the rule. The verdict belongs to the model that made the map, not to a view: it lives outside the per-view
-// state (SwapView does not carry it), it is dropped when the model, its network, kernel set, storage or grid changes
+// state (SwapView does not carry it), it is dropped when the model, its network, storage or grid changes
 // (and in Shutdown), and a verified read (a listed kernel set and the stock weights) is never judged. The buffers are
 // made again when the grid grows (the old ones are parked until the GPU is done with them). Any failure here leaves the
 // rule as it was: it never stops the mask.

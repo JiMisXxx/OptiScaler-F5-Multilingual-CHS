@@ -309,7 +309,6 @@ struct Action
     int mod = 0, pass = 0;
     int net = 0;           // which network's readout: 0 = the main network (Model A), 1 = the small one (Model B)
     bool verified = false; // a kernel set on the table AND the stock weight records: the read is of a verified model
-    unsigned long long set = 0; // the kernel set of the evaluation shape (KernelSetHash)
     int elem = 1;          // bytes per value of the tensor: 1 = fp8 (stock kernels), 2 = fp16 (plain fp16 kernels)
     unsigned long long src = 0;
     unsigned ntok = 0, rows = 0, cols = 0;
@@ -1069,7 +1068,6 @@ inline void Tracker::OnLaunch(void* cl, const Launch& k, const FnInfo& fi, unsig
         act.net = net;
         act.elem = fi.elem;
         act.verified = verifiedRead;
-        act.set = s->setHash;
         act.src = ptr;
         act.ntok = ntok;
         act.rows = rows;

@@ -130,7 +130,7 @@ inline bool Feed(Plausibility& p, const Verdict& v)
 
 inline void Reset(Plausibility& p) { p = Plausibility(); }
 
-// The verdict belongs to one model: its file, kernel set, network and storage (modelKey from ModelTap::Output), the
+// The verdict belongs to one model: its file, network and storage (modelKey from ModelTap::Output), the
 // token grid, and whether the read is verified. When any of them changes the verdict starts over.
 inline unsigned long long VerdictKey(unsigned long long modelKey, uint32_t cols, uint32_t rows, bool verified)
 {

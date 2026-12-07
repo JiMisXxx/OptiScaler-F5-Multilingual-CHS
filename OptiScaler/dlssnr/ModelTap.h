@@ -89,7 +89,7 @@ struct Output
     unsigned long long evaluation = 0; // counts up with every read of this pass; 0 = nothing read yet
     int pass = 0;
     // What the latest read was made of. A verified read (a listed kernel set and the stock weight records) never needs
-    // a second opinion; the others may be judged. modelKey names the model (file, kernel set, network, storage): a
+    // a second opinion; the others may be judged. modelKey names the model (file, network, storage): a
     // verdict about a map belongs to it and is dropped when it changes.
     bool verified = false;
     int net = -1; // 0 = Model A, 1 = Model B
