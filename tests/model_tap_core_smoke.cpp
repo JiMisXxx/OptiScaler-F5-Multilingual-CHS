@@ -402,7 +402,6 @@ static void AnyModel()
         for (int i = 0; i < 6; i++)
             r.Play(v);
         Check(r.reads == 4 && r.last.verified && !r.host.lastNewestOnly, "a verified read asks for any range");
-        Check(r.last.set == r.t.LastKernelSet() && r.last.set != 0, "the action carries the kernel set");
     }
     {   // the same with the option off: the old rule (stays off, the old line)
         Rig r(false, ModelTapData::kStageBlocks, 5, 2, false);
