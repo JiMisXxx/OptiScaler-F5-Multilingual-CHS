@@ -475,6 +475,21 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader.h" />
     <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Dx11.h" />
     <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_natural_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_crisp_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_natural_fp16_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_crisp_fp16_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_natural_Shader_Dx11.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_crisp_Shader_Dx11.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_natural_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_crisp_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_natural_fp16_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_crisp_fp16_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_v4s3_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_v4s3_fp16_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_v4s3_Shader_Dx11.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_v4s3_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\optisharpen_v4s3_fp16_Shader_Vk.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader_Dx11.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader_Vk.h" />
@@ -1317,6 +1332,20 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <None Include="shaders\magnifier\precompile\Magnifier_Shader_Vk.spv" />
     <None Include="Source.def" />
   </ItemGroup>
+  <ItemGroup>
+    <SharpenSource Include="shaders\rcas\precompile\*.hlsl" />
+  </ItemGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <Target Name="CompileSharpenShaders" BeforeTargets="ClCompile"
+          Inputs="@(SharpenSource);$(ProjectDir)..\tools\compile_sharpen_shaders.ps1;$(ProjectDir)shaders\shader_tools\dxc.exe;$(ProjectDir)shaders\shader_tools\fxc.exe"
+          Outputs="$(IntDir)sharpen-bytecode\compiled.stamp">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\tools\compile_sharpen_shaders.ps1&quot; -OutputDirectory &quot;$(IntDir)sharpen-bytecode&quot;" />
+    <Touch Files="$(IntDir)sharpen-bytecode\compiled.stamp" AlwaysCreate="true" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

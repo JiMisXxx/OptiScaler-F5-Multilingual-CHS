@@ -21,6 +21,9 @@ class RCAS_Vk : public Shader_Vk, public RCAS_Common
     VkPipeline _pipelineDASDA = VK_NULL_HANDLE;
     VkPipeline _pipelineBaba = VK_NULL_HANDLE;
     bool _babaFallbackLogged = false;
+    VkPipeline _pipelineOpti[kOptiVariantCount] = {};
+    bool _optiPipelineAttempted[kOptiVariantCount] = {};
+    bool _optiFallbackLogged = false;
 
     void UpdateDescriptorSet(VkDescriptorBufferInfo bufferInfo, int setIndex, VkImageView inputView,
                              VkImageView motionView, VkImageView outputView);
@@ -35,8 +38,14 @@ class RCAS_Vk : public Shader_Vk, public RCAS_Common
                                const VkImageInfo& InMotionVectorsInfo, const VkImageInfo& OutResourceInfo,
                                VkImageInfo* InDepthInfo, bool isDAS);
 
+    VkPipeline EnsureOptiPipeline(int InVariant);
+
     bool DispatchBaba(VkCommandBuffer InCmdList, RcasConstants InConstants, const VkImageInfo& InResourceInfo,
                       const VkImageInfo& InMotionVectorsInfo, const VkImageInfo& OutResourceInfo);
+
+    bool DispatchOpti(VkPipeline InPipeline, VkCommandBuffer InCmdList, RcasConstants InConstants,
+                      const VkImageInfo& InResourceInfo, const VkImageInfo& InMotionVectorsInfo,
+                      const VkImageInfo& OutResourceInfo);
 
   public:
     RCAS_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice);

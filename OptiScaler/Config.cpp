@@ -768,6 +768,12 @@ bool Config::Reload(std::filesystem::path iniPath)
             if (auto setting = readInt("CAS", "BabaDebugView"); setting.has_value())
                 BabaDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
 
+            if (auto setting = readInt("CAS", "OptiSharpenModel"); setting.has_value())
+                OptiSharpenModel.set_from_config(std::clamp(setting.value(), 0, 5));
+
+            if (auto setting = readInt("CAS", "OptiSharpenDebugView"); setting.has_value())
+                OptiSharpenDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
+
             MotionSharpnessDebug.set_from_config(readBool("CAS", "SharpenerDebug"));
         }
 
@@ -2827,6 +2833,9 @@ bool Config::SaveIni()
         ini.SetValue("CAS", "BabaModel", GetIntValue(Instance()->BabaModel.value_for_config()).c_str());
         ini.SetValue("CAS", "BabaEdgeResponse", GetFloatValue(Instance()->BabaEdgeResponse.value_for_config()).c_str());
         ini.SetValue("CAS", "BabaDebugView", GetIntValue(Instance()->BabaDebugView.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenModel", GetIntValue(Instance()->OptiSharpenModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenDebugView",
+                     GetIntValue(Instance()->OptiSharpenDebugView.value_for_config()).c_str());
 
         ini.SetValue("CAS", "SharpenerDebug",
                      GetBoolValue(Instance()->MotionSharpnessDebug.value_for_config()).c_str());

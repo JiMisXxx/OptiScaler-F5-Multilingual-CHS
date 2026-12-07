@@ -123,9 +123,18 @@ class RCAS_Common
     // The constant buffers are made with the size of InternalConstantsDA
     static_assert(sizeof(InternalConstantsBaba) <= sizeof(InternalConstantsDA));
 
+    static constexpr int kOptiVariantCount = 6;
+    static constexpr int kOptiDx11ModelCount = 3;
+
+    static const char* OptiVariantName(int InVariant);
+    static int OptiFp32FallbackVariant(int InVariant);
+    static int OptiDx11SlotForVariant(int InVariant);
+    static bool ShouldSkipNoOpSharpen(SharpenShader InShader, const RcasConstants& InConstants, bool InPlace);
+
     void FillMotionConstants(InternalConstants& OutConstants, const RcasConstants& InConstants);
     void FillMotionConstants(InternalConstantsDA& OutConstants, const RcasConstants& InConstants);
     void FillMotionConstants(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants);
+    void FillMotionConstantsOpti(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants);
 
   private:
     // Written by Dispatch, read by the present hooks

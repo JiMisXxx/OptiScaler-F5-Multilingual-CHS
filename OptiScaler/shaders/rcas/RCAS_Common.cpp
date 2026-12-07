@@ -41,6 +41,9 @@ void RCAS_Common::SetTimedShader(SharpenShader InShader)
     case SharpenShader::BabaNeural:
         name = "Neural (BaBa)";
         break;
+    case SharpenShader::OptiSharpen:
+        name = "OptiSharpen";
+        break;
     default:
         break;
     }
@@ -98,6 +101,107 @@ void RCAS_Common::FillMotionConstants(InternalConstantsBaba& OutConstants, const
     OutConstants.MvScaleY = InConstants.MvScaleY;
 
     // No motion texture, nothing to read the motion from
+    OutConstants.DynamicSharpenEnabled = (Config::Instance()->MotionSharpnessEnabled.value_or_default() &&
+                                          OutConstants.MotionWidth > 0 && OutConstants.MotionHeight > 0)
+                                             ? 1
+                                             : 0;
+    OutConstants.Debug = Config::Instance()->MotionSharpnessDebug.value_or_default() ? 1 : 0;
+    OutConstants.MotionSharpness = Config::Instance()->MotionSharpness.value_or_default();
+    OutConstants.MotionThreshold = Config::Instance()->MotionThreshold.value_or_default();
+    OutConstants.MotionScaleLimit = Config::Instance()->MotionScaleLimit.value_or_default();
+
+    OutConstants.DisplaySizeMV =
+        (OutConstants.MotionWidth == OutConstants.OutputWidth && OutConstants.MotionHeight == OutConstants.OutputHeight)
+            ? 1
+            : 0;
+}
+
+const char* RCAS_Common::OptiVariantName(int InVariant)
+{
+    switch (InVariant)
+    {
+    case 0:
+        return "Natural D10 fp32";
+    case 1:
+        return "Crisp D10 p50 fp32";
+    case 2:
+        return "Natural D10 fp16 packed";
+    case 3:
+        return "Crisp D10 p50 fp16 packed";
+    case 4:
+        return "Natural V4s3 fp32";
+    case 5:
+        return "Natural V4s3 fp16 packed";
+    default:
+        return "Natural D10 fp32";
+    }
+}
+
+int RCAS_Common::OptiFp32FallbackVariant(int InVariant)
+{
+    switch (InVariant)
+    {
+    case 2:
+        return 0;
+    case 3:
+        return 1;
+    case 5:
+        return 4;
+    default:
+        return -1;
+    }
+}
+
+int RCAS_Common::OptiDx11SlotForVariant(int InVariant)
+{
+    switch (std::clamp(InVariant, 0, kOptiVariantCount - 1))
+    {
+    case 1:
+    case 3:
+        return 1;
+    case 4:
+    case 5:
+        return 2;
+    default:
+        return 0;
+    }
+}
+
+bool RCAS_Common::ShouldSkipNoOpSharpen(SharpenShader InShader, const RcasConstants& InConstants, bool InPlace)
+{
+    // de-turbo A5: skip dispatching a no-op sharpen pass when output is in-place, sharpness is 0, and all debug views are off
+    if (!InPlace || InConstants.Sharpness != 0.0f || InShader == SharpenShader::DepthAware ||
+        InShader == SharpenShader::LocalContrastDepthAware)
+        return false;
+    auto* cfg = Config::Instance();
+    if (cfg->MotionSharpnessEnabled.value_or_default())
+        return false;
+    if (cfg->MotionSharpnessDebug.value_or_default())
+        return false;
+    if (InShader == SharpenShader::BabaNeural && cfg->BabaDebugView.value_or_default() != 0)
+        return false;
+    if (InShader == SharpenShader::OptiSharpen && cfg->OptiSharpenDebugView.value_or_default() != 0)
+        return false;
+    if (cfg->DAClampOutput.value_or(false))
+        return false;
+    return true;
+}
+
+void RCAS_Common::FillMotionConstantsOpti(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants)
+{
+    OutConstants.Sharpness = InConstants.Sharpness * 2.0f;
+    OutConstants.EdgeResponse = 0.0f;
+    const int variant = std::clamp(Config::Instance()->OptiSharpenModel.value_or_default(), 0, kOptiVariantCount - 1);
+    OutConstants.Model = (variant == 1 || variant == 3) ? 1 : 0;
+    OutConstants.ViewMode = std::clamp(Config::Instance()->OptiSharpenDebugView.value_or_default(), 0, 2);
+
+    // OptiSharpen is scale-equivariant across SDR, scRGB, linear HDR, and pre-tonemap
+    OutConstants.HdrInput = 0;
+    OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(false) ? 1 : 0;
+
+    OutConstants.MvScaleX = InConstants.MvScaleX;
+    OutConstants.MvScaleY = InConstants.MvScaleY;
+
     OutConstants.DynamicSharpenEnabled = (Config::Instance()->MotionSharpnessEnabled.value_or_default() &&
                                           OutConstants.MotionWidth > 0 && OutConstants.MotionHeight > 0)
                                              ? 1
