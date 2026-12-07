@@ -25,6 +25,13 @@ It also serves the Neural Rendering "Model weights" sets. The model DLL reads it
 from `<folder>\<RESOURCE>.<CRC32 of the stock resource>.bin`. A file is used only when its CRC and size match
 the DLL it is read by, otherwise the DLL's own weights are used and a line is logged.
 
+A set may hold `<RESOURCE>.<CRC32>.diff` instead of the full `.bin`: a file with only what the set changed compared with
+the weights in the player's own model DLL (layout in `OptiScaler/dlssnr/DlssNr_WeightsDiff.h`: header with sizes and two
+CRCs, then the byte-wise difference packed with the Windows Compression API, LZMS). The forwarder adds it to the DLL's
+resource in memory and serves the result like a full file. A `.bin` wins when both are there. The file is checked
+against the real resource (sizes, the DLL's CRC, the CRC of the rebuilt weights); on any failure, including running out
+of memory, the DLL's own weights are used and a line says why. Older forwarders ignore `.diff` files and run stock.
+
 Exports:
 
 - `dlssnr_weights_select2(dirA, dirB)`: `WEIGHTS_HT` or `WEIGHTS_PL` (some modified DLSS-NR DLLs) = Model A, Preset A, is served from `dirA`,

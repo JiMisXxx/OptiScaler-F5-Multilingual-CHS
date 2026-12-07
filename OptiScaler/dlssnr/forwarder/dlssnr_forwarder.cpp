@@ -20,15 +20,21 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <new>
+
+#include "../DlssNr_WeightsDiff.h"
 
 // Model weights selector. The model reads its weights when a feature is
 // created: FindResourceA(module, "WEIGHTS_...", RT_RCDATA), LoadResource, LockResource, SizeofResource. Only this
 // module's import table is patched (no global hook); when the host has selected a weight set folder, a resource
 // is answered from <folder>\<name>.<CRC32 of the stock resource, 8 hex>.bin. The CRC ties a file to the exact
 // stock data it was made from (some modified DLSS-NR DLLs keep the names but store the records in another layout), and
-// the file must be the stock size. Anything else -> the stock weights and a log line. The DLL on disk is never changed.
+// the file must be the stock size. A set may instead hold <name>.<CRC>.diff: only what the set changed, added in
+// memory to the resource of the DLL being read (DlssNr_WeightsDiff.h); a .bin wins when both are there. Anything else
+// -> the stock weights and a log line. The DLL on disk is never changed.
 // The patch is on the loaded module: in a game that loads the same nvngx_dlssnr.dll for its own Neural Rendering,
 // features the game creates after a set is chosen get the set too.
 namespace nrweights
@@ -55,26 +61,7 @@ void log(const std::string& line)
         g_log += line + "\n";
 }
 
-unsigned crc32(const unsigned char* data, size_t size)
-{
-    static unsigned table[256];
-    static std::once_flag once;
-    std::call_once(once,
-                   []
-                   {
-                       for (unsigned i = 0; i < 256; i++)
-                       {
-                           unsigned c = i;
-                           for (int k = 0; k < 8; k++)
-                               c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-                           table[i] = c;
-                       }
-                   });
-    unsigned c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < size; i++)
-        c = table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
+unsigned crc32(const unsigned char* data, size_t size) { return DlssNr::WeightsDiff::Crc32(data, size); }
 
 std::string narrow(const std::wstring& w)
 {
@@ -133,7 +120,105 @@ const std::vector<unsigned char>* readFile(const std::wstring& path, DWORD expec
     return &(g_files[path] = std::move(data));
 }
 
+// Unpacks a difference file's payload with the Windows Compression API (LZMS); cabinet.dll is loaded on first use,
+// so the forwarder has no link dependency on it and a system without it just runs stock weights.
+bool unpackLzms(const unsigned char* packed, size_t size, unsigned char* out, size_t outSize)
+{
+    using PFN_Create = BOOL(WINAPI*)(DWORD, void*, void**);
+    using PFN_Decompress = BOOL(WINAPI*)(void*, const void*, SIZE_T, void*, SIZE_T, SIZE_T*);
+    using PFN_Close = BOOL(WINAPI*)(void*);
+    static HMODULE cabinet = LoadLibraryExW(L"cabinet.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (cabinet == nullptr)
+        return false;
+    const auto create = (PFN_Create) GetProcAddress(cabinet, "CreateDecompressor");
+    const auto decompress = (PFN_Decompress) GetProcAddress(cabinet, "Decompress");
+    const auto close = (PFN_Close) GetProcAddress(cabinet, "CloseDecompressor");
+    if (!create || !decompress || !close)
+        return false;
+    void* handle = nullptr;
+    if (!create(5 /*COMPRESS_ALGORITHM_LZMS*/, nullptr, &handle))
+        return false;
+    SIZE_T got = 0;
+    const BOOL ok = decompress(handle, packed, size, out, outSize, &got);
+    close(handle);
+    return ok && got == outSize;
+}
+
+// A difference file: read, checked and added to the model's own weights. Same contract as readFile (kept for the
+// process, keyed by path); `why` says what was wrong when the result is Failed.
+const std::vector<unsigned char>* readDiff(const std::wstring& path, const unsigned char* stock, DWORD size,
+                                           unsigned stockCrc, Read& result, std::string& why)
+{
+    auto found = g_files.find(path);
+    if (found != g_files.end())
+    {
+        result = Read::Ok;
+        return &found->second;
+    }
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        result = Read::Missing;
+        return nullptr;
+    }
+    result = Read::Failed;
+    LARGE_INTEGER onDisk {};
+    // The size is bounded by the model's real resource before anything is allocated
+    if (!GetFileSizeEx(file, &onDisk) || onDisk.QuadPart < 0)
+        why = "could not be read";
+    else if ((unsigned long long) onDisk.QuadPart > DlssNr::WeightsDiff::MaxFileSize(size))
+        why = "is too large for the model's weights";
+    else
+    {
+        std::vector<unsigned char> packed((size_t) onDisk.QuadPart);
+        DWORD got = 0;
+        if (!ReadFile(file, packed.data(), (DWORD) packed.size(), &got, nullptr) || got != packed.size())
+            why = "could not be read";
+        else
+        {
+            std::vector<unsigned char> rebuilt;
+            const auto status =
+                DlssNr::WeightsDiff::Rebuild(packed.data(), packed.size(), stock, size, stockCrc, unpackLzms, rebuilt);
+            if (status == DlssNr::WeightsDiff::Status::Ok)
+            {
+                CloseHandle(file);
+                result = Read::Ok;
+                return &(g_files[path] = std::move(rebuilt));
+            }
+            why = DlssNr::WeightsDiff::Reason(status);
+        }
+    }
+    CloseHandle(file);
+    return nullptr;
+}
+
+HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type);
+
+// No exception may leave this hook: it runs inside the model DLL's own frames. Out of memory while reading or
+// rebuilding a set (or anything else unexpected) means the model's own weights and a log line.
 HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
+{
+    try
+    {
+        return hookFindResource(module, name, type);
+    }
+    catch (...)
+    {
+        try
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_served.erase(LoadResource(module, FindResourceA(module, name, type)));
+            log(std::string("weights, read ") + (IS_INTRESOURCE(name) ? "?" : name) +
+                ": stock (an error while reading the set, most likely not enough memory)");
+        }
+        catch (...)
+        {
+        }
+        return FindResourceA(module, name, type);
+    }
+}
+
+HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
 {
     HRSRC resource = FindResourceA(module, name, type);
     if (resource == nullptr || IS_INTRESOURCE(name) || type != MAKEINTRESOURCEA(10) ||
@@ -186,7 +271,27 @@ HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
     }
     else if (result == Read::Missing)
     {
-        log(head + "stock (no " + narrow(path) + ")");
+        // No full file: a difference file for the same resource and DLL
+        char diffName[96];
+        snprintf(diffName, sizeof(diffName), "%s.%08X.diff", name, crc->second);
+        const std::wstring diffPath = setDir + L"\\" + std::wstring(diffName, diffName + strlen(diffName));
+        Read diffResult = Read::Failed;
+        std::string why;
+        const auto started = std::chrono::steady_clock::now();
+        const auto* rebuilt = readDiff(diffPath, stock, size, crc->second, diffResult, why);
+        if (rebuilt != nullptr)
+        {
+            g_served[handle] = rebuilt->data();
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+                    .count();
+            log(head + "served " + narrow(diffPath) + " (rebuilt from the model's own weights, " + std::to_string(ms) +
+                " ms)");
+        }
+        else if (diffResult == Read::Missing)
+            log(head + "stock (no " + narrow(path) + " and no " + narrow(diffPath) + ")");
+        else
+            log(head + "stock (" + narrow(diffPath) + " " + why + ")");
     }
     else if (result == Read::WrongSize)
     {
