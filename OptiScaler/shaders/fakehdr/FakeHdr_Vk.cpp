@@ -48,7 +48,7 @@ FakeHdr_Vk::FakeHdr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice I
 }
 
 bool FakeHdr_Vk::Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResourceInfo,
-                          const VkImageInfo& OutResourceInfo, FakeHdrSettings settings)
+                          const VkImageInfo& OutResourceInfo, FakeHdrSettings settings, const FakeHdrRegion& region)
 {
     if (!_init || InCmdList == VK_NULL_HANDLE)
         return false;
@@ -58,12 +58,25 @@ bool FakeHdr_Vk::Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResour
     _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
 
     FakeHdrConstants constants {};
-    constants.OutputWidth = OutResourceInfo.Width;
-    constants.OutputHeight = OutResourceInfo.Height;
+    // The dispatch covers the look's rectangle: the source image's (the intermediate holds the view
+    // at its origin), or the view the caller named
+    constants.OutputWidth = region.Width != 0 ? region.Width : InResourceInfo.Width;
+    constants.OutputHeight = region.Height != 0 ? region.Height : InResourceInfo.Height;
+    constants.OutputOffsetX = region.X;
+    constants.OutputOffsetY = region.Y;
     constants.Power = settings.Power;
     constants.Radius1 = settings.Radius1;
     constants.Radius2 = settings.Radius2;
     constants.LinearInput = settings.LinearInput ? 1u : 0u;
+    constants.LinearWhite = settings.LinearWhite;
+
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        LOG_INFO("[{0}] first dispatch: {1}x{2}, Power {3:.2f}, radii {4:.2f}/{5:.2f}", _name, constants.OutputWidth,
+                 constants.OutputHeight, constants.Power, constants.Radius1, constants.Radius2);
+    }
 
     const auto bufferInfo = WriteConstants(&constants, sizeof(FakeHdrConstants));
 

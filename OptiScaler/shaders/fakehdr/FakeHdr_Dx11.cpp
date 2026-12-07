@@ -19,7 +19,7 @@ bool FakeHdr_Dx11::InitializeViews(ID3D11Texture2D* InResource, ID3D11Texture2D*
 }
 
 bool FakeHdr_Dx11::Dispatch(ID3D11DeviceContext* InContext, ID3D11Texture2D* InResource, ID3D11Texture2D* OutResource,
-                            FakeHdrSettings settings)
+                            FakeHdrSettings settings, const FakeHdrRegion& region)
 {
     if (!_init || InContext == nullptr || InResource == nullptr || OutResource == nullptr)
         return false;
@@ -34,12 +34,25 @@ bool FakeHdr_Dx11::Dispatch(ID3D11DeviceContext* InContext, ID3D11Texture2D* InR
     FakeHdrConstants constants {};
     D3D11_TEXTURE2D_DESC outDesc {};
     OutResource->GetDesc(&outDesc);
-    constants.OutputWidth = outDesc.Width;
-    constants.OutputHeight = outDesc.Height;
+    // The dispatch covers the look's rectangle: the whole resource, or the view the caller named
+    // (the D3D11-on-D3D12 bridge looks one view of a game texture that holds more than it)
+    constants.OutputWidth = region.Width != 0 ? region.Width : outDesc.Width;
+    constants.OutputHeight = region.Height != 0 ? region.Height : outDesc.Height;
+    constants.OutputOffsetX = region.X;
+    constants.OutputOffsetY = region.Y;
     constants.Power = settings.Power;
     constants.Radius1 = settings.Radius1;
     constants.Radius2 = settings.Radius2;
     constants.LinearInput = settings.LinearInput ? 1u : 0u;
+    constants.LinearWhite = settings.LinearWhite;
+
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        LOG_INFO("[{0}] first dispatch: {1}x{2}, Power {3:.2f}, radii {4:.2f}/{5:.2f}", _name, constants.OutputWidth,
+                 constants.OutputHeight, constants.Power, constants.Radius1, constants.Radius2);
+    }
 
     D3D11_MAPPED_SUBRESOURCE mappedResource {};
     auto hr = InContext->Map(_constantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);

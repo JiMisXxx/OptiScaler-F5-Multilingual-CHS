@@ -20,7 +20,7 @@ class FakeHdr_Vk : public Shader_Vk
     bool OutputSupported(VkFormat format) const { return _anyFormat || format == VK_FORMAT_R16G16B16A16_SFLOAT; }
 
     bool Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResourceInfo, const VkImageInfo& OutResourceInfo,
-                  FakeHdrSettings settings);
+                  FakeHdrSettings settings, const FakeHdrRegion& region = {});
 
     bool CreateImageResource(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t width, uint32_t height,
                              VkFormat format, VkImageUsageFlags usage)

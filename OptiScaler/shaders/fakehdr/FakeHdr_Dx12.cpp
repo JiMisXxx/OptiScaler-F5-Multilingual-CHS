@@ -26,7 +26,7 @@ void FakeHdr_Dx12::SetBufferState(ID3D12GraphicsCommandList* InCommandList, D3D1
 }
 
 bool FakeHdr_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InResource,
-                            ID3D12Resource* OutResource, FakeHdrSettings settings)
+                            ID3D12Resource* OutResource, FakeHdrSettings settings, const FakeHdrRegion& region)
 {
     if (!_init || _device == nullptr || InCmdList == nullptr || InResource == nullptr || OutResource == nullptr)
         return false;
@@ -44,12 +44,16 @@ bool FakeHdr_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource
 
     FakeHdrConstants constants {};
     auto outDesc = OutResource->GetDesc();
-    constants.OutputWidth = (uint32_t) outDesc.Width;
-    constants.OutputHeight = outDesc.Height;
+    // The dispatch covers the look's rectangle: the whole resource, or the view the caller named
+    constants.OutputWidth = region.Width != 0 ? region.Width : (uint32_t) outDesc.Width;
+    constants.OutputHeight = region.Height != 0 ? region.Height : outDesc.Height;
+    constants.OutputOffsetX = region.X;
+    constants.OutputOffsetY = region.Y;
     constants.Power = settings.Power;
     constants.Radius1 = settings.Radius1;
     constants.Radius2 = settings.Radius2;
     constants.LinearInput = settings.LinearInput ? 1u : 0u;
+    constants.LinearWhite = settings.LinearWhite;
 
     static bool logged = false;
     if (!logged)
@@ -71,9 +75,9 @@ bool FakeHdr_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource
     InCmdList->SetPipelineState(_pipelineState);
     InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
 
-    auto inDesc = InResource->GetDesc();
-    UINT dispatchWidth = static_cast<UINT>((inDesc.Width + InNumThreadsX - 1) / InNumThreadsX);
-    UINT dispatchHeight = (inDesc.Height + InNumThreadsY - 1) / InNumThreadsY;
+    // The look's rectangle decides the thread grid: threads outside it return in the shader
+    UINT dispatchWidth = static_cast<UINT>((constants.OutputWidth + InNumThreadsX - 1) / InNumThreadsX);
+    UINT dispatchHeight = (constants.OutputHeight + InNumThreadsY - 1) / InNumThreadsY;
     InCmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
 
     return true;

@@ -15,7 +15,7 @@ class FakeHdr_Dx11 : public Shader_Dx11
   public:
     bool CreateBufferResource(ID3D11Device* InDevice, ID3D11Resource* InSource);
     bool Dispatch(ID3D11DeviceContext* InContext, ID3D11Texture2D* InResource, ID3D11Texture2D* OutResource,
-                  FakeHdrSettings settings);
+                  FakeHdrSettings settings, const FakeHdrRegion& region = {});
 
     FakeHdr_Dx11(std::string InName, ID3D11Device* InDevice);
 

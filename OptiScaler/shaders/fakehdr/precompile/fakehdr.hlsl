@@ -5,7 +5,11 @@
 //
 // The original works on display-referred SDR values. A game can render linearly even on an
 // SDR monitor (RDR2 does), so LinearInput applies the same look in display space and returns
-// to linear, carrying highlights above 1.0 through unchanged.
+// to linear, carrying highlights above the white level through unchanged.
+//
+// The dispatch covers the look's rectangle (OutputWidth x Height); the source holds it at its
+// own origin and the destination is written where it sits (OutputOffset), so a bridge can look
+// one view of a game texture that holds more than it and leave the rest as the game had it.
 
 #ifdef VK_MODE
 cbuffer Params : register(b0, space0)
@@ -19,8 +23,9 @@ cbuffer Params : register(b0)
     float Radius1;
     float Radius2;
     uint LinearInput;
-    float _pad0;
-    float _pad1;
+    float LinearWhite;
+    uint OutputOffsetX;
+    uint OutputOffsetY;
 };
 
 #ifdef VK_MODE
@@ -47,9 +52,10 @@ static const float2 kOffsets[8] = {
 };
 
 // A linear game image is brought to display space for the look and taken back afterwards.
-// Values above 1 are clipped here but restored from the original texel by CSMain.
-float3 ToLook(float3 value) { return LinearInput ? pow(saturate(value), 1.0f / 2.2f) : value; }
-float3 FromLook(float3 value) { return LinearInput ? pow(saturate(value), 2.2f) : value; }
+// White is LinearWhite in the picture's linear units (1.0, or the game's pre-exposure when it
+// hands one). Values above it are clipped here but restored from the original texel by CSMain.
+float3 ToLook(float3 value) { return LinearInput ? pow(saturate(value / LinearWhite), 1.0f / 2.2f) : value; }
+float3 FromLook(float3 value) { return LinearInput ? pow(saturate(value), 2.2f) * LinearWhite : value; }
 
 // The original uses a linear sampler. The four loads here give the same bilinear result and
 // keep the pass free of sampler state in every backend.
@@ -81,7 +87,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
     float4 src = Source.Load(int3(int2(id.xy), 0));
     float3 color = ToLook(src.rgb);
-    float3 highlights = LinearInput ? max(src.rgb - 1.0f, 0.0f) : 0.0f;
+    float3 highlights = LinearInput ? max(src.rgb - LinearWhite, 0.0f) : 0.0f;
 
     float3 bloom1 = 0.0f;
     float3 bloom2 = 0.0f;
@@ -96,7 +102,9 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     bloom2 *= 0.01f;
 
     float3 hdr = (color + (bloom2 - bloom1)) * (Radius2 - Radius1);
-    float3 result = saturate(pow(abs(color + hdr), abs(Power)) + hdr);
+    // pow(0, 0) is a NaN on some hardware (Power 0 on pure black); every other value at it gives
+    // 1, so the floor keeps the black pixels from being the only poisoned ones.
+    float3 result = saturate(pow(max(abs(color + hdr), 1e-6f), abs(Power)) + hdr);
 
-    Dest[id.xy] = float4(FromLook(result) + highlights, src.a);
+    Dest[int2(id.xy) + int2(OutputOffsetX, OutputOffsetY)] = float4(FromLook(result) + highlights, src.a);
 }
