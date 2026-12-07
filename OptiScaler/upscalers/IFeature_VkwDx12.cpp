@@ -2225,7 +2225,8 @@ IFeature_VkwDx12::~IFeature_VkwDx12()
     }
 }
 
-void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* InView)
+void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* InView,
+                                    NVSDK_NGX_Parameter* InParameters)
 {
     if (FakeHdr == nullptr || !Config::Instance()->FakeHdrEnabled.value_or_default() ||
         vkOut.VkSourceImage == VK_NULL_HANDLE || vkOut.VkSourceImageView == VK_NULL_HANDLE)
@@ -2245,10 +2246,19 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
         return;
     }
 
+    // Only the view's rectangle: the game image can hold more than this view (dynamic resolution in a
+    // larger target, side by side views), and the rest must keep the game's pixels. The intermediate
+    // is the size of the view and holds it at its own origin; the dispatch writes back where it sits.
     const VkImageUsageFlags intermediateUsage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    if (!FakeHdr->CreateImageResource(VulkanDevice, VulkanPhysicalDevice, vkOut.Width, vkOut.Height, vkOut.Format,
+    const VkOffset2D offset = InView ? VkOffset2D { (int32_t) InView->X, (int32_t) InView->Y } : VkOffset2D {};
+    const VkExtent2D extent =
+        InView ? VkExtent2D { InView->Width, InView->Height } : VkExtent2D { vkOut.Width, vkOut.Height };
+    const FakeHdrRegion region { InView ? InView->X : 0u, InView ? InView->Y : 0u, InView ? InView->Width : vkOut.Width,
+                                 InView ? InView->Height : vkOut.Height };
+
+    if (!FakeHdr->CreateImageResource(VulkanDevice, VulkanPhysicalDevice, extent.width, extent.height, vkOut.Format,
                                       intermediateUsage))
     {
         LOG_ERROR("[FakeHDR] could not create the intermediate image on the Vulkan bridge");
@@ -2256,9 +2266,6 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
     }
 
     VkImageSubresourceRange range { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    const VkOffset2D offset = InView ? VkOffset2D { (int32_t) InView->X, (int32_t) InView->Y } : VkOffset2D {};
-    const VkExtent2D extent =
-        InView ? VkExtent2D { InView->Width, InView->Height } : VkExtent2D { vkOut.Width, vkOut.Height };
 
     VkImageMemoryBarrier barriers[2] = { {}, {} };
     barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -2278,13 +2285,14 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
     vkCmdPipelineBarrier(InCmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
                          0, nullptr, 2, barriers);
 
+    // The game's output is read as a transfer source here: a game image without that usage would skip the
+    // look (a validation-layer run would say so; none of the tested games missed it)
     VkImageSubresourceLayers layers { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    VkOffset3D offset3d { offset.x, offset.y, 0 };
     VkImageCopy copyRegion {};
     copyRegion.srcSubresource = layers;
     copyRegion.dstSubresource = layers;
-    copyRegion.srcOffset = offset3d;
-    copyRegion.dstOffset = offset3d;
+    copyRegion.srcOffset = { offset.x, offset.y, 0 };
+    copyRegion.dstOffset = { 0, 0, 0 };
     copyRegion.extent = { extent.width, extent.height, 1 };
     vkCmdCopyImage(InCmdBuffer, vkOut.VkSourceImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, FakeHdr->GetImage(),
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
@@ -2308,8 +2316,8 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
     input.ImageView = FakeHdr->GetImageView();
     input.SubresourceRange = range;
     input.Format = vkOut.Format;
-    input.Width = vkOut.Width;
-    input.Height = vkOut.Height;
+    input.Width = extent.width;
+    input.Height = extent.height;
 
     VkImageInfo output {};
     output.Image = vkOut.VkSourceImage;
@@ -2322,12 +2330,19 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
     FakeHdr->SetImageLayout(InCmdBuffer, input.Image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             range);
 
+    // The game's pre-exposure sets the look's white on a linear HDR frame (none with auto exposure)
+    float preExposure = 1.0f;
+    if (IsHdr() && !AutoExposure())
+        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &preExposure);
+
     auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
                                          Config::Instance()->FakeHdrRadius1.value_or_default(),
                                          Config::Instance()->FakeHdrRadius2.value_or_default());
     settings.LinearInput = IsHdr();
+    if (settings.LinearInput && preExposure > 0.0f)
+        settings.LinearWhite = preExposure;
 
-    if (!FakeHdr->Dispatch(InCmdBuffer, input, output, settings))
+    if (!FakeHdr->Dispatch(InCmdBuffer, input, output, settings, region))
         Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
 }
 
@@ -2427,6 +2442,10 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
         LOG_WARN("Init: command list reset before feature creation failed: {:X}", (UINT) prep);
 
     const bool initialised = dx12Feature->Init(_dx11on12Device, Dx12CommandList[0], InParameters);
+
+    // The look runs on the Vulkan side, after the upscale is copied back: not twice, and not on the shared output
+    if (initialised)
+        dx12Feature->FakeHdrHostedByBridge = true;
 
     SetInit(initialised);
 
@@ -2650,7 +2669,7 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
 
     // The game command buffer is submitted with a wait on the copy-back semaphore, so Fake HDR
     // recorded here runs on the final Vulkan image, after the upscale came back from D3D12.
-    ApplyFakeHdr(InCmdBuffer, copyView ? &outputRect : nullptr);
+    ApplyFakeHdr(InCmdBuffer, copyView ? &outputRect : nullptr, InParameters);
 
     // Frame generation reads its copies on its own queue at the bridge's next D3D12 present: after this submission
     if (feedFrameGeneration)

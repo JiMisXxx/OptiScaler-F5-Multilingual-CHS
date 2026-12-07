@@ -148,6 +148,12 @@ class IFeature_Dx12 : public virtual IFeature
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
     bool Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
 
+    // The D3D11-on-D3D12 and Vulkan-on-D3D12 bridges run this feature's evaluate on their shared D3D12 output and
+    // apply the look themselves on the game's side (their own FakeHdr pass), so the pass here is skipped: with
+    // OptiScaler's own parameter block both would otherwise run, and the inner one writes the shared output the
+    // bridges cannot write safely.
+    bool FakeHdrHostedByBridge = false;
+
     // Runs the sharpening the last Evaluate left for after Neural Rendering, on the output it wrote. outputState: the
     // state the output is in at this point, when the caller knows it (else [Hotfix] OutputResourceBarrier, or unordered
     // access)

@@ -294,6 +294,10 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
 
     const bool initialised = dx12Feature->Init(_dx11on12Device, Dx12CommandList[0], InParameters);
 
+    // The look runs on the D3D11 side, after the upscale is copied back: not twice, and not on the shared output
+    if (initialised)
+        dx12Feature->FakeHdrHostedByBridge = true;
+
     SetInit(initialised);
 
     if (Dx12CommandList[0]->Close() == S_OK && Dx12CommandQueue != nullptr)
@@ -696,21 +700,35 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         // Fake HDR runs here, on the D3D11 side of the bridge, after the upscale has been
         // copied back to the game's output. Writing the D3D12 shared output from the
         // upscale pipeline hangs this bridge; this is the same path plain D3D11 uses.
+        // Only the view's rectangle: the game texture can hold more than this view (dynamic
+        // resolution in a larger target, side by side views), and the rest must keep the
+        // game's pixels.
         if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default() &&
             cache.ParamOutput[resourceFrame] != nullptr)
         {
+            // The game's pre-exposure sets the look's white on a linear HDR frame (none with auto exposure)
+            float preExposure = 1.0f;
+            if (IsHdr() && !AutoExposure())
+                InParameters->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &preExposure);
+
             auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
                                                  Config::Instance()->FakeHdrRadius1.value_or_default(),
                                                  Config::Instance()->FakeHdrRadius2.value_or_default());
             settings.LinearInput = IsHdr();
+            if (settings.LinearInput && preExposure > 0.0f)
+                settings.LinearWhite = preExposure;
 
             auto gameOutput = cache.ParamOutput[resourceFrame];
             if (FakeHdr->CreateBufferResource(Device, gameOutput) && FakeHdr->CanRender())
             {
-                InDeviceContext->CopyResource(FakeHdr->Buffer(), gameOutput);
+                const FakeHdrRegion region { outputRect.X, outputRect.Y, outputRect.Width, outputRect.Height };
+                const D3D11_BOX box {
+                    outputRect.X, outputRect.Y, 0, outputRect.X + outputRect.Width, outputRect.Y + outputRect.Height, 1
+                };
+                InDeviceContext->CopySubresourceRegion(FakeHdr->Buffer(), 0, 0, 0, 0, gameOutput, 0, &box);
 
                 if (!FakeHdr->Dispatch(InDeviceContext, (ID3D11Texture2D*) FakeHdr->Buffer(),
-                                       (ID3D11Texture2D*) gameOutput, settings))
+                                       (ID3D11Texture2D*) gameOutput, settings, region))
                     Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
             }
         }
