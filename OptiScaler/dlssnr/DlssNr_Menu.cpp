@@ -4952,13 +4952,14 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
         if (DlssNrInput::Any(styles))
         {
             changed |= ImGui::Checkbox("Faces only (skin mask)##inputstyle", &styles.facesOnly);
-            HelpMarker("Apply the input styles only on skin, by the same mask as the skin controls (Colour: skin and "
-                       "environment, mask source). By colour, warm materials can match too and coloured light can hide "
-                       "skin; the model's mask (Direct3D 12, needs \"Read skin from the model\" on the Passes & Colour page) "
-                       "follows faces, arms and hands. The model's "
-                       "mask here is the one made one frame earlier (it is made whenever Faces only is on, with or "
-                       "without the "
-                       "skin controls); with Compress screen edges on, the styles use the colour test.");
+            HelpMarker(
+                "Apply the input styles only on skin, by the same mask as the skin controls (Colour: skin and "
+                "environment, mask source). By colour, warm materials can match too and coloured light can hide "
+                "skin; the model's mask (Direct3D 12, needs \"Read skin from the model\" on the Passes & Colour page) "
+                "follows faces, arms and hands. The model's "
+                "mask here is the one made one frame earlier (it is made whenever Faces only is on, with or "
+                "without the "
+                "skin controls); with Compress screen edges on, the styles use the colour test.");
         }
 
         if (changed)
@@ -5390,8 +5391,10 @@ static void SkinReaderAdvice(Config* config, const char* prefix, const char* nee
         TextWrappedColoured(kWarnAmber, "%s%s.", prefix, DlssNrSkinMask::ReaderGaveUpText());
         break;
     case DlssNrSkinMask::ReaderState::NeedsRestart:
-        TextWrappedColoured(kWarnAmber, "%sRestart the game: \"Read skin from the model\" is on now but was off at "
-                                        "start.", prefix);
+        TextWrappedColoured(kWarnAmber,
+                            "%sRestart the game: \"Read skin from the model\" is on now but was off at "
+                            "start.",
+                            prefix);
         break;
     default:
         TextWrappedColoured(kWarnAmber, "%s%s", prefix, needsBox);
@@ -5515,8 +5518,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
     }
 
     // Pass 2 and Pass 3: the same controls on their own keys, each only while that pass runs
-    const auto laterPass = [&](unsigned passIndex, const char* label, auto& style, auto& preset, auto& intensity, auto& structure,
-                               auto& tone, auto& skin, auto& autoMask)
+    const auto laterPass = [&](unsigned passIndex, const char* label, auto& style, auto& preset, auto& intensity,
+                               auto& structure, auto& tone, auto& skin, auto& autoMask)
     {
         NrCard card(label, menuResScale);
         if (!card.IsOpen())
@@ -5626,9 +5629,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         // else as the plain "Mask in use" line
         if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
             TextWrappedColoured(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
-                               vulkanApi
-                                   ? "Direct3D 12 only"
-                                   : DlssNrSkinMask::WhyText(why, SkinReaderNow(config)));
+                                vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why, SkinReaderNow(config)));
         else if (vulkanApi)
             ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
         else if (seen)
@@ -5746,10 +5747,12 @@ static void RenderPassesPage(Config* config, float menuResScale)
                         continue;
                     // consecutive passes read as a range
                     unsigned int q = p;
-                    while (q + 1 < regionPasses && DlssNrRegionLook::PassFollows(q + 1, regionPassSetting, regionPasses) &&
+                    while (q + 1 < regionPasses &&
+                           DlssNrRegionLook::PassFollows(q + 1, regionPassSetting, regionPasses) &&
                            DlssNr::Profiles::PassTuning(*config, q + 1).tone <= 0.0f)
                         ++q;
-                    zero += (zero.empty() ? "" : ", ") + std::to_string(p + 1) + (q > p ? "-" + std::to_string(q + 1) : "");
+                    zero +=
+                        (zero.empty() ? "" : ", ") + std::to_string(p + 1) + (q > p ? "-" + std::to_string(q + 1) : "");
                     zeroCount += q - p + 1;
                     p = q;
                 }
@@ -5829,14 +5832,16 @@ static void RenderPassesPage(Config* config, float menuResScale)
                 TextWrappedColoured(kWarnAmber, "No model mask now: %s. Everything gets the non-skin values.",
                                     DlssNrSkinMask::LookMaskText(lookMask));
                 ImGui::TextDisabled("%s: tone %.2f, structure %.2f%s", modelGets,
-                                    DlssNrRegionLook::gStatusValues[1].load(), DlssNrRegionLook::gStatusValues[3].load(),
+                                    DlssNrRegionLook::gStatusValues[1].load(),
+                                    DlssNrRegionLook::gStatusValues[3].load(),
                                     DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
             }
             else if (runningNow)
-                ImGui::TextDisabled("%s: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s", modelGets,
-                                    DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
-                                    DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load(),
-                                    DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
+                ImGui::TextDisabled(
+                    "%s: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s", modelGets,
+                    DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
+                    DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load(),
+                    DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
             else if (regionWhy == DlssNrRegionLook::Why::Off && on && !unavailable)
                 ImGui::TextDisabled("%s: waiting for the look to run", modelGets);
             TextWrappedColoured(disabledColour, "Per-region look: %s",
@@ -5945,8 +5950,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
 
                 const bool scatterOff = scatterUnavailable || !scatter;
                 const auto scatterSlider = [scatterOff](const char* label, CustomOptional<float>& option, float minimum,
-                                              float maximum, float defaultValue, const char* format,
-                                              float (*clamp)(float), const char* help)
+                                                        float maximum, float defaultValue, const char* format,
+                                                        float (*clamp)(float), const char* help)
                 {
                     ImGui::BeginDisabled(scatterOff);
                     float v = clamp(option.value_or_default());

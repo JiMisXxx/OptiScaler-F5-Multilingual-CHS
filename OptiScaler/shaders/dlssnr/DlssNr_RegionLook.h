@@ -287,8 +287,9 @@ inline std::string PassesText(const Plan& plan, unsigned texture)
 }
 
 // The textures one call has to write: those a following pass BELOW `effectivePasses` uses. A pass that is not built yet
-// (they come up one build at a time) or that the Tune run leaves out (it runs pass 1 only) gets nothing, so a call where
-// no following pass runs writes nothing and hands nothing over. used[] has kMaxTextures entries; returns how many.
+// (they come up one build at a time) or that the Tune run leaves out (it runs pass 1 only) gets nothing, so a call
+// where no following pass runs writes nothing and hands nothing over. used[] has kMaxTextures entries; returns how
+// many.
 inline unsigned UsedTextures(const Plan& plan, unsigned effectivePasses, bool* used)
 {
     unsigned n = 0;
@@ -314,10 +315,10 @@ enum class PassState : uint32_t
     BuildFailed, // its feature, or a scratch texture the passes need, could not be built
 };
 
-// What the pass state is made of: whether each pass is built (a pass's feature; pass 1 always is) or failed, and the three
-// scratch textures several passes ping-pong through. `chosen` is ResolvedPass (0 = every pass, else the 1-based pass),
-// `requested` the requested pass count. Passes 1 up to the chosen one must all be there (a later pass is built after the
-// earlier ones); with Every pass that is every requested pass, and a failed later pass is reported too.
+// What the pass state is made of: whether each pass is built (a pass's feature; pass 1 always is) or failed, and the
+// three scratch textures several passes ping-pong through. `chosen` is ResolvedPass (0 = every pass, else the 1-based
+// pass), `requested` the requested pass count. Passes 1 up to the chosen one must all be there (a later pass is built
+// after the earlier ones); with Every pass that is every requested pass, and a failed later pass is reported too.
 struct PassBuild
 {
     bool built = true;

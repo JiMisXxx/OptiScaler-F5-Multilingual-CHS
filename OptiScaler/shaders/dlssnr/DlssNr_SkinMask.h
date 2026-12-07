@@ -115,10 +115,10 @@ inline const char* LookMaskText(LookMask use)
 // reader runs (it also stops after a fault, whatever the box says).
 enum class ReaderState : uint32_t
 {
-    Running = 0,   // the reader runs
-    BoxOff,        // box off, was off at start: turn it on, save, restart
-    NeedsRestart,  // box on, but it was off at start
-    GaveUp,        // started on and stopped after a fault: restart the game to try again (also with the box unticked)
+    Running = 0,  // the reader runs
+    BoxOff,       // box off, was off at start: turn it on, save, restart
+    NeedsRestart, // box on, but it was off at start
+    GaveUp,       // started on and stopped after a fault: restart the game to try again (also with the box unticked)
 };
 inline ReaderState ReaderStateOf(bool boxOn, bool startedOn, bool running)
 {

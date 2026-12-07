@@ -6375,11 +6375,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     // The per-region look's control textures, from the held skin mask (one frame behind, DlssNr_RegionLook.h), all
     // written here, before the first evaluate, and only those a following pass below this call's pass count uses (not
-    // yet built passes and the Tune run get none, and then nothing is written or refused). If they cannot be written the
-    // model is not run this frame: its passes that follow the regions are built at the cap and must not run without
-    // their texture. The frame is refused, not failed: regionRefused skips the passes and leaves the game's picture, but
-    // is NOT a model failure (g_nr.failed, compression and a secondary feature's own-failure guard are left alone). The
-    // look is then off from the next call, which rebuilds the models with their ordinary values.
+    // yet built passes and the Tune run get none, and then nothing is written or refused). If they cannot be written
+    // the model is not run this frame: its passes that follow the regions are built at the cap and must not run without
+    // their texture. The frame is refused, not failed: regionRefused skips the passes and leaves the game's picture,
+    // but is NOT a model failure (g_nr.failed, compression and a secondary feature's own-failure guard are left alone).
+    // The look is then off from the next call, which rebuilds the models with their ordinary values.
     bool regionReady = false;
     bool regionRefused = false;
     bool regionUsed[DlssNrRegionLook::kMaxTextures];
@@ -7265,8 +7265,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         g_nr.reset = true;
         if (superiorGeneration)
             superiorGeneration->reset = true;
-        // A refused frame is no refresh and no anchor: the edit cache starts its cadence over. Reuse detail kept nothing
-        // (AfterModel got succeeded = false) and the skin mask history is only advanced in the success branch.
+        // A refused frame is no refresh and no anchor: the edit cache starts its cadence over. Reuse detail kept
+        // nothing (AfterModel got succeeded = false) and the skin mask history is only advanced in the success branch.
         if (cachePlan.runs)
             EditCache::Forget();
     }
