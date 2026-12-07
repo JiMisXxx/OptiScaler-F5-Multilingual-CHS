@@ -7669,10 +7669,13 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
     bool rcasEnabled = false;
 
     // Fake HDR is a look on the finished picture, so it needs one being rendered: an upscaler's
-    // pipeline or the native F5Low producer. With neither active there is nothing to apply it to,
-    // so the section stays hidden rather than showing controls that do nothing.
+    // pipeline or the native F5Low producer presenting it. Native motion alone (guides only, no
+    // native input and no native upscaler) produces no picture of ours, so the section stays
+    // hidden rather than showing controls that do nothing.
     const bool fakeHdrActive =
-        config->DlssNrNativeMotion.value_or_default() || (currentFeature != nullptr && !currentFeature->IsFrozen());
+        (currentFeature != nullptr && !currentFeature->IsFrozen()) ||
+        (config->DlssNrNativeMotion.value_or_default() &&
+         (config->DlssNrNativeInput.value_or_default() || config->DlssNrNativeUpscaler.value_or_default()));
 
     if (fakeHdrActive)
     {
@@ -7687,6 +7690,8 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                        "Runs before the F5LUT grade, after sharpening.\n"
                        "Also works when the game renders in linear HDR: the look is applied\n"
                        "in display space and highlights above white are preserved.\n\n"
+                       "On the native path an HDR10 (PQ) picture is skipped: the look expects\n"
+                       "linear or display values, not PQ.\n\n"
                        "On Vulkan, skipped when the output needs a storage-write feature\n"
                        "the game did not enable.");
 
