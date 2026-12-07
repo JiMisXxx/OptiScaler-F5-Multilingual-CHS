@@ -498,7 +498,7 @@ class Tracker
         int good = 0; // how often the follower was right (-1 = never use)
         int net = 0;  // 0 = main network, 1 = small network, -1 = a block count the reader does not know
         int elem = 1;
-        bool verified = false; // the kernel set is on the table
+        bool verified = false;  // the kernel set is on the table
         unsigned writerOrd = 0; // the writer's launch number in the evaluation (the first launch after the clear is 1)
         unsigned launches =
             0; // launches of the whole evaluation (counter clear to post block), 0 = not seen to the end

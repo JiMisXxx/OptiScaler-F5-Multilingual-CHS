@@ -201,7 +201,7 @@ struct ModInfo
     std::wstring path;
     std::string id = "unknown model file";
     std::string name = "unknown model file"; // the file name without the folder, for lines that must stay short
-    std::atomic<int> weights { 0 }; // 0 not looked up, 1 the readout belongs to this file, -1 it does not
+    std::atomic<int> weights { 0 };          // 0 not looked up, 1 the readout belongs to this file, -1 it does not
     bool told = false;
 };
 
