@@ -67,9 +67,15 @@ enum class GameQuirk : uint64_t
     CreateSLOnThe2ndDevice,
     Kcd2DlssgHdr10,
     REFrameworkCompat, // misc/REFrameworkCompat.h, resolved with [Hotfix] REFrameworkCompat
+    HideFsr4,          // FFX inputs: game's options menu breaks when every upscaler it knows is available (BeamNG)
 
     // Local Streamline Finished Picture handoff.
     Kcd2NrBeforeFg,
+
+    // FFX inputs: DLSS/XeSS stay at the max upscale size, padded inputs instead of a recreation for every
+    // upscaleSize change (Split Fiction)
+    PadToMaxUpscaleSize,
+
     // Don't forget to add the new entry to printQuirks
     _
 };
@@ -152,6 +158,10 @@ static const QuirkEntry quirkTable[] = {
     // Wuthering Waves
     // Kernel hooks required to unlock DLSS inputs, DoNotPreserveFGSwapChain for fixing XeFG
     QUIRK_ENTRY_UE(client, GameQuirk::DontUseNtDllHooks, GameQuirk::DoNotPreserveFGSwapChain),
+
+    // Jade Dynasty / Zhuxian
+    // Kernel hooks required to unlock DLSS inputs
+    QUIRK_ENTRY_UE(zhuxianclient, GameQuirk::DontUseNtDllHooks),
 
     // Zenless Zone Zero
     // IgnoreTagsWithoutHudlessForFG fixes flipped Unity MVs/Depth
@@ -375,7 +385,11 @@ static const QuirkEntry quirkTable[] = {
     QUIRK_ENTRY("metro.exe", GameQuirk::DisableDxgiSpoofing),
 
     // BeamNG.drive
-    QUIRK_ENTRY("beamng.drive.x64.exe", GameQuirk::DisableDxgiSpoofing),
+    // Spoofing not required for DLSS inputs for both Dx12 and Vk, Auto Exposure required for XeSS
+    // FSR 4 is hidden from the game's FFX version list, it stays selectable in the OptiScaler menu. The game's options
+    // menu errors out when every upscaler it knows is available
+    QUIRK_ENTRY("beamng.drive.x64.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::ForceAutoExposure,
+                GameQuirk::HideFsr4),
 
     // Gears of War: E-Day
     // Fixes FSR-FG output freeze on boot
@@ -616,6 +630,15 @@ static const QuirkEntry quirkTable[] = {
     // The Game Pass build runs this exe instead (its log shows the elevation still firing under this name)
     QUIRK_ENTRY("acodyssey_plus.exe", GameQuirk::SkipD3D11FeatureLevelElevation),
 
+    // Assassin's Creed Origins, Assassin's Creed Odyssey, Tom Clancy's Ghost Recon Wildlands
+    // Disabled spoofing for DLSS mods
+    QUIRK_ENTRY("acorigins.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("acorigins_plus.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("acodyssey.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("acodyssey_plus.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("grw.exe", GameQuirk::DisableDxgiSpoofing),
+    QUIRK_ENTRY("grw_plus.exe", GameQuirk::DisableDxgiSpoofing),
+
     // Assassin's Creed Unity and Assassin's Creed Syndicate
     // The same D3D11CreateDevice error at startup with the elevation to 11_1 (same engine as Odyssey)
     QUIRK_ENTRY("acu.exe", GameQuirk::SkipD3D11FeatureLevelElevation),
@@ -684,6 +707,11 @@ static const QuirkEntry quirkTable[] = {
     // DOOM: The Dark Ages
     // Disabled Dxgi spoofing to avoid crash on boot, D3D12 for FSR 4 w/dx12
     QUIRK_ENTRY("doomthedarkages.exe", GameQuirk::DisableDxgiSpoofing, GameQuirk::ForceCreateD3D12Device),
+
+    // Split Fiction
+    // Changes FFX upscaleSize with the split screen, recreating DLSS/XeSS for each change stutters
+    // Dxgi spoofing disabled
+    QUIRK_ENTRY("splitfiction.exe", GameQuirk::PadToMaxUpscaleSize, GameQuirk::DisableDxgiSpoofing),
 
 };
 

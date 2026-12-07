@@ -90,7 +90,22 @@ class IFGFeature
 
     IID streamlineRiid {};
 
+    // ppRealObject is borrowed from the proxy (no reference of its own)
     bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject);
+
+    // Swaps an owned Streamline proxy for an owned reference to its real object; the proxy is released. Overwriting
+    // the owned proxy with the borrowed pointer leaked the proxy, and our later Release dropped a reference never
+    // taken.
+    template <typename T> void ReplaceWithRealObject(std::string functionName, T*& pObject)
+    {
+        IUnknown* real = nullptr;
+        if (pObject == nullptr || !CheckForRealObject(functionName, pObject, &real))
+            return;
+
+        real->AddRef();
+        pObject->Release();
+        pObject = static_cast<T*>(real);
+    }
     int GetDispatchIndex(UINT64& willDispatchFrame);
     UINT64 NextDispatchFrame();
     virtual void NewFrame() = 0;

@@ -8,6 +8,10 @@
 #include <misc/DeferredRelease.h>
 #include <menu/MenuLifetimeRule.h>
 #include <resource_tracking/GenericDepth_Dx12.h>
+#include <magic_enum.hpp>
+#include <shaders/resource_copy/RC_Common.h>
+#include <hooks/D3D12_Hooks.h>
+#include <dlssnr/DlssNrFeature_Dx12.h>
 
 void IFeature_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                                     D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState) const
@@ -27,6 +31,10 @@ void IFeature_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID
 void IFeature_Dx12::ForwardBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                                    D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState)
 {
+    // Backends get our padded copies in place of the game's inputs, they track their own state
+    if (IsPadBuffer(InResource))
+        return;
+
     ResourceBarrier(InCommandList, InResource, InBeforeState, InAfterState);
     _barrierTransitions.emplace_back(InResource, InBeforeState, InAfterState);
 }
@@ -37,6 +45,283 @@ void IFeature_Dx12::RestoreBarriers(ID3D12GraphicsCommandList* InCommandList)
         ResourceBarrier(InCommandList, resource, after, before);
 
     _barrierTransitions.clear();
+}
+
+bool IFeature_Dx12::CheckSubrect(SubrectSlot InSlot, const Subrect& InRect, ID3D12Resource* InResource)
+{
+    const auto desc = InResource->GetDesc();
+
+    if (!SubrectFits(InSlot, InRect, desc.Width, desc.Height))
+        return false;
+
+    auto& copy = SubrectCopy[(size_t) InSlot];
+
+    if (copy == nullptr)
+        copy = std::make_unique<RC_Dx12>("Subrect Copy", Device, InSlot == SubrectSlot::Depth);
+
+    return copy->IsInit();
+}
+
+ID3D12Resource* IFeature_Dx12::SubrectInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
+                                            SubrectSlot InSlot)
+{
+    const auto& rect = GetSubrect(InSlot);
+
+    if (InResource == nullptr || !rect.HasOffset() || !CheckSubrect(InSlot, rect, InResource))
+        return InResource;
+
+    auto& copy = SubrectCopy[(size_t) InSlot];
+
+    if (!copy->CreateBufferResource(Device, InResource, rect.Width, rect.Height, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+    {
+        return InResource;
+    }
+
+    copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    if (!copy->Dispatch(InCommandList, InResource, copy->Buffer(), rect.X, rect.Y, 0, 0, rect.Width, rect.Height))
+        return InResource;
+
+    copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    _subrectCopied[(size_t) InSlot] = copy->Buffer();
+    return copy->Buffer();
+}
+
+ID3D12Resource* IFeature_Dx12::MaskInput(ID3D12Resource* InResource)
+{
+    if (InResource == nullptr || !RC_Formats::IsInteger(InResource->GetDesc().Format))
+        return InResource;
+
+    WarnIntegerMask(InResource->GetDesc().Format);
+    return nullptr;
+}
+
+bool IFeature_Dx12::IsPadBuffer(ID3D12Resource* InResource) const
+{
+    return InResource != nullptr && std::ranges::any_of(PadCopy, [InResource](const auto& copy)
+                                                        { return copy != nullptr && copy->Buffer() == InResource; });
+}
+
+ID3D12Resource* IFeature_Dx12::PadInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
+                                        PadSlot InSlot, uint32_t InWidth, uint32_t InHeight, uint32_t InPadWidth,
+                                        uint32_t InPadHeight)
+{
+    auto& copy = PadCopy[InSlot];
+
+    if (copy == nullptr)
+        copy = std::make_unique<RC_Dx12>("Pad Copy", Device, InSlot == PadDepth);
+
+    // Grows with dynamic resolution, the upscaler reads only the padded size from (0, 0)
+    if (!copy->IsInit() ||
+        !copy->CreateBufferResource(Device, InResource, InPadWidth, InPadHeight, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+    {
+        return nullptr;
+    }
+
+    copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    // Repeating the edges keeps the padding out of the view's border pixels
+    if (!copy->Dispatch(InCommandList, InResource, copy->Buffer(), 0, 0, 0, 0, InWidth, InHeight, InPadWidth,
+                        InPadHeight))
+    {
+        return nullptr;
+    }
+
+    copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return copy->Buffer();
+}
+
+bool IFeature_Dx12::CheckPadRecreation(NVSDK_NGX_Parameter* InParameters, uint32_t InUpscaleWidth,
+                                       uint32_t InUpscaleHeight)
+{
+    if (InUpscaleWidth == 0 || InUpscaleHeight == 0)
+        return false;
+
+    // Padding only shrinks, a bigger upscale size needs the max size upscaler back
+    unsigned int maxWidth = 0;
+    unsigned int maxHeight = 0;
+    InParameters->Get("FSR.maxUpscaleSize.width", &maxWidth);
+    InParameters->Get("FSR.maxUpscaleSize.height", &maxHeight);
+
+    if ((InUpscaleWidth > DisplayWidth() || InUpscaleHeight > DisplayHeight()) &&
+        (DisplayWidth() < maxWidth || DisplayHeight() < maxHeight))
+    {
+        LOG_INFO("Upscale size {}x{} is bigger than {}x{}, recreating the upscaler for the max size", InUpscaleWidth,
+                 InUpscaleHeight, DisplayWidth(), DisplayHeight());
+        InParameters->Set("OptiScaler.PadExactUpscaleSize", 0);
+        State::Instance().changeBackend[Handle()->Id] = true;
+        return true;
+    }
+
+    if (InUpscaleWidth == DisplayWidth() && InUpscaleHeight == DisplayHeight())
+    {
+        _padStableFrames = 0;
+        return false;
+    }
+
+    if (InUpscaleWidth != _padLastUpscaleWidth || InUpscaleHeight != _padLastUpscaleHeight)
+    {
+        _padLastUpscaleWidth = InUpscaleWidth;
+        _padLastUpscaleHeight = InUpscaleHeight;
+        _padStableFrames = 0;
+        return false;
+    }
+
+    // Padded this frame too, the new upscaler takes over on the next one
+    if (++_padStableFrames == PadStableFrames)
+    {
+        LOG_INFO("Upscale size {}x{} stayed the same for {} frames, recreating the upscaler for it", InUpscaleWidth,
+                 InUpscaleHeight, PadStableFrames);
+        InParameters->Set("OptiScaler.PadExactUpscaleSize", 1);
+        InParameters->Set("OptiScaler.PadExactWidth", InUpscaleWidth);
+        InParameters->Set("OptiScaler.PadExactHeight", InUpscaleHeight);
+        State::Instance().changeBackend[Handle()->Id] = true;
+    }
+
+    return false;
+}
+
+bool IFeature_Dx12::PadInputs(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
+                              uint32_t InUpscaleWidth, uint32_t InUpscaleHeight, PadRestore& OutRestore)
+{
+    if (InUpscaleWidth == 0 || InUpscaleHeight == 0 || InUpscaleWidth > DisplayWidth() ||
+        InUpscaleHeight > DisplayHeight() || (InUpscaleWidth == DisplayWidth() && InUpscaleHeight == DisplayHeight()))
+    {
+        return false;
+    }
+
+    auto disablePadding = [&](const char* reason)
+    {
+        LOG_ERROR("Can't pad {}, recreating the upscaler for the upscale size", reason);
+        RestorePadding(InParameters, OutRestore);
+        OutRestore = {};
+
+        // Also for the next upscaler, the FFX inputs set it on the game's parameters
+        _padToMaxUpscaleSize = false;
+        InParameters->Set("OptiScaler.PadToMaxUpscaleSize", 0);
+        State::Instance().changeBackend[Handle()->Id] = true;
+        return false;
+    };
+
+    unsigned int renderWidth = 0;
+    unsigned int renderHeight = 0;
+
+    if (InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &renderWidth) !=
+            NVSDK_NGX_Result_Success ||
+        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &renderHeight) !=
+            NVSDK_NGX_Result_Success ||
+        renderWidth == 0 || renderHeight == 0)
+    {
+        return disablePadding("without a render size");
+    }
+
+    // Same pixel size as the upscale size's render, the upscaler can't take more than it was created with
+    auto padWidth = (uint32_t) ((uint64_t) renderWidth * DisplayWidth() / InUpscaleWidth);
+    auto padHeight = (uint32_t) ((uint64_t) renderHeight * DisplayHeight() / InUpscaleHeight);
+
+    if (padWidth > _maxRenderWidth || padHeight > _maxRenderHeight)
+    {
+        if (!_padWarned)
+        {
+            LOG_WARN("Render {}x{} for upscale size {}x{} needs {}x{}, more than {}x{}, the view will be scaled",
+                     renderWidth, renderHeight, InUpscaleWidth, InUpscaleHeight, padWidth, padHeight, _maxRenderWidth,
+                     _maxRenderHeight);
+            _padWarned = true;
+        }
+
+        padWidth = std::min(padWidth, _maxRenderWidth);
+        padHeight = std::min(padHeight, _maxRenderHeight);
+    }
+
+    // Checked first, a missing crop would leave the max size output in the game's
+    auto& outputCopy = PadCopy[PadOutput];
+
+    if (outputCopy == nullptr)
+        outputCopy = std::make_unique<RC_Dx12>("Pad Copy", Device);
+
+    if (!outputCopy->IsInit())
+        return disablePadding("the output");
+
+    struct PadInputDesc
+    {
+        PadSlot Slot;
+        const char* Name;
+        std::optional<int32_t> Barrier;
+    };
+
+    // XeSS and the FSR 2 backends read the FFX masks
+    const PadInputDesc inputs[] = {
+        { PadColor, NVSDK_NGX_Parameter_Color, Config::Instance()->ColorResourceBarrier },
+        { PadDepth, NVSDK_NGX_Parameter_Depth, Config::Instance()->DepthResourceBarrier },
+        { PadMV, NVSDK_NGX_Parameter_MotionVectors, Config::Instance()->MVResourceBarrier },
+        { PadMask, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, Config::Instance()->MaskResourceBarrier },
+        { PadReactive, "FSR.reactive", Config::Instance()->MaskResourceBarrier },
+        { PadTransparency, "FSR.transparencyAndComposition", Config::Instance()->MaskResourceBarrier },
+    };
+
+    for (const auto& input : inputs)
+    {
+        ID3D12Resource* resource = nullptr;
+        if (InParameters->Get(input.Name, &resource) != NVSDK_NGX_Result_Success)
+            InParameters->Get(input.Name, (void**) &resource);
+
+        if (resource == nullptr || (input.Slot >= PadMask && MaskInput(resource) == nullptr))
+            continue;
+
+        // The FFX inputs pass the reactive mask as the bias mask too
+        ID3D12Resource* padded = nullptr;
+        for (const auto& [name, game, copy] : OutRestore.Resources)
+        {
+            if (game == resource)
+                padded = copy;
+        }
+
+        if (padded == nullptr)
+        {
+            // The backends' barrier forwarding skips our copies, the game's resource gets it here
+            if (input.Barrier.has_value())
+            {
+                ForwardBarrier(InCommandList, resource, (D3D12_RESOURCE_STATES) input.Barrier.value(),
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+
+            // Display resolution motion vectors pad the upscale size to the max one
+            padded = input.Slot == PadMV && !LowResMV() ? PadInput(InCommandList, resource, input.Slot, InUpscaleWidth,
+                                                                   InUpscaleHeight, DisplayWidth(), DisplayHeight())
+                                                        : PadInput(InCommandList, resource, input.Slot, renderWidth,
+                                                                   renderHeight, padWidth, padHeight);
+        }
+
+        // A missing input would mix padded and unpadded sizes
+        if (padded == nullptr)
+            return disablePadding(input.Name);
+
+        OutRestore.Resources.emplace_back(input.Name, resource, padded);
+        InParameters->Set(input.Name, (void*) padded);
+    }
+
+    OutRestore.RenderWidth = renderWidth;
+    OutRestore.RenderHeight = renderHeight;
+    InParameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, padWidth);
+    InParameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, padHeight);
+
+    return true;
+}
+
+void IFeature_Dx12::RestorePadding(NVSDK_NGX_Parameter* InParameters, const PadRestore& InRestore)
+{
+    for (const auto& [name, resource, padded] : InRestore.Resources)
+        InParameters->Set(name, (void*) resource);
+
+    if (InRestore.RenderWidth != 0)
+    {
+        InParameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, InRestore.RenderWidth);
+        InParameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, InRestore.RenderHeight);
+
+        // The backend read the padded size, frame generation describes the game's resources with it
+        _renderWidth = InRestore.RenderWidth;
+        _renderHeight = InRestore.RenderHeight;
+    }
 }
 
 bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList,
@@ -70,6 +355,61 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
     return result;
 }
 
+void IFeature_Dx12::RunDeferredSharpen(ID3D12GraphicsCommandList* InCommandList,
+                                       std::optional<D3D12_RESOURCE_STATES> outputState)
+{
+    if (!std::exchange(_sharpenDeferred, false) || InCommandList == nullptr || RCAS == nullptr || !RCAS->IsInit())
+        return;
+
+    // The output after the upscaler and Neural Rendering: what the caller says it is in, else OutputResourceBarrier
+    // when set, else unordered access (the rule of the upscalers and of NR's pass). Given back in that state.
+    const auto arrival =
+        outputState.value_or((D3D12_RESOURCE_STATES) Config::Instance()->OutputResourceBarrier.value_or(
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+
+    // The buffer the output is read through was made when the frame decided to defer (deferSharpen). It has one mip, so
+    // the copy takes the output's first subresource only, not the whole resource.
+    const auto copyFirstSubresource = [&](ID3D12Resource* dest, ID3D12Resource* source)
+    {
+        D3D12_TEXTURE_COPY_LOCATION to {};
+        to.pResource = dest;
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION from = to;
+        from.pResource = source;
+        InCommandList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    };
+
+    // The state envelope of the upscaler and Neural Rendering passes: the game's root signatures put back afterwards
+    D3D12Hooks::SetRootSignatureTracking(false);
+    {
+        ScopedSkipHeapCapture skip {};
+
+        RCAS->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        ResourceBarrier(InCommandList, _deferredOutput, arrival, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyFirstSubresource(RCAS->Buffer(), _deferredOutput);
+        ResourceBarrier(InCommandList, _deferredOutput, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        RCAS->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        // Motion and depth are back in the game's state (Evaluate undid the backend's forwarded barriers): put the
+        // forwarded ones in again for the dispatch
+        const auto barrier = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+        { ResourceBarrier(InCommandList, resource, before, after); };
+        ForwardedTransitions::Apply(_deferredTransitions, barrier);
+
+        if (!RCAS->Dispatch(InCommandList, RCAS->Buffer(), _deferredMotion, _deferredRcas, _deferredOutput,
+                            _deferredDepth))
+            Config::Instance()->RcasEnabled.set_volatile_value(false);
+
+        ForwardedTransitions::Undo(_deferredTransitions, barrier);
+
+        ResourceBarrier(InCommandList, _deferredOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, arrival);
+    }
+    D3D12Hooks::RestoreRoot(InCommandList);
+    D3D12Hooks::SetRootSignatureTracking(true);
+}
+
 bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters)
 {
     // The depth finder only runs while the game is not calling an upscaler.
@@ -77,6 +417,11 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
     // Frees deferred objects even when presents aren't hooked
     DeferredRelease::Collect();
+
+    _subrectCopied = {};
+
+    // The padding forwards barriers before the backend
+    _barrierTransitions.clear();
 
     if (!IsInited())
     {
@@ -119,6 +464,31 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     if (!OutputScaler->IsInit())
         useOutputScaling = false;
 
+    // Smaller upscale sizes run at the max one, padded inputs and the upscale size cropped from the output
+    PadRestore padRestore;
+    unsigned int padUpscaleWidth = 0;
+    unsigned int padUpscaleHeight = 0;
+    const bool padding = _padToMaxUpscaleSize;
+
+    if (padding)
+    {
+        InParameters->Get("FSR.upscaleSize.width", &padUpscaleWidth);
+        InParameters->Get("FSR.upscaleSize.height", &padUpscaleHeight);
+
+        if (CheckPadRecreation(InParameters, padUpscaleWidth, padUpscaleHeight))
+            return true;
+    }
+
+    const bool padded =
+        padding && PadInputs(InCommandList, InParameters, padUpscaleWidth, padUpscaleHeight, padRestore);
+
+    // Recreated for the upscale size, this frame would be stretched
+    if (padding && !_padToMaxUpscaleSize)
+    {
+        RestoreBarriers(InCommandList);
+        return true;
+    }
+
     ID3D12Resource* paramOutput = nullptr;
     ID3D12Resource* paramMotion = nullptr;
     ID3D12Resource* paramDepth = nullptr;
@@ -126,6 +496,82 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     InParameters->Get(NVSDK_NGX_Parameter_Output, &paramOutput);
     InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, &paramMotion);
     InParameters->Get(NVSDK_NGX_Parameter_Depth, &paramDepth);
+
+    // The output base is needed before EvaluateInternal, which reads them again with this frame's render size.
+    // Kept as a copy, the backend reads the zeroed base when we place the output.
+    ReadSubrects(InParameters);
+    const Subrect outputRect = GetSubrect(SubrectSlot::Output);
+
+    // Sharpening after Neural Rendering: left for PostNrSharpen::Run when the caller runs NR's pass next
+    // (not with padded inputs or views that start away from (0, 0): those passes crop and place, the deferred run
+    // works on the whole output)
+    bool deferSharpen = useRcas && PostNrSharpen::allowed && paramMotion != nullptr && paramOutput != nullptr &&
+                        !padded && !GetSubrect(SubrectSlot::MV).HasOffset() &&
+                        !GetSubrect(SubrectSlot::Depth).HasOffset() && !outputRect.HasOffset() &&
+                        Config::Instance()->SharpenAfterNr.value_or_default() &&
+                        DlssNr::RunsAfterUpscaleInList(upscaler == Upscaler::DLSSD);
+
+    // The deferred run must be able to go ahead: Neural Rendering's pass stands down when the game's root signatures
+    // cannot be put back, and so does this one; the buffer it reads the output through is made now (the output is read
+    // through a copy, the shaders read around each pixel). The buffer ends every use as a shader input; a new buffer
+    // starts in the state it is given, a kept one keeps the state RCAS tracked for it. A frame that cannot sharpen
+    // later sharpens in the pipeline instead.
+    if (deferSharpen)
+    {
+        auto* config = Config::Instance();
+        const bool rootsBack = !(config->RestoreComputeSignature.value_or_default() ||
+                                 config->RestoreGraphicSignature.value_or_default()) ||
+                               D3D12Hooks::CanRestoreRootSignature(InCommandList);
+
+        if (!rootsBack ||
+            !RCAS->CreateBufferResource(Device, paramOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+        {
+            static bool said = false;
+            if (!std::exchange(said, true))
+                LOG_INFO("Sharpening after Neural Rendering: this frame cannot run it later ({}); it sharpens in the "
+                         "upscaler's pass instead",
+                         rootsBack ? "the sharpening buffer could not be made"
+                                   : "the game's root signatures cannot be put back");
+            deferSharpen = false;
+        }
+    }
+
+    // The sharpening constants; puts back the sharpness the setup cleared
+    auto makeRcasConstants = [&]()
+    {
+        RcasConstants rcasConstants {};
+
+        rcasConstants.Sharpness = _actualSharpness.value_or(_sharpness);
+        rcasConstants.DepthIsLinear = DepthLinear();
+        rcasConstants.DepthIsReversed = DepthInverted();
+        rcasConstants.IsHdr = IsHdr();
+
+        // Restore value
+        _sharpness = _actualSharpness.value_or(_sharpness);
+        _actualSharpness.reset();
+
+        InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &rcasConstants.MvScaleX);
+        InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &rcasConstants.MvScaleY);
+
+        float nearPlane = 0.0f;
+        float farPlane = 0.0f;
+
+        // We need camera near and far for DLSSD
+        // We passthrough those values from the DLSSG params onto the upscaler's params
+        if (InParameters->Get("DLSSG.CameraNear", &nearPlane) == NVSDK_NGX_Result_Success &&
+            InParameters->Get("DLSSG.CameraFar", &farPlane) == NVSDK_NGX_Result_Success)
+        {
+            rcasConstants.CameraNear = nearPlane;
+            rcasConstants.CameraFar = farPlane;
+        }
+        else
+        {
+            rcasConstants.CameraNear = Config::Instance()->FsrCameraNear.value_or_default();
+            rcasConstants.CameraFar = Config::Instance()->FsrCameraFar.value_or_default();
+        }
+
+        return rcasConstants;
+    };
 
     // Order is important as that's the order of shader dispatch
     std::vector<ShaderPass> pipeline;
@@ -162,7 +608,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     }
 
     _actualSharpness.reset();
-    if (useRcas)
+    if (useRcas && !deferSharpen)
     {
         pipeline.push_back(
             { // Setup
@@ -192,38 +638,17 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
                   RCAS->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-                  RcasConstants rcasConstants {};
+                  RcasConstants rcasConstants = makeRcasConstants();
 
-                  rcasConstants.Sharpness = _actualSharpness.value_or(_sharpness);
-                  rcasConstants.DepthIsLinear = DepthLinear();
-                  rcasConstants.DepthIsReversed = DepthInverted();
-                  rcasConstants.IsHdr = IsHdr();
-
-                  // Restore value
-                  _sharpness = _actualSharpness.value_or(_sharpness);
-                  _actualSharpness.reset();
-
-                  InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &rcasConstants.MvScaleX);
-                  InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &rcasConstants.MvScaleY);
-
-                  float nearPlane = 0.0f;
-                  float farPlane = 0.0f;
-
-                  // We need camera near and far for DLSSD
-                  // We passthrough those values from the DLSSG params onto the upscaler's params
-                  if (InParameters->Get("DLSSG.CameraNear", &nearPlane) == NVSDK_NGX_Result_Success &&
-                      InParameters->Get("DLSSG.CameraFar", &farPlane) == NVSDK_NGX_Result_Success)
+                  // RCAS works on the view at (0, 0), reuse the backend's copies or crop for native subrect backends
+                  auto viewInput = [&](SubrectSlot slot, ID3D12Resource* resource)
                   {
-                      rcasConstants.CameraNear = nearPlane;
-                      rcasConstants.CameraFar = farPlane;
-                  }
-                  else
-                  {
-                      rcasConstants.CameraNear = Config::Instance()->FsrCameraNear.value_or_default();
-                      rcasConstants.CameraFar = Config::Instance()->FsrCameraFar.value_or_default();
-                  }
+                      auto copied = _subrectCopied[(size_t) slot];
+                      return copied != nullptr ? copied : SubrectInput(InCommandList, resource, slot);
+                  };
 
-                  if (!RCAS->Dispatch(InCommandList, input, paramMotion, rcasConstants, output, paramDepth))
+                  if (!RCAS->Dispatch(InCommandList, input, viewInput(SubrectSlot::MV, paramMotion), rcasConstants,
+                                      output, viewInput(SubrectSlot::Depth, paramDepth)))
                   {
                       Config::Instance()->RcasEnabled.set_volatile_value(false);
                       return false;
@@ -232,7 +657,8 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
               } });
     }
 
-    // F5LUT: the LUT stack on the upscaler's output, after sharpening, while NR is not grading it (F5Lut_Common.h)
+    // F5LUT: the LUT stack on the upscaler's output, after sharpening (after NR's pass when the sharpening is deferred
+    // to it, see PostNrSharpen), while NR is not grading it (F5Lut_Common.h)
     if (F5Lut != nullptr && F5Lut->ShouldRun(IsHdr()))
     {
         pipeline.push_back(
@@ -296,6 +722,67 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
               } });
     }
 
+    bool placeOutput = false;
+
+    if (paramOutput && PlacesOutput(outputRect, !pipeline.empty()) &&
+        CheckSubrect(SubrectSlot::Output, outputRect, paramOutput))
+    {
+        // By value, the lambdas run after this scope
+        RC_Dx12* copy = SubrectCopy[(size_t) SubrectSlot::Output].get();
+
+        pipeline.push_back({ // Setup
+                             [&, copy](ID3D12Resource* nextOutput) -> ID3D12Resource*
+                             {
+                                 // Exact, output scaling and RCAS size their work by it
+                                 if (!copy->CreateBufferResource(Device, nextOutput, outputRect.Width,
+                                                                 outputRect.Height,
+                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false))
+                                 {
+                                     return nullptr;
+                                 }
+
+                                 copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                 placeOutput = true;
+                                 return copy->Buffer();
+                             },
+
+                             // Dispatch
+                             [&, copy](ID3D12Resource* input, ID3D12Resource* output) -> bool
+                             {
+                                 copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                 return copy->Dispatch(InCommandList, input, output, 0, 0, outputRect.X, outputRect.Y,
+                                                       outputRect.Width, outputRect.Height);
+                             } });
+    }
+
+    if (padded && paramOutput)
+    {
+        // By value, the lambdas run after this scope. PadInputs checked it's ready.
+        RC_Dx12* copy = PadCopy[PadOutput].get();
+
+        pipeline.push_back({ // Setup
+                             [&, copy](ID3D12Resource* nextOutput) -> ID3D12Resource*
+                             {
+                                 // Exact, output scaling and RCAS size their work by it
+                                 if (!copy->CreateBufferResource(Device, nextOutput, DisplayWidth(), DisplayHeight(),
+                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false))
+                                 {
+                                     return nullptr;
+                                 }
+
+                                 copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                 return copy->Buffer();
+                             },
+
+                             // Dispatch
+                             [&, copy](ID3D12Resource* input, ID3D12Resource* output) -> bool
+                             {
+                                 copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                 return copy->Dispatch(InCommandList, input, output, 0, 0, 0, 0, padUpscaleWidth,
+                                                       padUpscaleHeight);
+                             } });
+    }
+
     // RCAS setup and DLSS zero the game's sharpness, restored after EvaluateInternal
     float originalSharpness = 0.0f;
     bool hasSharpness =
@@ -323,9 +810,18 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
         ~RestoreOutput() { params->Set(NVSDK_NGX_Parameter_Output, output); }
     } restoreOutput { InParameters, paramOutput };
 
-    UpscalerTime->Start(InCommandList);
+    if (placeOutput)
+        SetSubrectBase(InParameters, SubrectSlot::Output, 0, 0);
 
-    _barrierTransitions.clear();
+    if (deferSharpen)
+    {
+        // As the RCAS setup does: the upscaler's own sharpening off, the value kept for the deferred constants
+        _actualSharpness = _sharpness;
+        InParameters->Set(NVSDK_NGX_Parameter_Sharpness, 0.0f);
+        _sharpness = 0.0f;
+    }
+
+    UpscalerTime->Start(InCommandList);
 
     // Game's real output, our pass buffers track their own state
     std::optional<int32_t> outputBarrier = Config::Instance()->OutputResourceBarrier;
@@ -339,6 +835,12 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
     UpscalerTime->End(InCommandList);
 
+    if (padded)
+        RestorePadding(InParameters, padRestore);
+
+    if (placeOutput)
+        SetSubrectBase(InParameters, SubrectSlot::Output, outputRect.X, outputRect.Y);
+
     if (hasSharpness)
         InParameters->Set(NVSDK_NGX_Parameter_Sharpness, originalSharpness);
 
@@ -346,6 +848,21 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     {
         RestoreBarriers(InCommandList);
         return false;
+    }
+
+    if (deferSharpen && RCAS->IsInit())
+    {
+        _deferredRcas = makeRcasConstants();
+        _deferredMotion = paramMotion;
+        _deferredDepth = paramDepth;
+        _deferredOutput = paramOutput;
+
+        // The backend moved the motion and depth into its read state; RestoreBarriers at the end of Evaluate moves them
+        // back, so the deferred run needs those transitions again
+        _deferredTransitions = ForwardedTransitions::Pick(_barrierTransitions, paramMotion, paramDepth);
+
+        _sharpenDeferred = true;
+        PostNrSharpen::pending = this;
     }
 
     // Iterate FORWARDS to execute the shaders in the defined order
@@ -423,7 +940,7 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
         detailedGpuTimes.emplace_back(DetailedGpuTime { ShortName(), lastUpscalerTime.value(), true });
 
     if (lastRcasTime)
-        detailedGpuTimes.emplace_back(DetailedGpuTime { RCAS->Name(), lastRcasTime.value(), true });
+        detailedGpuTimes.emplace_back(DetailedGpuTime { RCAS->TimedShaderName(), lastRcasTime.value(), true });
 
     if (lastOutputScalingTime)
         detailedGpuTimes.emplace_back(DetailedGpuTime { OutputScaler->Name(), lastOutputScalingTime.value(), true });
@@ -477,6 +994,8 @@ IFeature_Dx12::~IFeature_Dx12()
         Bias.release();
         Magnifier.release();
         F5Lut.release();
+        for (auto& copy : SubrectCopy)
+            copy.release();
         UpscalerTime.release();
         return;
     }
@@ -494,4 +1013,11 @@ IFeature_Dx12::~IFeature_Dx12()
     Bias.reset();
     // Its lattice and buffer may still be read by lists on the GPU
     Util::DelayedDestroy(std::move(F5Lut));
+
+    // The last copy lists may still read them
+    for (auto& copy : SubrectCopy)
+    {
+        if (copy != nullptr)
+            Util::DelayedDestroy(std::move(copy));
+    }
 }

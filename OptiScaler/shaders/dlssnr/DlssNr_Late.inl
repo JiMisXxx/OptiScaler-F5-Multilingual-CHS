@@ -30,6 +30,10 @@ ComPtr<ID3D12Device> device;
 uint64_t serial = 0, successes = 0, stillRendering = 0, lastApplicationSuccesses = 0;
 uint64_t lastAppliedEpoch = 0; // capture epoch of the last picture NR ran on; 0: none yet (FinishedHistoryGap)
 bool loggedCrossQueue = false;
+// The last present found captures waiting only for another output size (the game shrinks or grows its upscaled picture
+// before presenting it). Keeps Acquire from replacing that reason with "Waiting for the previous picture".
+bool sizeMismatch = false;
+uint64_t sizeMismatchRun = 0; // presents in a row that found only other-size captures; reset when NR runs
 std::string status = "Waiting for a finished picture.";
 bool reset = true;
 // Native input's own history reset (ApplyNativeInput, ApplyVirtualUpscalerInput), apart from `reset` above: the swap chain
@@ -56,6 +60,9 @@ struct OpticalOffer
 };
 OpticalOffer optical;
 bool lastMotionWanted = false;
+// The same for the game's guides on a native Vulkan game (ApplyFinishedGameGuides with a flow): the setting the last
+// picture there was made under, so a switch starts NR's history over
+bool lastGuidesMotionWanted = false;
 
 // Native input's HDR10 scratch pair (no slot to keep it in): NR's linear scRGB picture and the PQ result in the picture's
 // own format. Recreated when the picture's size or format changes. A replaced buffer is kept until the frame number has
@@ -225,6 +232,8 @@ void Cancel()
     }
     reset = true;
     lastAppliedEpoch = 0;
+    sizeMismatch = false;
+    sizeMismatchRun = 0;
 }
 
 // Presents OptiScaler's own frame generation shows per game frame: 1 + the generated ones while it generates.
@@ -291,7 +300,8 @@ Slot* Acquire(ID3D12GraphicsCommandList* cmd)
                 slot.pending = false;
             }
         }
-        Say("Waiting for the previous picture to finish.");
+        if (!sizeMismatch)
+            Say("Waiting for the previous picture to finish.");
         return nullptr;
     }
     auto& slot = *next;
@@ -781,7 +791,34 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
     size_t index = 0;
     const auto pick = SelectFinishedInput(queue, desc, residualOnly, gameFrameHandoff, snapshot, index, inputs);
     if (pick == FinishedPick::None)
+    {
+        // Captures for another size than the picture never match it: the game resized its upscaled picture before
+        // presenting (NBA 2K27 at 2560x1600 on a 2560x1440 screen). Say so, as the Vulkan path does, and free them.
+        const Late::Slot* other = nullptr;
+        for (auto& slot : Late::slots)
+            if (slot.pending && slot.submitted && !slot.expired && slot.residualOnly == residualOnly &&
+                (slot.frame.OutputWidth != desc.Width || slot.frame.OutputHeight != desc.Height))
+            {
+                other = &slot;
+                slot.expired = true;
+                slot.pending = false;
+            }
+        // Said once the run is long enough: a game evaluating more than once per frame (NBA 2K27 does) can leave an
+        // extra capture of another size behind on a frame whose matching one was already used.
+        if (other && ++Late::sizeMismatchRun >= 60)
+        {
+            Late::sizeMismatch = true;
+            Late::Say(("The upscaler output (" + std::to_string(other->frame.OutputWidth) + "x" +
+                       std::to_string(other->frame.OutputHeight) + ") differs from the screen (" +
+                       std::to_string(desc.Width) + "x" + std::to_string(desc.Height) + ").")
+                          .c_str());
+        }
+        else if (!other)
+            Late::sizeMismatchRun = 0;
         return; // loading screen, another swapchain, or this real frame was already consumed
+    }
+    Late::sizeMismatch = false;
+    Late::sizeMismatchRun = 0;
     // Rendered on another queue and not finished yet: the present queue waits for it on the GPU (DlssNr_CrossQueueGate.h)
     // The wait is watched before it is queued (a wait the watchdog could not watch is never queued), and queued before
     // anything is recorded: a later failure below leaves only a wait the gate's own signal ends.
@@ -970,8 +1007,9 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
         return;
     }
     // Each finished-picture slot resets its list before recording again. It may remain in the pool unused
-    // after a mode change, so Superior can retire this recording after the GPU fence without waiting for that reset.
-    SuperiorRun::MarkSingleSubmit(cmd);
+    // after a mode change, so NR and Superior retire this recording after the GPU fence without waiting for that reset
+    // (NR's own tracker too: models parked later otherwise waited for the fallback timer).
+    MarkNrListSingleSubmit(cmd);
     ID3D12CommandList* lists[] = { cmd };
     queue->ExecuteCommandLists(1, lists);
     slot.done = slot.ready + 1;
@@ -1124,7 +1162,8 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
                                       ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* historyDistrust,
                                       bool depthReversed, bool reset, DXGI_COLOR_SPACE_TYPE colorSpace,
                                       D3D12_RESOURCE_STATES pictureState, unsigned long long epoch,
-                                      bool fromVirtualUpscaler, const FinishedGameFrame* game = nullptr)
+                                      bool fromVirtualUpscaler, const FinishedGameFrame* game = nullptr,
+                                      const FinishedGameFlow* flow = nullptr)
 {
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
     if ((!fromVirtualUpscaler && !Config::Instance()->DlssNrFinishedPicture.value_or_default()) ||
@@ -1135,7 +1174,7 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
         return false;
     }
     // Depth is optional: NR runs without it.
-    if (!queue || !cmd || !color || !motion)
+    if (!queue || !cmd || !color || !motion || (flow && (!flow->motion || !flow->mask)))
         return false;
     if (StreamlinePicture::NativeFgRunning())
     {
@@ -1232,7 +1271,7 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
         if (saidWeights != weightsSet)
         {
             saidWeights = weightsSet;
-            LOG_INFO("DLSS-NR finished picture (Vulkan game): model weights {}",
+            LOG_INFO("DLSS-NR finished picture (game's guides, Vulkan or D3D11 game): model weights {}",
                      weightsSet == "|" ? std::string("stock") : "sets \"" + weightsSet + "\" (A|B)");
         }
         frame.DepthInverted = game->depthInverted;
@@ -1249,6 +1288,30 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
         frame.MotionMatchesPicture = false;
         frame.HistoryDistrust = nullptr;
         frame.Reset = game->reset || Late::nativeReset || FinishedHistoryGap(Late::gameGuidesApplied, game->captureEpoch, 1);
+    }
+    // MotionSource=optical on a native Vulkan game (DlssNr_OpticalMotion.h): Optical F5Low's flow, measured on this very
+    // picture, in place of the game's motion; the depth, its subrect and the render size stay the game's. A switch of
+    // the setting starts NR over; a present without a flow takes the game's motion and keeps the history.
+    bool optical = false;
+    if (game)
+    {
+        const bool opticalWanted = OpticalMotion::Wanted(
+            { Config::Instance()->DlssNrMotionSourceOptical.value_or_default(), true, true,
+              Config::Instance()->DlssNrRunBeforeSr.value_or_default() ||
+                  Config::Instance()->DlssNrDeferredDlss.value_or_default() });
+        const auto source = OpticalMotion::Choose(opticalWanted, flow != nullptr, Late::lastGuidesMotionWanted);
+        optical = source.optical;
+        if (optical)
+        {
+            motion = flow->motion;
+            frame.MvScaleX = frame.MvScaleY = 1.0f;
+            frame.MotionVectorsLowResolution = false;
+            frame.MotionSubrectBaseX = frame.MotionSubrectBaseY = 0;
+            frame.MotionMatchesPicture = true;
+            frame.HistoryDistrust = flow->mask;
+            frame.Reset |= flow->reset;
+        }
+        frame.Reset |= source.reset;
     }
     frame.IndependentCommands = true;
     frame.OutputArrivalState = pictureState;
@@ -1283,7 +1346,9 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
     {
         if (depth)
             Barrier(cmd, depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Barrier(cmd, motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        // The flow already rests in NON_PIXEL_SHADER_RESOURCE (the producer's guide)
+        if (!optical)
+            Barrier(cmd, motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     g_compose->Dispatch(cmd, nrColor, depth, motion, nrColor, frame, queue);
     const bool ran = g_nr.successfulDispatches > before;
@@ -1295,14 +1360,17 @@ static bool ApplyFinishedPictureInput(ID3D12CommandQueue* queue, ID3D12GraphicsC
     {
         if (depth)
             Barrier(cmd, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        Barrier(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (!optical)
+            Barrier(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         if (ran)
             Late::gameGuidesApplied = game->captureEpoch;
     }
 
     Late::nativeReset = !ran;
     Late::Say(!Config::Instance()->DlssNrApplyModel.value_or_default() ? "NR changes are hidden." :
-        game ? (ran ? "Applying NR to the finished picture." : "Preparing NR for the finished picture.") :
+        game ? (ran ? (optical ? "Applying NR to the finished picture (Optical F5Low motion)."
+                               : "Applying NR to the finished picture.")
+                    : "Preparing NR for the finished picture.") :
         ran ? "Applying NR to the finished picture (native input)." : "Preparing NR for the finished picture (native input).");
     if (ran && (++Late::successes == 1 || Late::successes % 300 == 0))
         LOG_INFO("DLSS-NR {}: {} frames, {}x{}", fromVirtualUpscaler ? "on the virtual upscaler's picture" : "native input",
@@ -1426,12 +1494,14 @@ void NativeInputSkipped()
 bool ApplyFinishedGameGuides(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd, ID3D12Resource* color,
                              ID3D12Resource* depth, ID3D12Resource* motion, const FinishedGameFrame& game,
                              DXGI_COLOR_SPACE_TYPE colorSpace, D3D12_RESOURCE_STATES pictureState,
-                             unsigned long long epoch)
+                             unsigned long long epoch, const FinishedGameFlow* flow)
 {
     const bool ran = ApplyFinishedPictureInput(queue, cmd, color, depth, motion, nullptr, game.depthInverted, game.reset,
-                                               colorSpace, pictureState, epoch, false, &game);
+                                               colorSpace, pictureState, epoch, false, &game, flow);
     if (!ran)
         NativeInputSkipped();
+    // Only ever our own lists (the producer, the guide runner), reset before they record again
+    MarkNrListSingleSubmit(cmd);
     return ran;
 }
 
@@ -1445,6 +1515,8 @@ bool ApplyNativeInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd,
                                                colorSpace, pictureState, epoch, false);
     if (!ran)
         NativeInputSkipped();
+    // Only ever our own lists (the producer, the guide runner), reset before they record again
+    MarkNrListSingleSubmit(cmd);
     return ran;
 }
 
@@ -1457,5 +1529,7 @@ bool ApplyVirtualUpscalerInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandL
                                                colorSpace, pictureState, epoch, true);
     if (!ran)
         NativeInputSkipped();
+    // Only ever our own lists (the producer, the guide runner), reset before they record again
+    MarkNrListSingleSubmit(cmd);
     return ran;
 }

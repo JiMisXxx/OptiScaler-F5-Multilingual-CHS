@@ -11,6 +11,8 @@
 #include "precompile/bcds_kaiser2_Shader_Vk.h"
 #include "precompile/bcds_kaiser3_Shader_Vk.h"
 #include "precompile/BCDS_magc_Shader_Vk.h"
+#include "precompile/BCDS_mitchell_Shader_Vk.h"
+#include "precompile/BCDS_ewa_robidoux_Shader_Vk.h"
 #include "precompile/BCUS_Shader_Vk.h"
 #include "fsr1/ffx_fsr1.h"
 #include "fsr1/FSR_EASU_Shader_Vk.h"
@@ -105,6 +107,13 @@ OS_Vk::OS_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalD
             case Scaler::Magic:
                 shaderCode = std::vector<char>(bcds_magc_spv, bcds_magc_spv + sizeof(bcds_magc_spv));
                 break;
+            case Scaler::MitchellNetravali:
+                shaderCode = std::vector<char>(bcds_mitchell_spv, bcds_mitchell_spv + sizeof(bcds_mitchell_spv));
+                break;
+            case Scaler::EwaRobidoux:
+                shaderCode =
+                    std::vector<char>(bcds_ewa_robidoux_spv, bcds_ewa_robidoux_spv + sizeof(bcds_ewa_robidoux_spv));
+                break;
             default:
                 shaderCode = std::vector<char>(bcds_bicubic_spv, bcds_bicubic_spv + sizeof(bcds_bicubic_spv));
                 break;
@@ -151,20 +160,16 @@ bool OS_Vk::Dispatch(VkCommandBuffer InCmdList, const VkImageInfo& InResourceVie
     constants.destWidth = dstW;
     constants.destHeight = dstH;
 
-    if (_mappedConstantBuffer)
-    {
-        if (ActiveScaler() == Scaler::FSR1)
-            memcpy(_mappedConstantBuffer, &fsr1Constants, sizeof(UpscaleShaderConstants));
-        else
-            memcpy(_mappedConstantBuffer, &constants, sizeof(Constants));
-    }
-
     // Advance Frame Index
     _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
     VkDescriptorSet currentSet = _descriptorSets[_currentSetIndex];
 
+    // This instance's scaler (a Neural Rendering instance has its own), in the current set's slot
+    const auto bufferInfo = ActiveScaler() == Scaler::FSR1
+                                ? WriteConstants(&fsr1Constants, sizeof(UpscaleShaderConstants))
+                                : WriteConstants(&constants, sizeof(Constants));
+
     // Build Descriptor Writes
-    VkDescriptorBufferInfo bufferInfo { _constantBuffer, 0, sizeof(Constants) };
     VkDescriptorImageInfo sourceInfo { VK_NULL_HANDLE, InResourceView.ImageView,
                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo destInfo { VK_NULL_HANDLE, OutResourceView.ImageView, VK_IMAGE_LAYOUT_GENERAL };

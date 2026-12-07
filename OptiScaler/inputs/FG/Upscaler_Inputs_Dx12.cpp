@@ -11,6 +11,60 @@
 using namespace OptiMath;
 static DS_Dx12* DepthScale = nullptr;
 
+// The hudless picture a game (or a mod) passes with the upscaler inputs (NGX parameter Opti.Hudless with its state in
+// Opti.Hudless.State): finished before present like a Streamline hudless tag, so the FG output reads it at present.
+// Used instead of the HUD fix for that frame.
+static bool SetGameHudless(NVSDK_NGX_Parameter* parameters, IFGFeature_Dx12* fg)
+{
+    ID3D12Resource* hudless = nullptr;
+    if (parameters->Get("Opti.Hudless", &hudless) != NVSDK_NGX_Result_Success)
+        parameters->Get("Opti.Hudless", (void**) &hudless);
+
+    if (hudless == nullptr)
+        return false;
+
+    unsigned int state = 0;
+    if (parameters->Get("Opti.Hudless.State", &state) != NVSDK_NGX_Result_Success)
+    {
+        static bool warned = false;
+        if (!std::exchange(warned, true))
+            LOG_WARN("Opti.Hudless is ignored without Opti.Hudless.State");
+
+        return false;
+    }
+
+    const auto desc = hudless->GetDesc();
+
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+    {
+        static bool warnedDesc = false;
+        if (!std::exchange(warnedDesc, true))
+            LOG_WARN("Opti.Hudless is ignored, it isn't a single sampled 2D texture");
+
+        return false;
+    }
+
+    static bool logged = false;
+    if (!std::exchange(logged, true))
+        LOG_INFO("The game passes its hudless picture (Opti.Hudless), the HUD fix stands aside for it");
+
+    // No command list: the FG output reads it at present
+    Dx12Resource setResource {};
+    setResource.type = FG_ResourceType::HudlessColor;
+    setResource.resource = hudless;
+    setResource.width = desc.Width;
+    setResource.height = desc.Height;
+    setResource.state = (D3D12_RESOURCE_STATES) state;
+    setResource.validity = FG_ResourceValidity::UntilPresent;
+
+    unsigned int flip = 0;
+    parameters->Get("Opti.Hudless.Flip", &flip);
+    setResource.flip = flip != 0;
+
+    fg->SetResource(&setResource);
+    return true;
+}
+
 namespace
 {
 namespace Views = DlssNr::Views;
@@ -406,6 +460,9 @@ void UpscalerInputsDx12::UpscaleEnd(ID3D12GraphicsCommandList* InCmdList, NVSDK_
     // FG Dispatch
     if (fg->IsActive() && Config::Instance()->IsFGEnabled() && State::Instance().currentSwapchain != nullptr)
     {
+        if (SetGameHudless(InParameters, fg))
+            return;
+
         if (Config::Instance()->FGHUDFix.value_or_default())
         {
             // For signal after mv & depth copies

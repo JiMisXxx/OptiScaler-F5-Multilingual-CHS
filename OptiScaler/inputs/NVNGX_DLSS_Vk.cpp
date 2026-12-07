@@ -616,9 +616,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
                             : nullptr;
         customRR != nullptr)
     {
-        if (customRR->VULKAN_GetFeatureRequirements != nullptr)
-            return customRR->VULKAN_GetFeatureRequirements(VulkanInstance, PhysicalDevice, FeatureDiscoveryInfo,
-                                                           OutSupported);
+        if (customRR->ngx.VULKAN_GetFeatureRequirements != nullptr)
+            return customRR->ngx.VULKAN_GetFeatureRequirements(VulkanInstance, PhysicalDevice, FeatureDiscoveryInfo,
+                                                               OutSupported);
 
         return Nvngx_RR::ReportSupported(OutSupported);
     }
@@ -753,7 +753,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature1(VkDevice InDevice
     if (Nvngx_FG::isVulkanAvailable() && InFeatureID == NVSDK_NGX_Feature_FrameGeneration)
     {
         auto result = Nvngx_FG::VULKAN_CreateFeature1(InDevice, InCmdList, InFeatureID, InParameters, OutHandle);
-        LOG_INFO("Creating new modded DLSSG feature with HandleId: {0}", (*OutHandle)->Id);
+        // A failed create gives no handle
+        if (result == NVSDK_NGX_Result_Success && OutHandle != nullptr && *OutHandle != nullptr)
+            LOG_INFO("Creating new modded DLSSG feature with HandleId: {0}", (*OutHandle)->Id);
+        else
+            LOG_ERROR("Creating modded DLSSG feature failed: {:X}", (UINT) result);
+
         return result;
     }
     else if (InFeatureID != NVSDK_NGX_Feature_SuperSampling && InFeatureID != NVSDK_NGX_Feature_RayReconstruction)
@@ -864,7 +869,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer In
     if (Nvngx_FG::isVulkanAvailable() && InFeatureID == NVSDK_NGX_Feature_FrameGeneration)
     {
         auto result = Nvngx_FG::VULKAN_CreateFeature(InCmdBuffer, InFeatureID, InParameters, OutHandle);
-        LOG_INFO("Creating new modded DLSSG feature with HandleId: {0}", (*OutHandle)->Id);
+        // A failed create gives no handle
+        if (result == NVSDK_NGX_Result_Success && OutHandle != nullptr && *OutHandle != nullptr)
+            LOG_INFO("Creating new modded DLSSG feature with HandleId: {0}", (*OutHandle)->Id);
+        else
+            LOG_ERROR("Creating modded DLSSG feature failed: {:X}", (UINT) result);
+
         return result;
     }
     else if (InFeatureID != NVSDK_NGX_Feature_SuperSampling && InFeatureID != NVSDK_NGX_Feature_RayReconstruction)
@@ -923,7 +933,10 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle*
         if (deviceContext == State::Instance().currentFeature)
             State::Instance().currentFeature = nullptr;
 
-        vkDeviceWaitIdle(vkDevice);
+        // The feature's own device: the global one can be stale (another device made later, or destroyed at shutdown)
+        if (auto device = deviceContext->GetDevice(); device != VK_NULL_HANDLE)
+            vkDeviceWaitIdle(device);
+
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
         VkContexts[handleId].feature.reset();
@@ -977,21 +990,31 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
         {
             frameCount = 1;
         }
-        state.dlssgDetectedInterpolationCount = frameCount;
+        state.SetDlssgDetectedInterpolationCount(frameCount);
         evalWithoutFG = 0;
         fgEvalSeen = true;
+
+        // Multi frame generation can evaluate once per generated frame, only the first one is a new game frame
+        uint32_t frameIndex = 1;
+        if (InParameters != nullptr)
+            InParameters->Get("DLSSG.MultiFrameIndex", &frameIndex);
+
+        if (state.activeFgInput == FGInput::NvngxFG && frameIndex <= 1)
+            state.gameFrameRate.Present(Util::MillisecondsNow());
     }
     else if (fgEvalSeen && ++evalWithoutFG == 6)
     {
         // Game stopped evaluating FG, report it as disabled
-        state.dlssgDetectedInterpolationCount = 0;
+        state.SetDlssgDetectedInterpolationCount(0);
     }
 
     if (VkContexts[handleId].feature == nullptr) // prevent source api name flicker when dlssg is active
         state.setInputApiName = state.currentInputApiName;
 
     const auto targetApiName =
-        !state.setInputApiName.has_value() ? ApiUpscalerInput::DLSS_VK : state.setInputApiName.value();
+        !state.setInputApiName.has_value()
+            ? (state.rrHandles.contains(handleId) ? ApiUpscalerInput::DLSSD_VK : ApiUpscalerInput::DLSS_VK)
+            : state.setInputApiName.value();
 
     if (state.currentInputApiName != targetApiName)
         state.currentInputApiName = targetApiName;

@@ -9,7 +9,7 @@ This fork is experimental. Do not use injection mods in anti-cheat-protected mul
 - NVIDIA driver 616.56 or newer.
 - The complete release archive from this repository. It includes `setup_windows.bat`, the
   `OptiScaler` backend folder, `OptiScaler.dll`, `OptiScaler.ini`, and `nvngx.dll_dlssnr.dll`.
-- A separately obtained `nvngx_dlssnr.dll` 310.8 runtime appropriate for the GPU.
+- A separately obtained `nvngx_dlssnr.dll` 310.9.16 runtime appropriate for the GPU.
 
 The two similarly named files are different and both are required:
 
@@ -49,17 +49,28 @@ the file actually loaded is the port build and not the forwarder.
 
 | GPU | Runtime | SHA-256 |
 |---|---|---|
-| RTX 50 | Original NVIDIA-signed 310.8 | `E16BCF15E16E13F527491CDF7845B2FE6521A738D8F7C9C721866A8496E1FC8E` |
-| RTX 20 / 30 / 40 | ShortFuse cross-generation 310.8 | `E67DEE209320CDAFE0E93E45675D7AA34323A53ACC57A72B2E40A181581C989A` |
+| RTX 50 | Original NVIDIA-signed 310.9.16 | `2BC19BC09A7B89DD44F73E2AC0108FCC586E2154BDD0830F242F4F040E28789F` |
+| RTX 20 / 30 / 40 | ShortFuse cross-generation 310.9.16 | `CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED` |
 
-For RTX 20/30/40, obtain the compatibility runtime from
-[ShortFuse's pinned RenoDX thread](https://discord.com/channels/1408098019194310818/1543976771920330884).
-The compatibility DLL automatically selects an FP16-oriented path on RTX 20/30, an Ada-compatible
-path on RTX 40, and leaves the RTX 50 path unchanged.
+NVIDIA's original 310.9.16 runs only on RTX 50. For RTX 20/30/40, obtain the compatibility runtime
+from [ShortFuse's pinned RenoDX thread](https://discord.com/channels/1408098019194310818/1543976771920330884).
+The compatibility DLL keeps NVIDIA's model and adds GPU programs that RTX 20, 30 and 40 cards can
+run; on RTX 50 it behaves like the original.
 
-The compatibility runtime is modified, so Windows reports the original NVIDIA signature as invalid.
-That is expected for this exact hash, but it removes the assurance provided by Authenticode. Keep
-security protection enabled, use only the pinned developer attachment, and verify the SHA-256 value:
+For RTX 20 and 30 there are also patched builds made by this project's community, **V7 / V7B** and
+**V8 / V8B**, pinned in [our Discord channel](https://discord.com/channels/1557798064339689617/1557812873445642260).
+They are optional and modified in the same way, so the same caution applies: take them only from
+the pinned posts and compare the SHA-256 with the one given there.
+
+The older 310.8 runtimes still work: NVIDIA-signed 310.8 (RTX 50)
+`E16BCF15E16E13F527491CDF7845B2FE6521A738D8F7C9C721866A8496E1FC8E` and ShortFuse cross-generation
+310.8 (RTX 20/30/40) `E67DEE209320CDAFE0E93E45675D7AA34323A53ACC57A72B2E40A181581C989A`. 310.8 has
+no small network, so every preset uses the main one there.
+
+The compatibility runtime is modified, so Windows reports no valid NVIDIA signature for it (310.8:
+invalid, 310.9.16: not signed). That is expected for these exact hashes, but it removes the
+assurance provided by Authenticode. Keep security protection enabled, use only the pinned developer
+attachment, and verify the SHA-256 value:
 
 ```powershell
 Get-FileHash .\nvngx_dlssnr.dll -Algorithm SHA256
@@ -214,10 +225,11 @@ following local structure. The corresponding INI keys are `Pass2Intensity`, `Pas
 Use `auto` for the default behavior. Styles retain `Pass2Style` / `Pass3Style`.
 
 These controls apply to D3D12 multipass and its bridges, both before/after SR and after native RR.
-Native Vulkan and the driver-proxy backend remain single-pass. Preset hints are still transmitted
-at model creation, but the runtime version 310.8 contains a single built-in preset and falls back to
-it for any hint, so changing a hint is not expected to change the picture. They are preserved under
-**Advanced preset hints (effect unverified)** and in the INI for compatibility.
+Native Vulkan and the driver-proxy backend remain single-pass. Preset hints are transmitted at model
+creation. With 310.9.16 the hint picks the model's network (A the main one, Default and B the
+smaller one; see [Superior Scaling](docs/Superior-Scaling-port.md)); 310.8 has a single built-in
+network and falls back to it for any hint, so there a hint is not expected to change the picture.
+They are preserved under **Advanced preset hints (effect unverified)** and in the INI for compatibility.
 
 ## What the model sees
 

@@ -1593,9 +1593,12 @@ bool F5Low_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* 
             listAllows = false;
         }
 
+        // The present mode override ([V-Sync] VulkanPresentMode) owns the mode while it is set: its mode is already in
+        // pCreateInfo and stays, MAILBOX included
+        const bool tearingRule = Config::Instance()->F5LowVulkanTearing.value_or_default() &&
+                                 !Config::Instance()->VulkanPresentMode.has_value();
         const auto chosen = ChoosePresentMode(static_cast<int>(pCreateInfo->presentMode), immediateSupported,
-                                              listAllows, Config::Instance()->F5LowVulkanTearing.value_or_default(),
-                                              Config::Instance()->IsFGEnabled());
+                                              listAllows, tearingRule, Config::Instance()->IsFGEnabled());
         info.presentMode = static_cast<VkPresentModeKHR>(chosen.mode);
         _gamePresentMode = static_cast<int>(pCreateInfo->presentMode);
         _tearing = chosen.why == TearingWhy::Tearing;
@@ -2939,8 +2942,15 @@ F5Low_Vk::Outcome F5Low_Vk::Generate(VkQueue queue, const VkPresentInfoKHR* pres
 
     native::RecordCopyToShared(cmd, source, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, s.color, _gameQueueFamily);
 
+    // The HUD fix's UI texture path hands over the presented picture with a request to take the UI out of it: done
+    // here, in our own list before the copy (FSR FG does it in its prepare)
+    uint8_t unblended = 0;
+
     if (useHudless)
+    {
+        unblended = UnblendUi(cmd, p.index);
         native::RecordCopyToShared(cmd, p.hudless->image, p.hudless->layout, s.hudless, _gameQueueFamily);
+    }
 
     native::RecordCopyToShared(cmd, velocity.image, velocity.layout, s.motion, _gameQueueFamily);
 
@@ -2997,6 +3007,7 @@ F5Low_Vk::Outcome F5Low_Vk::Generate(VkQueue queue, const VkPresentInfoKHR* pres
 
     s.ready.Next();
     slot.used[0] = true;
+    UiUnblendSubmitted(p.index, unblended);
 
     // From here the game's present waits on our copy in, whatever else happens
     finalInfo.waitSemaphoreCount = 1;

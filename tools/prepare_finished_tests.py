@@ -93,6 +93,10 @@ pattern = r"    if \(!CreateComputePipeline\(InDevice, &_pipelineState, DlssNr_c
 ctor, hits = re.subn(pattern, "", ctor)
 if hits != 1:
     raise RuntimeError("Main NR constructor exclusion did not match exactly once")
+# Nor is the skin softening shader, which the constructor starts building when the option is on.
+ctor, hits = re.subn(r"    if \([^;{}]*DlssNrSkinScatter[^;{}]*\)\s*\n\s*StartSkinScatterBuild\(\);[^\n]*\n", "", ctor)
+if hits != 1:
+    raise RuntimeError("Skin softening constructor exclusion did not match exactly once")
 write("FinishedComposeConstructor.inl", ctor)
 
 # Resource upload/readback helpers are shared with the existing performance fixture, not copied.
@@ -114,7 +118,7 @@ for source, needles in [
             raise RuntimeError(f"Production entry no longer uses tested policy: {needle}")
 
 header = read("OptiScaler/shaders/dlssnr/DlssNr_Dx12.h")
-for declaration in ["#define DLSSNR_NUM_OF_HEAPS 96", "kSrvCount = 6", "kUavCount = 2", "_numThreadsX = 8", "_numThreadsY = 8"]:
+for declaration in ["#define DLSSNR_NUM_OF_HEAPS 96", "kSrvCount = 7", "kUavCount = 2", "_numThreadsX = 8", "_numThreadsY = 8"]:
     if declaration not in header:
         raise RuntimeError(f"Production PQ owning-class layout changed: {declaration}")
 

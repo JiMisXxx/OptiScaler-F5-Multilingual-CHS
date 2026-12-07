@@ -6,6 +6,7 @@
 #include "proxies/NVNGX_Proxy.h"
 #include "proxies/Ntdll_Proxy.h"
 #include <proxies/FfxApi_Proxy.h>
+#include <cmath>
 #include <numbers>
 #include <misc/IdentifyGpu.h>
 
@@ -350,10 +351,10 @@ NVSDK_NGX_Result Nvngx_FFX::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* InC
         InParameters->Get("DLSSG.CameraFar", &cameraFar);
     }
 
-    if (cameraNear != 0.0f && cameraFar == 0.0f)
+    if (cameraNear != 0.0f && (cameraFar == 0.0f || !std::isfinite(cameraFar)))
     {
-        // A CameraFar value of zero indicates an infinite far plane. Due to a bug in FSR's
-        // setupDeviceDepthToViewSpaceDepthParams function, CameraFar must always be greater than
+        // A CameraFar value of zero or infinity (OptiScaler's own DLSSG output) indicates an infinite far plane. Due to
+        // a bug in FSR's setupDeviceDepthToViewSpaceDepthParams function, CameraFar must always be greater than
         // CameraNear when in use.
         depthPlaneInfinite = true;
         cameraFar = cameraNear + 1.0f;
@@ -384,27 +385,16 @@ NVSDK_NGX_Result Nvngx_FFX::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* InC
 
     if (InOurHandle->fgContext->ctx == nullptr)
     {
-        ffxQueryDescGetVersions versionQuery {};
-        versionQuery.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-        versionQuery.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-        versionQuery.device = InOurHandle->device;
-        uint64_t versionCount = 0;
-        versionQuery.outputCount = &versionCount;
-        // get number of versions for allocation
-        FfxApiProxy::D3D12_Query(nullptr, &versionQuery.header);
+        // The SDK's versions with the driver's ML FG (given to the SDK through AmdExtFfxApi), so FSR 4 FG is
+        // there without the updated SDK; the arrays were checked before they were filled
+        FfxApiProxy::D3D12_QueryFgVersions(InOurHandle->device, State::Instance().ffxFGVersionIds,
+                                           State::Instance().ffxFGVersionNames);
 
-        if (versionCount == 0)
+        if (State::Instance().ffxFGVersionIds.empty())
         {
             LOG_ERROR("No FFX FG version found");
             return NVSDK_NGX_Result_Fail;
         }
-
-        State::Instance().ffxFGVersionIds.resize(versionCount);
-        State::Instance().ffxFGVersionNames.resize(versionCount);
-        versionQuery.versionIds = State::Instance().ffxFGVersionIds.data();
-        versionQuery.versionNames = State::Instance().ffxFGVersionNames.data();
-        // fill version ids and names arrays.
-        FfxApiProxy::D3D12_Query(nullptr, &versionQuery.header);
 
         ffxCreateContextDescFrameGeneration createFg {};
         createFg.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;

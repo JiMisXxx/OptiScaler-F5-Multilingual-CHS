@@ -35,7 +35,8 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
     // A parked context still links the XeLL context it was made with: XeLL is let go of once the last of them is
     // destroyed, not before (XeFG first, then XeLL, as Intel's sample does)
     bool _xellReleasePending = false;
-    void ParkSwapchainContext(xefg_swapchain_handle_t context);
+    // `xellPending`: its XeLL context goes once the last parked context is destroyed (set under the same lock)
+    void ParkSwapchainContext(xefg_swapchain_handle_t context, bool xellPending = false);
     void RetryParkedContexts(const char* when);
 
     uint32_t _width = 0;

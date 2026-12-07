@@ -423,6 +423,17 @@ int main()
     CHECK(BlockedByFrameGeneration(false, false, false) == FgBlock::None);
     CHECK(BlockedByFrameGeneration(false, false, true) == FgBlock::GameDlssg);  // the game's own DLSS-G
     CHECK(BlockedByFrameGeneration(true, true, true) == FgBlock::GameDlssg);    // even beside F5Low
+    // The frame generation bridge: every output takes NR's picture, the game's own DLSS-G still blocks
+    CHECK(BlockedOnPresent(true, true, false, false) == FgBlock::None);      // FSR FG / XeFG / DLSS-G output, bridged
+    CHECK(BlockedOnPresent(true, true, true, false) == FgBlock::None);       // F5Low, bridged
+    CHECK(BlockedOnPresent(true, true, false, true) == FgBlock::GameDlssg);  // the game's own DLSS-G
+    CHECK(BlockedOnPresent(false, true, false, false) == FgBlock::OptiFg);   // the Vulkan swapchain: as before
+    CHECK(BlockedOnPresent(false, true, true, false) == FgBlock::None);
+    // The other placement settles before this one runs (no GPU wait between the two queues)
+    CHECK(!OtherPlacementSettling(10000.0, 0.0));                            // never ran
+    CHECK(OtherPlacementSettling(10000.0, 9600.0));                          // 400 ms ago
+    CHECK(!OtherPlacementSettling(10000.0, 10000.0 - kPlacementSettleMs));   // settled
+    CHECK(!OtherPlacementSettling(10000.0, 2000.0));
     CHECK(std::string(FgBlockText(FgBlock::None)).empty());
     CHECK(std::string(FgBlockText(FgBlock::OptiFg)).find("FSR FG or DLSS-G") != std::string::npos);
     CHECK(std::string(FgBlockText(FgBlock::GameDlssg)).find("game's own DLSS") != std::string::npos);

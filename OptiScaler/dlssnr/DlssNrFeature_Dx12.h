@@ -52,6 +52,13 @@ void EvaluateAfterUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramete
                           ID3D12CommandQueue* timingQueue = nullptr, bool rayReconstruction = false,
                           unsigned long long submissionEpoch = 0, uint32_t gameFeature = 0);
 
+// True when NR's after-upscaler pass will run in the command list an upscaler evaluate on this thread is recorded in,
+// right after it: NR is on, Finished Picture is not taking the pass to the present (it is off while a ScopedNrInList
+// lives), Deferred DLSS is not running its own pass, and the pass is not set before SR. Conservative: a frame where
+// Run before SR falls back after SR still counts as false. Used by [Sharpness] AfterNeuralRendering, which defers the
+// upscaler's sharpening to that pass and has nothing to follow otherwise.
+bool RunsAfterUpscaleInList(bool rayReconstruction);
+
 // While one of these lives on a thread, NR's evaluate calls on it ignore [DlssNr] FinishedPicture and work in the
 // command list they are given, like the ordinary after-SR placement. For the virtual upscaler's backend pass under
 // frame generation: Finished Picture would leave the work to the present, on whichever queue presents
@@ -183,16 +190,57 @@ bool ApplyVirtualUpscalerInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandL
 // its own upscaler (`depth` may be null; both rest in COMMON, at the game's allocation, and are left in it) and what
 // its call said about the frame (`game`). The picture is in `pictureState` on entry and is left in it. `epoch` is the
 // Vulkan present count.
+// `flow` ([DlssNr] MotionSource=optical on a native Vulkan game, dlssnr/DlssNr_OpticalMotion.h): Optical F5Low's
+// guides measured on this very picture in a list sent before this one on `queue`; NR takes `motion` (RGBA16F at the
+// picture's size, .xy in pixels, current to previous, resting in NON_PIXEL_SHADER_RESOURCE) and `mask` (the trust mask)
+// in place of the game's motion, the depth stays the game's. `reset`: the flow does not continue the last frame's.
+// Null: the game's motion. (FinishedGameFlow is in DlssNr_FinishedGameFrame.h.)
 bool ApplyFinishedGameGuides(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd, ID3D12Resource* color,
                              ID3D12Resource* depth, ID3D12Resource* motion, const FinishedGameFrame& game,
                              DXGI_COLOR_SPACE_TYPE colorSpace, D3D12_RESOURCE_STATES pictureState,
-                             unsigned long long epoch);
+                             unsigned long long epoch, const FinishedGameFlow* flow = nullptr);
+// Finished Picture on a Direct3D 11 game that calls its own upscaler (dlssnr/DlssNr_FinishedDx11Rules.h,
+// shaders/dlssnr/DlssNr_FinishedDx11.inl). At the game's D3D11 upscaler call: copies its depth (may be null) and
+// motion, D3D12 resources shared from D3D11 and resting in COMMON, into a ring slot on `queue` (the paired D3D12
+// device's queue), with what the call said about the frame (`frame`, captureEpoch = State::frameCount). False: no copy
+// this frame (the reason is in FinishedPictureStatus()). The caller makes D3D11 wait for this queue before it
+// overwrites the shared textures.
+struct FinishedDx11Guides
+{
+    ID3D12Resource* depth = nullptr;  // null: no depth. Rests in COMMON, the game's typed format and allocation.
+    ID3D12Resource* motion = nullptr; // rests in COMMON, the game's typed format and allocation
+    FinishedGameFrame frame;
+    double ageMs = 0.0; // CPU time from the capture to this take
+};
+bool CaptureFinishedDx11(ID3D12CommandQueue* queue, ID3D12Resource* depth, ID3D12Resource* motion,
+                         const FinishedGameFrame& frame);
+// At the game's present (present count `present`): the newest capture, if it is of this picture and no present took it.
+// Used on `queue` (the same queue as the captures) by a list sent after this; call FinishedDx11Used(queue) after that
+// list was sent (or not), so the slot can be written again once the GPU is past it.
+bool TakeFinishedDx11(ID3D12CommandQueue* queue, uint64_t present, FinishedDx11Guides& out);
+void FinishedDx11Used(ID3D12CommandQueue* queue);
+// The game called its D3D11 upscaler with Finished Picture on in the last presents.
+bool FinishedDx11Recent(uint64_t present);
 // Finished Picture on a Vulkan game has been idle for a while (or NR is off): lets go of the pass the way a
 // switched-off NR does (the models and surfaces are parked, freed once the GPU is done with `cmd` and a few epochs went
 // by), and of the HDR10 scratch pair and the composition pass once nothing is parked any more. Call it every present
 // while it returns true, on a list that is then executed, with the caller's present count as `epoch`; the caller has
 // waited for its own last list.
 bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoch);
+// Util::MillisecondsNow() when NR last ran at the game's upscaler call (before or after SR), 0 never. That pass is the
+// one ReleaseFinishedIdle releases: the present-side Finished Picture passes keep it while this is recent.
+double UpscalerSeamUsedMs();
+// The Vulkan frame generation bridge: Finished Picture ran NR at the present (Util::MillisecondsNow()), so NR at the
+// game's upscaler call waits until that pass has settled (DlssNr_FinishedVkRules.h, OtherPlacementSettling).
+void NoteFinishedPresentRan();
+// For a list of our own that NR may have recorded on and that is always reset before it records again (the Finished
+// Picture lists, Optical F5Low's producer): its recording ends at the GPU fence of its next submit, not at the next
+// reset. Call any time after NR recorded on it and before that submit. Contract: such a list is submitted exactly
+// once per reset; a second submit of the same recording would not be waited for, and a model parked meanwhile could
+// be freed while the GPU still runs it. A list left unused after a mode change otherwise stayed an open recording
+// forever, and every model parked after it (a weights switch, a placement change) waited for the long fallback timer
+// instead of a few frames: video memory over budget and low fps for many seconds.
+void MarkNrListSingleSubmit(ID3D12GraphicsCommandList* cmd);
 // A native-input frame went by without NR (NR off, a mode without NR, the virtual upscaler's own pass): the next NR frame
 // starts its history over instead of blending with the picture from before the gap. The two entries above do this
 // themselves for a frame they did not run on.

@@ -5,6 +5,7 @@
 
 #include <upscalers/IFeature_Dx11.h>
 #include <upscalers/FeatureProvider_Dx11.h>
+#include <upscalers/dlss/DLSSFeature_Dx11.h>
 
 #include "NVNGX_DLSS.h"
 #include "NVNGX_Parameter.h"
@@ -16,6 +17,7 @@
 #include <ankerl/unordered_dense.h>
 #include <imgui/ImGuiNotify.hpp>
 #include <misc/IdentifyGpu.h>
+#include <dlssnr/DlssNr_FinishedDx11.h>
 
 static ID3D11Device* D3D11Device = nullptr;
 static std::atomic<bool> _d3d11DeviceDestroyed { false };
@@ -272,6 +274,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_Shutdown()
     // }
 
     // Dx11Contexts.clear();
+
+    // Custom NGX runtimes (custom\<name>\dlss) that were inited
+    DLSSFeatureDx11::Shutdown(D3D11Device);
 
     D3D11Device = nullptr;
     State::Instance().currentFeature = nullptr;
@@ -729,6 +734,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_EvaluateFeature(ID3D11DeviceConte
     }
 
     auto upscaleResult = deviceContext->Evaluate(InDevCtx, InParameters);
+
+    // Finished Picture: the call's depth and motion for NR at the game's present (does nothing while it is off)
+    DlssNr::FinishedDx11::OnEvaluate(D3D11Device, InDevCtx, InParameters, deviceContext, upscaleResult);
 
     if (State::Instance().activeFgInput == FGInput::Upscaler)
     {

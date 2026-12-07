@@ -55,6 +55,30 @@ int main()
     c = Choose(false, false, last);
     CHECK(!c.optical && !c.reset);
 
+    // Native Vulkan: the game's depth subrect from its DLSS call
+    {
+        auto r = DepthRectForGameCall(3840, 2160, 0, 0, 0, 0); // no subrect: the whole allocation
+        CHECK(r.width == 3840 && r.height == 2160 && r.x == 0 && r.y == 0);
+        float t[4];
+        DepthTransformForRect(r, 3840, 2160, t);
+        CHECK(t[0] == 1.0f && t[1] == 1.0f && t[2] == 0.0f && t[3] == 0.0f);
+
+        r = DepthRectForGameCall(3840, 2160, 0, 0, 2560, 1440); // Quality at 4K in a 4K allocation (dynamic resolution)
+        CHECK(r.width == 2560 && r.height == 1440);
+        DepthTransformForRect(r, 3840, 2160, t);
+        CHECK(t[0] == 1.5f && t[1] == 1.5f && t[2] == 0.0f && t[3] == 0.0f);
+
+        r = DepthRectForGameCall(2000, 1200, 40, 24, 1000, 600); // a subrect off the corner
+        CHECK(r.x == 40 && r.y == 24 && r.width == 1000 && r.height == 600);
+    }
+
+    // Native Vulkan: the flow's history goes on only from the present right before
+    CHECK(!FlowContinues(0, 1));    // nothing measured yet
+    CHECK(FlowContinues(41, 42));   // the next present
+    CHECK(!FlowContinues(41, 41));  // the same present again
+    CHECK(!FlowContinues(41, 43));  // one present without the flow in between
+    CHECK(!FlowContinues(41, 100)); // switched back to the game's motion for a while
+
     // A motion user of its own: with the game's upscaler and nothing else on, the motion still runs
     using DlssNrNativeMode::MotionUsed;
     CHECK(MotionUsed({ .opticalForGame = true }));

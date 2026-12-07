@@ -106,6 +106,15 @@ struct FrameExposure
     float pre = 1.0f;             // DLSS.Pre.Exposure
 };
 
+// Once per NR frame on D3D12, before Tick: whether this frame is a finished picture (NR at present on the game's
+// finished frame). A finished picture keeps its own display white point and never reads the scan, so the D3D12 scan
+// stands aside while NR runs that way: no candidates are taken, and Tick lets go of what is held without recording a
+// copy. Until the first NR frame, the [DlssNr] FinishedPicture setting stands in.
+void NoteFinishedPicture(bool finishedPicture);
+
+// Whether the scan would run but stands aside for a finished picture (for the menu)
+bool PausedForFinishedPicture();
+
 // Returns whether copies were recorded on cmdList this frame (for the GPU timer around it).
 bool Tick(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, const FrameExposure& frame);
 

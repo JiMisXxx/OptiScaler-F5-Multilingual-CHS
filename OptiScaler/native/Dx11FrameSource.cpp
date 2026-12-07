@@ -107,7 +107,8 @@ AcquireStatus Dx11FrameSource::Acquire(FrameInput& input)
     if (_swapChain == nullptr || _device11 == nullptr)
         return AcquireStatus::Unavailable;
 
-    if (GenericDepthDx11::GameCallsUpscaler())
+    // With the game's own guides (Finished Picture) its upscaler call is what this frame is made from
+    if (_gameGuides == nullptr && GenericDepthDx11::GameCallsUpscaler())
         return AcquireStatus::WaitingForUpscaler;
 
     if (!EnsureDevices(_device11))
@@ -197,7 +198,7 @@ AcquireStatus Dx11FrameSource::Acquire(FrameInput& input)
         }
     }
 
-    const auto depthSnap = GenericDepthDx11::BestSnapshot();
+    const auto depthSnap = _gameGuides != nullptr ? GenericDepthDx11::Snapshot {} : GenericDepthDx11::BestSnapshot();
     bool depthReady = false;
 
     // The finder follows the device the game presents with, a frame or more after a new one appears: until then its copy can be
@@ -242,7 +243,7 @@ AcquireStatus Dx11FrameSource::Acquire(FrameInput& input)
             }
         }
     }
-    else
+    else if (_gameGuides == nullptr)
     {
         static uint64_t noDepthSnapStreak = 0;
 
@@ -274,6 +275,12 @@ AcquireStatus Dx11FrameSource::Acquire(FrameInput& input)
         input.depthWidth = depthSnap.width;
         input.depthHeight = depthSnap.height;
         input.depthReversed = depthSnap.reversed;
+    }
+
+    if (_gameGuides != nullptr)
+    {
+        input.hasGameGuides = true;
+        input.game = *_gameGuides;
     }
 
     input.ready = SyncPoint { _fence.Fence12(), signalValue };

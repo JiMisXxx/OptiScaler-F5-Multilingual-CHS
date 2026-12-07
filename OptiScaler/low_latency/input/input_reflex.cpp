@@ -186,6 +186,13 @@ NvAPI_Status InputReflex::D3D_GetLatency(IUnknown* pDev, NV_LATENCY_RESULT_PARAM
     if (pDev == nullptr || pGetLatencyParams == nullptr)
         return NVAPI_INVALID_ARGUMENT;
 
+    // 64 frame reports of the V1 layout are written
+    if (pGetLatencyParams->version != NV_LATENCY_RESULT_PARAMS_VER1)
+    {
+        LOG_ERROR("Unsupported NV_LATENCY_RESULT_PARAMS version {:X}", pGetLatencyParams->version);
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+
     return ToNvApi(InputCommon::get_latency(inputContext, pDev, pGetLatencyParams));
 }
 

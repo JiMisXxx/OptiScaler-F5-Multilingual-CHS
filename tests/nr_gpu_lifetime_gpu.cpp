@@ -147,6 +147,33 @@ int main()
         CHECK(ran && list.Get());
     }
 
+    // The weights-switch case (Assetto Corsa 2026-11-30): NR ran on a Finished Picture list of our own, then the player
+    // left Finished Picture, so that list is never used again; NR now records on a game list that is reset every frame.
+    // A model parked after both waits for every open recording: unmarked, the unused list stayed open for good and the
+    // model only went at the long fallback timer. Marked single-submit (DlssNr::MarkNrListSingleSubmit), it goes once
+    // the game list is reset after the GPU ran it.
+    for (const bool marked : { false, true })
+    {
+        DlssNr::GpuLifetime tracker;
+        auto ours = gpu.NewList();
+        tracker.Record(ours.Get());
+        if (marked)
+            tracker.MarkSingleSubmit(ours.Get());
+        gpu.Submit(tracker, ours.Get());
+        gpu.Release();
+
+        auto game = gpu.NewList();
+        tracker.Record(game.Get());
+        gpu.Submit(tracker, game.Get());
+
+        bool freed = false;
+        tracker.Retire([&] { freed = true; }); // the old model, parked at the switch
+        gpu.Release();
+        tracker.ResetRecording(game.Get()); // the game's next frame
+        tracker.Collect();
+        CHECK(freed == marked);
+    }
+
     // Allocator tracking (DlssNr_AllocatorEpochs): the hooks are simulated by calling ListReset/AllocatorReset after
     // each successful native Reset, as ResTrack_dx12 does.
     namespace Epochs = DlssNr::AllocatorEpochs;

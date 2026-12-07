@@ -1,14 +1,25 @@
 #include "pch.h"
 #include "input_system_internal.h"
+#include "input_system_di_filter.h"
 
 #include <hooks/Kernel_Hooks.h>
 
 #include <detours/detours.h>
 
 #include <cstring>
+#include <vector>
 
 namespace OptiInput
 {
+// One instance per hook slot so each calls its own slot's trampoline, another mod can replace the vtable entry
+template <std::size_t Slot>
+HRESULT WINAPI hkDirectInputCreateDevice(void* directInput, REFGUID guid, void** device, LPUNKNOWN outer);
+template <std::size_t Slot> HRESULT WINAPI hkDirectInputGetDeviceState(void* device, DWORD dataSize, LPVOID data);
+template <std::size_t Slot>
+HRESULT WINAPI hkDirectInputGetDeviceData(void* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA data, LPDWORD inOut,
+                                          DWORD flags);
+template <std::size_t Slot> ULONG WINAPI hkDirectInputDeviceRelease(void* device);
+
 namespace
 {
 constexpr wchar_t DirectInput8ModuleName[] = L"dinput8.dll";
@@ -42,6 +53,39 @@ std::array<DirectInputMethodHookSlot<DirectInputGetDeviceState_t>, MaxDirectInpu
     DirectInputGetDeviceStateHooks {};
 std::array<DirectInputMethodHookSlot<DirectInputGetDeviceData_t>, MaxDirectInputMethodHooks>
     DirectInputGetDeviceDataHooks {};
+
+template <std::size_t... I> constexpr auto CreateDeviceDetours(std::index_sequence<I...>)
+{
+    return std::array { &hkDirectInputCreateDevice<I>... };
+}
+template <std::size_t... I> constexpr auto GetDeviceStateDetours(std::index_sequence<I...>)
+{
+    return std::array { &hkDirectInputGetDeviceState<I>... };
+}
+template <std::size_t... I> constexpr auto GetDeviceDataDetours(std::index_sequence<I...>)
+{
+    return std::array { &hkDirectInputGetDeviceData<I>... };
+}
+template <std::size_t... I> constexpr auto ReleaseDetours(std::index_sequence<I...>)
+{
+    return std::array { &hkDirectInputDeviceRelease<I>... };
+}
+
+constexpr auto DirectInputCreateDeviceDetours =
+    CreateDeviceDetours(std::make_index_sequence<MaxDirectInputMethodHooks> {});
+constexpr auto DirectInputGetDeviceStateDetours =
+    GetDeviceStateDetours(std::make_index_sequence<MaxDirectInputMethodHooks> {});
+constexpr auto DirectInputGetDeviceDataDetours =
+    GetDeviceDataDetours(std::make_index_sequence<MaxDirectInputMethodHooks> {});
+constexpr auto DirectInputReleaseDetours = ReleaseDetours(std::make_index_sequence<MaxDirectInputMethodHooks> {});
+
+// The slot's position in its table, which picks its hook instance
+template <typename T, std::size_t N>
+std::size_t SlotIndex(const std::array<DirectInputMethodHookSlot<T>, N>& hooks,
+                      const DirectInputMethodHookSlot<T>* slot)
+{
+    return static_cast<std::size_t>(slot - hooks.data());
+}
 
 bool IsDirectInputKeyboardGuid(REFGUID guid) { return IsEqualGUID(guid, DirectInputSysKeyboardGuid) != FALSE; }
 
@@ -172,21 +216,6 @@ T FirstDirectInputMethodTrampolineLocked(const std::array<DirectInputMethodHookS
     for (const auto& slot : hooks)
     {
         if (slot.InUse && slot.Trampoline != nullptr)
-            return slot.Trampoline;
-    }
-
-    return nullptr;
-}
-
-template <typename T, std::size_t N>
-T ResolveDirectInputMethodTrampolineLocked(const std::array<DirectInputMethodHookSlot<T>, N>& hooks, T target)
-{
-    if (target == nullptr)
-        return nullptr;
-
-    for (const auto& slot : hooks)
-    {
-        if (slot.InUse && slot.Target == target)
             return slot.Trampoline;
     }
 
@@ -404,13 +433,17 @@ bool HookDirectInputDeviceLocked(void* device, DirectInputDeviceKind kind)
         DetourUpdateThread(GetCurrentThread());
 
         if (attachRelease)
-            DetourAttach(reinterpret_cast<PVOID*>(&releaseHook->Trampoline), hkDirectInputDeviceRelease);
+            DetourAttach(reinterpret_cast<PVOID*>(&releaseHook->Trampoline),
+                         DirectInputReleaseDetours[SlotIndex(DirectInputReleaseHooks, releaseHook)]);
 
         if (attachGetDeviceState)
-            DetourAttach(reinterpret_cast<PVOID*>(&getDeviceStateHook->Trampoline), hkDirectInputGetDeviceState);
+            DetourAttach(
+                reinterpret_cast<PVOID*>(&getDeviceStateHook->Trampoline),
+                DirectInputGetDeviceStateDetours[SlotIndex(DirectInputGetDeviceStateHooks, getDeviceStateHook)]);
 
         if (attachGetDeviceData)
-            DetourAttach(reinterpret_cast<PVOID*>(&getDeviceDataHook->Trampoline), hkDirectInputGetDeviceData);
+            DetourAttach(reinterpret_cast<PVOID*>(&getDeviceDataHook->Trampoline),
+                         DirectInputGetDeviceDataDetours[SlotIndex(DirectInputGetDeviceDataHooks, getDeviceDataHook)]);
 
         result = DetourTransactionCommit();
     }
@@ -473,17 +506,15 @@ bool HookDirectInputInterfaceLocked(void* directInput, bool wide)
 
     if (needsAttach)
     {
-        // ANSI and Unicode CreateDevice have the same ABI. Route every unique
-        // implementation through one detour so a shared A/W implementation is
-        // never attached twice. The interface's vtable identifies the correct
-        // per-target trampoline at call time.
+        // ANSI and Unicode CreateDevice have the same ABI, a shared A/W implementation is one slot
         LONG result = NO_ERROR;
 
         {
             std::scoped_lock detourLock(GetDetourTransactionMutex());
             DetourTransactionBegin();
             DetourUpdateThread(GetCurrentThread());
-            DetourAttach(reinterpret_cast<PVOID*>(&slot->Trampoline), hkDirectInputCreateDeviceA);
+            DetourAttach(reinterpret_cast<PVOID*>(&slot->Trampoline),
+                         DirectInputCreateDeviceDetours[SlotIndex(DirectInputCreateDeviceHooks, slot)]);
             result = DetourTransactionCommit();
         }
 
@@ -554,6 +585,9 @@ void HandleLegacyDirectInputCreatedLocked(void** out, bool wide)
     HookDirectInputInterfaceLocked(*out, wide);
 }
 
+// Export hooks that failed to install, they aren't retried every frame
+std::vector<void*> FailedDirectInputExportHooks;
+
 bool InstallDirectInputExportHook(HMODULE module, const char* exportName, void** original, void* hook, bool* installed)
 {
     if (module == nullptr || exportName == nullptr || original == nullptr || hook == nullptr || installed == nullptr)
@@ -564,6 +598,9 @@ bool InstallDirectInputExportHook(HMODULE module, const char* exportName, void**
 
         if (*installed)
             return true;
+
+        if (std::ranges::find(FailedDirectInputExportHooks, hook) != FailedDirectInputExportHooks.end())
+            return false;
     }
 
     void* resolved = reinterpret_cast<void*>(KernelBaseProxy::GetProcAddress_()(module, exportName));
@@ -596,12 +633,114 @@ bool InstallDirectInputExportHook(HMODULE module, const char* exportName, void**
     {
         LOG_ERROR("{} hook installation failed result:{}", exportName, result);
         *original = nullptr;
+        FailedDirectInputExportHooks.push_back(hook);
         return false;
     }
 
     *installed = true;
     LOG_INFO("{} hook installed module:{}", exportName, static_cast<void*>(module));
     return true;
+}
+
+// A device the game created before the hooks went in is tracked on its first read, its kind from its capabilities
+void TrackUntrackedDirectInputDevice(void* device)
+{
+    {
+        std::unique_lock lock(_state.Mutex);
+
+        if (device == nullptr || FindDirectInputDeviceSlotLocked(device) < MaxTrackedDirectInputDevices ||
+            _state.DirectInputTrackedDeviceCount >= MaxTrackedDirectInputDevices)
+        {
+            return;
+        }
+    }
+
+    using GetCapabilities_t = HRESULT(WINAPI*)(void* device, LPDIDEVCAPS caps);
+    auto getCapabilities = reinterpret_cast<GetCapabilities_t>((*reinterpret_cast<PVOID**>(device))[3]);
+
+    DIDEVCAPS caps {};
+    caps.dwSize = sizeof(caps);
+    HRESULT result = DIERR_GENERIC;
+
+    {
+        ScopedHookBypass bypass;
+        result = getCapabilities(device, &caps);
+    }
+
+    DirectInputDeviceKind kind = DirectInputDeviceKind::Other;
+
+    if (SUCCEEDED(result))
+    {
+        switch (GET_DIDEVICE_TYPE(caps.dwDevType))
+        {
+        case DI8DEVTYPE_KEYBOARD:
+        case 3: // DIDEVTYPE_KEYBOARD of DirectInput 7 devices
+            kind = DirectInputDeviceKind::Keyboard;
+            break;
+
+        case DI8DEVTYPE_MOUSE:
+        case 2: // DIDEVTYPE_MOUSE
+            kind = DirectInputDeviceKind::Mouse;
+            break;
+        }
+    }
+
+    std::unique_lock lock(_state.Mutex);
+    TrackDirectInputDeviceLocked(device, kind);
+}
+
+// Keyboard keys are their DIK codes, mouse buttons have their own offsets
+bool IsDirectInputButton(DirectInputDeviceKind kind, DWORD offset)
+{
+    if (kind == DirectInputDeviceKind::Keyboard)
+        return offset < 256;
+
+    return kind == DirectInputDeviceKind::Mouse && offset >= DIMOFS_BUTTON0 && offset <= DIMOFS_BUTTON7;
+}
+
+// What the game was told about its keys and buttons, so their releases can be passed while blocked
+void TrackDirectInputButtons(void* device, DirectInputDeviceKind kind, const void* data, DWORD objectDataSize,
+                             DWORD count)
+{
+    if (kind == DirectInputDeviceKind::Other || count == 0)
+        return;
+
+    std::unique_lock lock(_state.Mutex);
+    const std::size_t slot = FindDirectInputDeviceSlotLocked(device);
+
+    if (slot >= MaxTrackedDirectInputDevices)
+        return;
+
+    auto& down = _state.DirectInputDeviceSlots[slot].DownSeenByGame;
+
+    for (DWORD i = 0; i < count; ++i)
+    {
+        auto* event =
+            reinterpret_cast<const DIDEVICEOBJECTDATA_DX3*>(static_cast<const BYTE*>(data) + i * objectDataSize);
+
+        if (IsDirectInputButton(kind, event->dwOfs))
+            down[event->dwOfs] = (event->dwData & 0x80) != 0;
+    }
+}
+
+// A joystick read with c_dfDIJoystick(2) at rest: 0 is full left/up for axes and north for POV hats
+void FillNeutralJoystickState(void* device, DIJOYSTATE* state)
+{
+    std::memset(state->rgdwPOV, 0xFF, sizeof(state->rgdwPOV));
+
+    using GetProperty_t = HRESULT(WINAPI*)(void* device, REFGUID property, LPDIPROPHEADER header);
+    auto getProperty = reinterpret_cast<GetProperty_t>((*reinterpret_cast<PVOID**>(device))[5]);
+
+    // lX to lRz and the two sliders are consecutive LONGs, each centered in its range
+    for (DWORD offset = 0; offset <= offsetof(DIJOYSTATE, rglSlider[1]); offset += sizeof(LONG))
+    {
+        DIPROPRANGE range {};
+        range.diph = { sizeof(DIPROPRANGE), sizeof(DIPROPHEADER), offset, DIPH_BYOFFSET };
+
+        if (SUCCEEDED(getProperty(device, DIPROP_RANGE, &range.diph)))
+            *reinterpret_cast<LONG*>(reinterpret_cast<BYTE*>(state) + offset) =
+                range.lMin + (range.lMax - range.lMin) / 2;
+    }
 }
 
 HRESULT CallDirectInputCreateDeviceOriginal(DirectInputCreateDevice_t original, void* directInput, REFGUID guid,
@@ -614,6 +753,56 @@ HRESULT CallDirectInputCreateDeviceOriginal(DirectInputCreateDevice_t original, 
     return original(directInput, guid, device, outer);
 }
 } // namespace
+
+// The game's DirectInput objects created before the hooks went in share their methods with new ones. Creating
+// a device of our own hooks CreateDevice and the device methods for them too.
+void HookDirectInput8MethodsThroughOwnDevice()
+{
+    static bool hooked = false;
+
+    {
+        std::unique_lock lock(_state.Mutex);
+
+        if (hooked || !_state.DirectInput8CreateHookInstalled || o_DirectInput8Create == nullptr)
+            return;
+
+        hooked = true;
+    }
+
+    for (const bool wide : { false, true })
+    {
+        void* directInput = nullptr;
+
+        {
+            ScopedHookBypass bypass;
+
+            if (FAILED(o_DirectInput8Create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION,
+                                            wide ? IID_IDirectInput8W : IID_IDirectInput8A, &directInput, nullptr)) ||
+                directInput == nullptr)
+            {
+                continue;
+            }
+        }
+
+        {
+            std::unique_lock lock(_state.Mutex);
+            HookDirectInputInterfaceLocked(directInput, wide);
+        }
+
+        // Through the hooked CreateDevice, which hooks the device's methods
+        PVOID* vtable = *reinterpret_cast<PVOID**>(directInput);
+        void* device = nullptr;
+
+        if (SUCCEEDED(reinterpret_cast<DirectInputCreateDevice_t>(vtable[3])(directInput, DirectInputSysKeyboardGuid,
+                                                                             &device, nullptr)) &&
+            device != nullptr)
+        {
+            reinterpret_cast<ULONG(WINAPI*)(void*)>((*reinterpret_cast<PVOID**>(device))[2])(device);
+        }
+
+        reinterpret_cast<ULONG(WINAPI*)(void*)>(vtable[2])(directInput);
+    }
+}
 
 void UpdateDirectInputIntegration()
 {
@@ -643,6 +832,8 @@ void UpdateDirectInputIntegration()
             }
         }
     }
+
+    HookDirectInput8MethodsThroughOwnDevice();
 
     if (legacyModule != nullptr)
     {
@@ -688,28 +879,32 @@ bool RemoveDirectInputHooksLocked()
     if (_state.DirectInputCreateExHookInstalled && o_DirectInputCreateEx != nullptr)
         DetourDetach(reinterpret_cast<PVOID*>(&o_DirectInputCreateEx), hkDirectInputCreateEx);
 
-    for (auto& slot : DirectInputCreateDeviceHooks)
+    for (std::size_t i = 0; i < DirectInputCreateDeviceHooks.size(); ++i)
     {
+        auto& slot = DirectInputCreateDeviceHooks[i];
         if (slot.InUse && slot.Trampoline != nullptr)
-            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), hkDirectInputCreateDeviceA);
+            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), DirectInputCreateDeviceDetours[i]);
     }
 
-    for (auto& slot : DirectInputGetDeviceStateHooks)
+    for (std::size_t i = 0; i < DirectInputGetDeviceStateHooks.size(); ++i)
     {
+        auto& slot = DirectInputGetDeviceStateHooks[i];
         if (slot.InUse && slot.Trampoline != nullptr)
-            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), hkDirectInputGetDeviceState);
+            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), DirectInputGetDeviceStateDetours[i]);
     }
 
-    for (auto& slot : DirectInputGetDeviceDataHooks)
+    for (std::size_t i = 0; i < DirectInputGetDeviceDataHooks.size(); ++i)
     {
+        auto& slot = DirectInputGetDeviceDataHooks[i];
         if (slot.InUse && slot.Trampoline != nullptr)
-            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), hkDirectInputGetDeviceData);
+            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), DirectInputGetDeviceDataDetours[i]);
     }
 
-    for (auto& slot : DirectInputReleaseHooks)
+    for (std::size_t i = 0; i < DirectInputReleaseHooks.size(); ++i)
     {
+        auto& slot = DirectInputReleaseHooks[i];
         if (slot.InUse && slot.Trampoline != nullptr)
-            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), hkDirectInputDeviceRelease);
+            DetourDetach(reinterpret_cast<PVOID*>(&slot.Trampoline), DirectInputReleaseDetours[i]);
     }
 
     const LONG result = DetourTransactionCommit();
@@ -725,27 +920,15 @@ bool RemoveDirectInputHooksLocked()
     return true;
 }
 
-void DrainDirectInputBufferedDataLocked()
+void EndDirectInputBlockLocked()
 {
+    // Events still queued came while the menu had input, GetDeviceData keeps only owed releases from them
+    const DWORD now = GetTickCount();
+
     for (DirectInputDeviceSlot& deviceSlot : _state.DirectInputDeviceSlots)
     {
-        if (!deviceSlot.InUse || deviceSlot.Device == nullptr)
-            continue;
-
-        PVOID* vtable = *reinterpret_cast<PVOID**>(deviceSlot.Device);
-        auto target = reinterpret_cast<DirectInputGetDeviceData_t>(vtable[10]);
-        DirectInputGetDeviceData_t original =
-            ResolveDirectInputMethodTrampolineLocked(DirectInputGetDeviceDataHooks, target);
-
-        if (original == nullptr)
-            continue;
-
-        const DWORD objectDataSize =
-            deviceSlot.LastObjectDataSize != 0 ? deviceSlot.LastObjectDataSize : sizeof(DIDEVICEOBJECTDATA);
-        DWORD flushCount = INFINITE;
-
-        ScopedHookBypass bypass;
-        original(deviceSlot.Device, objectDataSize, nullptr, &flushCount, 0);
+        if (deviceSlot.InUse)
+            deviceSlot.BlockedUntilTick = now;
     }
 }
 
@@ -861,54 +1044,14 @@ HRESULT WINAPI hkDirectInputCreateEx(HINSTANCE instance, DWORD version, REFIID r
     return result;
 }
 
-HRESULT WINAPI hkDirectInputCreateDeviceA(void* directInput, REFGUID guid, void** device, LPUNKNOWN outer)
+template <std::size_t Slot>
+HRESULT WINAPI hkDirectInputCreateDevice(void* directInput, REFGUID guid, void** device, LPUNKNOWN outer)
 {
     DirectInputCreateDevice_t original = nullptr;
 
     {
         std::unique_lock lock(_state.Mutex);
-
-        if (directInput != nullptr)
-        {
-            PVOID* vtable = *reinterpret_cast<PVOID**>(directInput);
-            auto target = reinterpret_cast<DirectInputCreateDevice_t>(vtable[3]);
-            original = ResolveDirectInputMethodTrampolineLocked(DirectInputCreateDeviceHooks, target);
-        }
-    }
-
-    HRESULT result = CallDirectInputCreateDeviceOriginal(original, directInput, guid, device, outer);
-
-    {
-        std::unique_lock lock(_state.Mutex);
-        _state.DirectInputCreateDeviceCallCount++;
-
-        if (SUCCEEDED(result) && device != nullptr && *device != nullptr)
-        {
-            _state.DirectInputCreateDeviceSucceededCount++;
-            HookDirectInputDeviceLocked(*device, GetDirectInputDeviceKind(guid));
-        }
-        else if (FAILED(result))
-        {
-            _state.DirectInputCreateDeviceFailedCount++;
-        }
-    }
-
-    return result;
-}
-
-HRESULT WINAPI hkDirectInputCreateDeviceW(void* directInput, REFGUID guid, void** device, LPUNKNOWN outer)
-{
-    DirectInputCreateDevice_t original = nullptr;
-
-    {
-        std::unique_lock lock(_state.Mutex);
-
-        if (directInput != nullptr)
-        {
-            PVOID* vtable = *reinterpret_cast<PVOID**>(directInput);
-            auto target = reinterpret_cast<DirectInputCreateDevice_t>(vtable[3]);
-            original = ResolveDirectInputMethodTrampolineLocked(DirectInputCreateDeviceHooks, target);
-        }
+        original = DirectInputCreateDeviceHooks[Slot].Trampoline;
     }
 
     HRESULT result = CallDirectInputCreateDeviceOriginal(original, directInput, guid, device, outer);
@@ -960,15 +1103,19 @@ void FeedOverlayMouseFromDirectInputStateLocked(const void* data, DWORD dataSize
     }
 }
 
-HRESULT WINAPI hkDirectInputGetDeviceState(void* device, DWORD dataSize, LPVOID data)
+template <std::size_t Slot> HRESULT WINAPI hkDirectInputGetDeviceState(void* device, DWORD dataSize, LPVOID data)
 {
+    TrackUntrackedDirectInputDevice(device);
+
     DirectInputGetDeviceState_t original = nullptr;
+    DirectInputDeviceKind kind = DirectInputDeviceKind::Other;
     bool blocking = false;
     bool feedOverlay = false;
+    bool zeroAndReturn = false;
 
     {
         std::unique_lock lock(_state.Mutex);
-        const DirectInputDeviceKind kind = GetDirectInputDeviceKindLocked(device);
+        kind = GetDirectInputDeviceKindLocked(device);
         _state.DirectInputGetDeviceStateCallCount++;
 
         blocking = ShouldBlockDirectInputDeviceLocked(kind);
@@ -977,28 +1124,56 @@ HRESULT WINAPI hkDirectInputGetDeviceState(void* device, DWORD dataSize, LPVOID 
         feedOverlay = _state.MenuVisible && kind == DirectInputDeviceKind::Mouse && data != nullptr &&
                       (dataSize == sizeof(DIMOUSESTATE) || dataSize == sizeof(DIMOUSESTATE2));
 
-        // Fast path: blocking and the overlay does not need this device -- zero it and return
+        // Fast path: blocking and the overlay does not need this device -- hand back a neutral report
         // without ever calling the real read.
         if (blocking && !feedOverlay)
         {
-            if (data != nullptr && dataSize > 0)
-                std::memset(data, 0, dataSize);
-
             _state.DirectInputGetDeviceStateBlockedCount++;
-            OPTIINPUT_LOG_VERBOSE("blocking DirectInput GetDeviceState device:{} kind:{} size:{}", device,
-                                  DirectInputDeviceKindName(kind), dataSize);
-            return DI_OK;
+            zeroAndReturn = true;
         }
-
-        if (!blocking)
-            _state.DirectInputGetDeviceStatePassedCount++;
-
-        if (device != nullptr)
+        else
         {
-            PVOID* vtable = *reinterpret_cast<PVOID**>(device);
-            auto target = reinterpret_cast<DirectInputGetDeviceState_t>(vtable[9]);
-            original = ResolveDirectInputMethodTrampolineLocked(DirectInputGetDeviceStateHooks, target);
+            if (!blocking)
+                _state.DirectInputGetDeviceStatePassedCount++;
+
+            original = DirectInputGetDeviceStateHooks[Slot].Trampoline;
         }
+    }
+
+    if (zeroAndReturn)
+    {
+        bool replayed = false;
+
+        if (data != nullptr && dataSize > 0 && kind == DirectInputDeviceKind::Other)
+        {
+            std::unique_lock lock(_state.Mutex);
+
+            if (const std::size_t slot = FindDirectInputDeviceSlotLocked(device); slot < MaxTrackedDirectInputDevices)
+            {
+                const auto& last = _state.DirectInputDeviceSlots[slot].LastState;
+
+                if (last.size() == dataSize)
+                {
+                    std::memcpy(data, last.data(), dataSize);
+                    replayed = true;
+                }
+            }
+        }
+
+        if (!replayed && data != nullptr && dataSize > 0)
+            std::memset(data, 0, dataSize);
+
+        // Outside the lock, it asks the device for its axis ranges
+        if (!replayed && data != nullptr && kind == DirectInputDeviceKind::Other &&
+            (dataSize == sizeof(DIJOYSTATE) || dataSize == sizeof(DIJOYSTATE2)))
+        {
+            ScopedHookBypass bypass;
+            FillNeutralJoystickState(device, static_cast<DIJOYSTATE*>(data));
+        }
+
+        OPTIINPUT_LOG_VERBOSE("blocking DirectInput GetDeviceState device:{} kind:{} size:{} replayed:{}", device,
+                              DirectInputDeviceKindName(kind), dataSize, replayed ? 1 : 0);
+        return DI_OK;
     }
 
     if (original == nullptr)
@@ -1008,6 +1183,19 @@ HRESULT WINAPI hkDirectInputGetDeviceState(void* device, DWORD dataSize, LPVOID 
     {
         ScopedHookBypass bypass;
         hr = original(device, dataSize, data);
+    }
+
+    // The last report of a pad or wheel is what the game gets back while it is blocked, so throttles keep
+    // their position
+    if (SUCCEEDED(hr) && data != nullptr && dataSize > 0 && kind == DirectInputDeviceKind::Other)
+    {
+        std::unique_lock lock(_state.Mutex);
+
+        if (const std::size_t slot = FindDirectInputDeviceSlotLocked(device); slot < MaxTrackedDirectInputDevices)
+        {
+            const auto* bytes = static_cast<const BYTE*>(data);
+            _state.DirectInputDeviceSlots[slot].LastState.assign(bytes, bytes + dataSize);
+        }
     }
 
     // The game reads its mouse through DirectInput (common in Assetto Corsa + CSP). Read the real
@@ -1029,14 +1217,18 @@ HRESULT WINAPI hkDirectInputGetDeviceState(void* device, DWORD dataSize, LPVOID 
     return hr;
 }
 
+template <std::size_t Slot>
 HRESULT WINAPI hkDirectInputGetDeviceData(void* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA data, LPDWORD inOut,
                                           DWORD flags)
 {
+    TrackUntrackedDirectInputDevice(device);
+
     DirectInputGetDeviceData_t original = nullptr;
     DirectInputDeviceKind kind = DirectInputDeviceKind::Other;
     bool shouldBlock = false;
     bool feedOverlay = false;
-    bool keepQueue = false;
+    std::optional<DWORD> blockedUntil;
+    std::bitset<256> downSeenByGame;
 
     {
         std::unique_lock lock(_state.Mutex);
@@ -1047,110 +1239,157 @@ HRESULT WINAPI hkDirectInputGetDeviceData(void* device, DWORD objectDataSize, LP
         // the buffer for a later real read, and feeding both would double-count the click.
         feedOverlay = _state.MenuVisible && kind == DirectInputDeviceKind::Mouse && data != nullptr &&
                       inOut != nullptr && (flags & DIGDD_PEEK) == 0 && objectDataSize >= 2 * sizeof(DWORD);
-        // A blocked mouse read the overlay cannot use (a PEEK, or a count query with no buffer) must not empty
-        // the queue: the game's real read that follows is where the overlay learns the click. Whatever is left
-        // when the menu closes is drained then (DrainDirectInputBufferedDataLocked).
-        keepQueue = _state.MenuVisible && kind == DirectInputDeviceKind::Mouse;
 
         if (shouldBlock)
             _state.DirectInputGetDeviceDataBlockedCount++;
         else
             _state.DirectInputGetDeviceDataPassedCount++;
 
-        if (device != nullptr)
+        if (const std::size_t slot = FindDirectInputDeviceSlotLocked(device); slot < MaxTrackedDirectInputDevices)
         {
-            const std::size_t deviceSlotIndex = FindDirectInputDeviceSlotLocked(device);
-            if (deviceSlotIndex < MaxTrackedDirectInputDevices && objectDataSize != 0)
-                _state.DirectInputDeviceSlots[deviceSlotIndex].LastObjectDataSize = objectDataSize;
-
-            PVOID* vtable = *reinterpret_cast<PVOID**>(device);
-            auto target = reinterpret_cast<DirectInputGetDeviceData_t>(vtable[10]);
-            original = ResolveDirectInputMethodTrampolineLocked(DirectInputGetDeviceDataHooks, target);
+            blockedUntil = _state.DirectInputDeviceSlots[slot].BlockedUntilTick;
+            downSeenByGame = _state.DirectInputDeviceSlots[slot].DownSeenByGame;
         }
+
+        original = DirectInputGetDeviceDataHooks[Slot].Trampoline;
+    }
+
+    if (original == nullptr)
+        return DIERR_GENERIC;
+
+    // A flush or discard without data has nothing to filter
+    const bool readable = data != nullptr && inOut != nullptr && objectDataSize >= sizeof(DIDEVICEOBJECTDATA_DX3);
+    const DWORD requested = inOut != nullptr ? *inOut : 0;
+    HRESULT result = DI_OK;
+
+    {
+        ScopedHookBypass bypass;
+
+        // An object size we can't read is flushed while blocked, like before
+        if (!readable && shouldBlock && data != nullptr && inOut != nullptr)
+        {
+            DWORD flushCount = INFINITE;
+            original(device, objectDataSize, nullptr, &flushCount, 0);
+            *inOut = 0;
+            return DI_OK;
+        }
+
+        result = original(device, objectDataSize, data, inOut, flags);
     }
 
     // The overlay needs this mouse's events (Assetto Corsa + CSP reads its mouse only through
-    // DirectInput): do the real read so the overlay sees the clicks, then hand the game an empty read
-    // if the menu owns the mouse this frame. The events read here are consumed; anything the read left
-    // in the buffer is drained when the menu closes, so nothing replays afterwards.
-    if (!shouldBlock || feedOverlay)
+    // DirectInput): read them from the real buffer before the filter below drops what the menu owns. The
+    // real read always happens, and the filter keeps owed releases rather than flushing the queue, so a
+    // PEEK or a count-only read is never emptied here. Only real reads (not a PEEK) feed, or a click
+    // would be counted twice.
+    auto feedOverlayFromBuffer = [&]()
     {
-        if (original == nullptr)
-            return DIERR_GENERIC;
+        std::unique_lock lock(_state.Mutex);
 
-        const DWORD requested = inOut != nullptr ? *inOut : 0;
+        // Never walk past the buffer the game handed in, whatever count comes back.
+        const DWORD entries = (std::min) (*inOut, requested);
+        const DWORD time = GetTickCount();
 
-        HRESULT hr;
+        for (DWORD i = 0; i < entries; i++)
+        {
+            const auto* entry = reinterpret_cast<const DIDEVICEOBJECTDATA*>(reinterpret_cast<const BYTE*>(data) +
+                                                                            static_cast<size_t>(i) * objectDataSize);
+
+            // Mouse button offsets are DIMOFS_BUTTON0..7 == rgbButtons[] offset + index.
+            if (entry->dwOfs < DirectInputMouseButtonsOffset ||
+                entry->dwOfs >= DirectInputMouseButtonsOffset + _state.MouseButtons.size())
+                continue;
+
+            const int button = static_cast<int>(entry->dwOfs - DirectInputMouseButtonsOffset);
+            const bool down = (entry->dwData & 0x80) != 0;
+
+            if (down)
+                SetMouseDown(button, time, _state.BlockMouse);
+            else if (_state.MouseButtons[button].Down)
+                SetMouseUpStateOnly(button, time);
+        }
+    };
+
+    if (feedOverlay && SUCCEEDED(result))
+        feedOverlayFromBuffer();
+
+    if (!readable || FAILED(result) || (!shouldBlock && !blockedUntil.has_value()))
+    {
+        if (readable && SUCCEEDED(result) && (flags & DIGDD_PEEK) == 0)
+            TrackDirectInputButtons(device, kind, data, objectDataSize, *inOut);
+
+        return result;
+    }
+
+    // Events the menu had are dropped, releases of keys and buttons the game saw pressed are kept so nothing
+    // stays held after it closes
+    const bool peek = (flags & DIGDD_PEEK) != 0;
+    DWORD count = *inOut;
+    DWORD kept = 0;
+
+    // Games read until a read comes back empty, a read the filter emptied while more is queued reads again
+    constexpr int MaxReads = 64;
+
+    for (int reads = 1;; ++reads)
+    {
+        kept = FilterDirectInputEvents(reinterpret_cast<BYTE*>(data), objectDataSize, count, shouldBlock, blockedUntil,
+                                       peek, downSeenByGame,
+                                       [kind](DWORD offset) { return IsDirectInputButton(kind, offset); });
+
+        if (kept != 0 || count == 0 || count < requested || peek || reads == MaxReads)
+            break;
+
+        *inOut = requested;
+
         {
             ScopedHookBypass bypass;
-            hr = original(device, objectDataSize, data, inOut, flags);
+            result = original(device, objectDataSize, data, inOut, flags);
         }
 
-        if (feedOverlay && SUCCEEDED(hr))
+        if (FAILED(result))
         {
-            std::unique_lock lock(_state.Mutex);
-
-            // Never walk past the buffer the game handed in, whatever count comes back.
-            const DWORD entries = (std::min)(*inOut, requested);
-            const DWORD time = GetTickCount();
-
-            for (DWORD i = 0; i < entries; i++)
-            {
-                const auto* entry = reinterpret_cast<const DIDEVICEOBJECTDATA*>(
-                    reinterpret_cast<const BYTE*>(data) + static_cast<size_t>(i) * objectDataSize);
-
-                // Mouse button offsets are DIMOFS_BUTTON0..7 == rgbButtons[] offset + index.
-                if (entry->dwOfs < DirectInputMouseButtonsOffset ||
-                    entry->dwOfs >= DirectInputMouseButtonsOffset + _state.MouseButtons.size())
-                    continue;
-
-                const int button = static_cast<int>(entry->dwOfs - DirectInputMouseButtonsOffset);
-                const bool down = (entry->dwData & 0x80) != 0;
-
-                if (down)
-                    SetMouseDown(button, time, _state.BlockMouse);
-                else if (_state.MouseButtons[button].Down)
-                    SetMouseUpStateOnly(button, time);
-            }
-
-            if (shouldBlock)
-                *inOut = 0;
+            *inOut = 0;
+            return result;
         }
 
-        return hr;
+        // Each re-read is a real read of the buffer, the overlay needs its clicks too
+        if (feedOverlay)
+            feedOverlayFromBuffer();
+
+        count = *inOut;
     }
 
-    // GetDeviceData is backed by a buffered event queue. Returning zero without
-    // touching the real queue lets menu-time events replay after closing the
-    // overlay. Flush the device buffer, then present an empty successful read.
-    if (original != nullptr && !keepQueue)
+    *inOut = kept;
+
+    if (!peek)
     {
-        DWORD flushCount = INFINITE;
-        ScopedHookBypass bypass;
-        original(device, objectDataSize, nullptr, &flushCount, 0);
+        std::unique_lock lock(_state.Mutex);
+
+        if (const std::size_t slot = FindDirectInputDeviceSlotLocked(device); slot < MaxTrackedDirectInputDevices)
+        {
+            auto& tracked = _state.DirectInputDeviceSlots[slot];
+            tracked.DownSeenByGame = downSeenByGame;
+
+            // Read empty, everything queued after this is newer. Unless the menu closed again since.
+            if (!shouldBlock && count < requested && tracked.BlockedUntilTick == blockedUntil)
+                tracked.BlockedUntilTick.reset();
+        }
     }
 
-    if (inOut != nullptr)
-        *inOut = 0;
+    if (shouldBlock)
+        OPTIINPUT_LOG_VERBOSE("blocking DirectInput GetDeviceData device:{} kind:{} read:{} kept:{}", device,
+                              DirectInputDeviceKindName(kind), count, kept);
 
-    OPTIINPUT_LOG_VERBOSE("blocking DirectInput GetDeviceData device:{} kind:{} flags:{}", device,
-                          DirectInputDeviceKindName(kind), flags);
-    return DI_OK;
+    return result;
 }
 
-ULONG WINAPI hkDirectInputDeviceRelease(void* device)
+template <std::size_t Slot> ULONG WINAPI hkDirectInputDeviceRelease(void* device)
 {
     DirectInputDeviceRelease_t original = nullptr;
 
     {
         std::unique_lock lock(_state.Mutex);
-
-        if (device != nullptr)
-        {
-            PVOID* vtable = *reinterpret_cast<PVOID**>(device);
-            auto target = reinterpret_cast<DirectInputDeviceRelease_t>(vtable[2]);
-            original = ResolveDirectInputMethodTrampolineLocked(DirectInputReleaseHooks, target);
-        }
+        original = DirectInputReleaseHooks[Slot].Trampoline;
     }
 
     ULONG result = 0;

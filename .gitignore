@@ -473,3 +473,7 @@ external/FidelityFX-SDK-v2/Kits/FidelityFX/*
 !/external/FidelityFX-SDK-v2/Kits/FidelityFX/api/
 external/FidelityFX-SDK-v2/Kits/FidelityFX/api/*
 !/external/FidelityFX-SDK-v2/Kits/FidelityFX/api/include/
+
+# Claude Code: local state stays local (the shared agents and skills in .claude/ are tracked)
+.claude/worktrees/
+.claude/settings.local.json

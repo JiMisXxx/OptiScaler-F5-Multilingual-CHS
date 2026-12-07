@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+struct ID3D12Resource; // only pointers to it here: no API header
+
 namespace DlssNr
 {
 // What the game's own upscaler call said about one frame, kept at that call for Finished Picture on a Vulkan game
@@ -21,5 +23,14 @@ struct FinishedGameFrame
     uint32_t motionBaseX = 0, motionBaseY = 0;
     float mvScaleX = 1.0f, mvScaleY = 1.0f;
     uint64_t captureEpoch = 0; // State::vulkanPresentCount when the game's command buffer was recorded
+};
+
+// [DlssNr] MotionSource=optical on a native Vulkan game (DlssNr_OpticalMotion.h, ApplyFinishedGameGuides): Optical
+// F5Low's guides for the same picture, used in place of the game's motion
+struct FinishedGameFlow
+{
+    ID3D12Resource* motion = nullptr; // RGBA16F at the picture's size, NON_PIXEL_SHADER_RESOURCE
+    ID3D12Resource* mask = nullptr;   // the trust mask, for the history distrust
+    bool reset = false;               // the flow does not continue the last frame's
 };
 } // namespace DlssNr

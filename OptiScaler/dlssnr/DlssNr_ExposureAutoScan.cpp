@@ -497,6 +497,9 @@ std::string AutoStatus()
     if (!AutoScan::On())
         return {};
 
+    if (PausedForFinishedPicture())
+        return "off with Finished Picture (it keeps its own white point)";
+
     std::lock_guard<std::mutex> lock(Core::Mutex());
 
     // Before NR's first frame in a game that is not D3D12, say so rather than "watching"; from then on the lifecycle

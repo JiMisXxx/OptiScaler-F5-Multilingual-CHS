@@ -11,6 +11,8 @@
 #include <inputs/FG/Streamline_Inputs.h>
 #include <inputs/FG/Streamline_Inputs_Sl1_Dx12.h>
 
+#include <menu/PresentRateMeter.h>
+
 #include <set>
 #include <deque>
 #include <algorithm>
@@ -286,6 +288,7 @@ class State
     // AMD driver flip metering
     bool amdFlipMeterCreated = false;
     uint32_t amdFlipMeterMode = 0;
+    std::optional<bool> amdFlipMeterSupported {}; // Set once the flip meter output has asked the driver
 
     // for realtime changes
     ankerl::unordered_dense::map<unsigned int, bool> changeBackend;
@@ -306,6 +309,12 @@ class State
 
     bool WAR_xefgRequestFGToggle = false;
 
+    // Vulkan present mode override: modes the game's surface supports (bit i = VulkanHooks::PresentModes[i]), the
+    // mode the game asked for, and a request for the game to recreate its swapchain with the new override
+    uint32_t vkPresentModeMask = 0;
+    int vkGamePresentMode = -1;
+    bool vkPresentModeChanged = false;
+
     // XeFG's Dynamic MFG with "Use target as cap": its target while it runs, 0: none (FrameLimit::CapFps)
     std::atomic<float> xefgDynamicCapFps = 0.0f;
 
@@ -315,7 +324,36 @@ class State
     // later
     std::atomic<bool> gameDlssgReplacedByOwnFg = false;
     sl::DLSSGMode dlssgLastSetMode = sl::DLSSGMode::eOff;
-    int dlssgDetectedInterpolationCount = 0;
+
+    // The game's DLSSG frame count from its DLSSG evaluates. It stops calling them in menus and loading screens,
+    // so the count expires instead of staying at the last value
+    // Time based: a game below 2 FPS reads as FG off. For menu, status and display only
+    int DlssgDetectedInterpolationCount() const
+    {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto last = _dlssgDetectedTime.load(std::memory_order_relaxed);
+        return std::chrono::steady_clock::duration(now - last) < std::chrono::milliseconds(500)
+                   ? _dlssgDetectedCount.load(std::memory_order_relaxed)
+                   : 0;
+    }
+
+    // The last count the game's DLSSG reported, until it reports 0 (FG off or released). Does not expire in menus and
+    // loading screens: for decisions like the low latency output, which must not flip every time the game pauses
+    int DlssgLastInterpolationCount() const { return _dlssgDetectedCount.load(std::memory_order_relaxed); }
+
+    void SetDlssgDetectedInterpolationCount(int count)
+    {
+        _dlssgDetectedCount.store(count, std::memory_order_relaxed);
+        _dlssgDetectedTime.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                 std::memory_order_relaxed);
+    }
+
+    std::atomic<int> _dlssgDetectedCount = 0;
+    std::atomic<int64_t> _dlssgDetectedTime = 0; // steady_clock ticks
+
+    // The game's own frames with the FG input NvngxFG, counted at its DLSSG evaluate (the output's presents are the
+    // generated rate, so the base rate can't come from them). Enabled by the menu only while that input is active.
+    PresentRateMeter gameFrameRate;
     // The game's own DLSS FG choice (slDLSSGSetOptions) with FG Input DLSSG; OptiScaler's FG follows it while
     // Enabled is auto (Config::IsFGEnabled). Written on the game's thread, read on render and present threads.
     std::atomic<FGFollowGame::Request> dlssgInputGameRequest {};
@@ -739,6 +777,19 @@ class ScopedSkipVulkanHooks
     ~ScopedSkipVulkanHooks() { --depth; }
 
     // This thread skips OptiScaler's Vulkan hooks
+    static bool Active() { return depth > 0; }
+};
+
+// Per thread, set while vkCreateInstance runs: layers (the Steam overlay) load dlls from inside it
+class ScopedCreatingVulkanInstance
+{
+  private:
+    inline static thread_local int depth = 0;
+
+  public:
+    ScopedCreatingVulkanInstance() { ++depth; }
+    ~ScopedCreatingVulkanInstance() { --depth; }
+
     static bool Active() { return depth > 0; }
 };
 

@@ -2,6 +2,7 @@
 #include "DlssNr_SuperiorScaling.h"
 
 #include "DlssNrFeature_Vk.h"
+#include "ModelTap.h"
 #include "DlssNrFeature_Dx12.h"
 #include "DlssNr_FinishedVk.h"
 #include "PassProfiles.h"
@@ -31,7 +32,9 @@
 #include <dlssnr/DlssNr_GameDefaults.h>
 #include <dlssnr/DlssNr_VkExtensions.h>
 #include <dlssnr/DlssNrDetailReuseHost.h>
+#include <dlssnr/DlssNrSceneCut.h>
 #include <shaders/dlssnr/DlssNrDetailReuse_Vk.h>
+#include <shaders/dlssnr/DlssNrSceneCut_Vk.h>
 #include <shaders/dlssnr/DlssNrSpatial_Vk.h>
 #include <shaders/dlssnr/DlssNrSuperior_Vk.h>
 #include <shaders/dlssnr/superior/Fields.h>
@@ -732,6 +735,7 @@ std::optional<std::filesystem::path> FindSnippet()
 #include "DlssNr_Spatial_Vk.inl"
 #include "DlssNr_Superior_Vk.inl"
 #include "DlssNr_SuperiorPrivate_Vk.inl"
+#include "DlssNr_SceneCut_Vk.inl"
 
 // The game's depth for the resolve's depth fade (shaders/dlssnr/DlssNr_DepthFade.h). Read as a sampled image in
 // SHADER_READ_ONLY_OPTIMAL and never moved, as the detail reuse and Compress screen edges read it, through a depth-only
@@ -1729,6 +1733,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     // The game asking the upscaler to forget its history -- a cut, a teleport, a load. Same omission
     // as the D3D12 path had: the model's history was only ever reset by things that happened to us,
     // never by anything that happened in the game.
+    bool gameAskedReset = false;
     {
         unsigned int gameReset = 0;
 
@@ -1736,6 +1741,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
             gameReset != 0)
         {
             g_vk.reset = true;
+            gameAskedReset = true;
 
             static unsigned long long resets = 0;
             ++resets;
@@ -1744,6 +1750,10 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                 LOG_INFO("DLSS-NR Vulkan: the game asked for a history reset ({} so far)", resets);
         }
     }
+
+    // A scene cut the game did not flag, found a few evaluates ago (DlssNr_SceneCut_Vk.inl; [DlssNr] SceneCut=2 only)
+    if (SceneCutVk::Begin(cfg, gameAskedReset))
+        g_vk.reset = true;
 
     // Both have to agree. A game can set the HDR flag on a buffer that cannot hold open-ended light,
     // and encoding an already tone-mapped frame a second time looks washed out and banded.
@@ -1936,13 +1946,13 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     encode.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
     encode.ApplyModel = cfg.DlssNrApplyModel.value_or_default() ? 1u : 0u;
     encode.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
-    const auto strength = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f; };
     encode.SkinProtection = cfg.DlssNrSkinProtection.value_or_default();
     encode.ShowSkinMask = cfg.DlssNrShowSkinMask.value_or_default();
-    encode.SkinDetail = strength(cfg.DlssNrSkinDetail.value_or_default());
-    encode.SkinColour = cfg.DlssNrSkinToneEnabled.value_or_default() ? strength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
-    encode.EnvironmentDetail = strength(cfg.DlssNrEnvironmentDetail.value_or_default());
-    encode.EnvironmentColour = strength(cfg.DlssNrEnvironmentColour.value_or_default());
+    encode.SkinDetail = SkinStrength(cfg.DlssNrSkinDetail.value_or_default());
+    encode.SkinColour =
+        cfg.DlssNrSkinToneEnabled.value_or_default() ? SkinStrength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
+    encode.EnvironmentDetail = SkinStrength(cfg.DlssNrEnvironmentDetail.value_or_default());
+    encode.EnvironmentColour = SkinStrength(cfg.DlssNrEnvironmentColour.value_or_default());
     encode.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
     encode.ReplaceDetailStrength = cfg.DlssNrReplaceDetailStrength.value_or_default();
     encode.ModelWorkScale = (reduced && workScale < 1.0f) ? workScale : 1.0f;
@@ -2356,6 +2366,10 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         Fail("the encode dispatch failed");
         return;
     }
+
+    // Is this frame a cut from the last one? Judged on the frame the encode just wrote, as on D3D12
+    // (DlssNr_SceneCut_Vk.inl; [DlssNr] SceneCut=2 only)
+    SceneCutVk::Detect(cmdBuffer, device, physicalDevice, cfg, g_vk.proxy.view, width, height);
 
     CalibrationVkCopyInput(cmdBuffer, width, height);
 
@@ -2858,6 +2872,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         // runs the bottleneck is computed every time (as on D3D12). No command list: the kernel profiler is D3D12's.
         const bool vitEveryFrame = reusePlan.active;
         DlssNrNative::VkEvaluateDevice(g_vk.device, g_vk.physicalDevice);
+        ModelTap::NoteUnsupportedApi("Vulkan");
         DlssNrNative::BeginEvaluate(passFeature, passReset,
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
@@ -3298,6 +3313,7 @@ void ReleaseNrObjects()
 {
     CalibrationVkShutdown(true);
     DetailReuseVk::Release(true);
+    SceneCutVk::Release(true);
     EdgeCompressionVk::Release(true);
     SuperiorVk::Release(true);
     DepthFadeVk::Release(true);
@@ -3394,6 +3410,7 @@ void ShutdownVk(bool deviceAlive)
         g_vk.autoExposureAdapter.Invalidate();
         CalibrationVkShutdown(false);
         DetailReuseVk::Release(false);
+        SceneCutVk::Release(false);
         EdgeCompressionVk::Release(false);
         SuperiorVk::Release(false);
         SuperiorVk::Private::ShutdownOwnCore(false, VK_NULL_HANDLE);
@@ -3508,5 +3525,7 @@ void ShutdownVkForDevice(VkDevice device, const char* why)
     DlssNrNative::VkDeviceDestroying(destroyed);
     DlssNrNative::VkDeviceLost();
 }
+
+SceneCutInfo SceneCutStatusVk() { return SceneCutVk::Status(); }
 
 } // namespace DlssNr

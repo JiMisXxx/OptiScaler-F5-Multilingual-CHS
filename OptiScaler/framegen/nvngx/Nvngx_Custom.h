@@ -14,10 +14,6 @@ class Nvngx_Custom : public Nvngx_DllProxy
 {
     std::string _name;
     CustomProviders::Exports _exports;
-    int _reportedMaxFakeFrames = 0;
-    int _reportedAvailable = 1;
-
-    void QueryReportedParameters();
 
   protected:
     void LoadLibraries() override final;
@@ -26,7 +22,7 @@ class Nvngx_Custom : public Nvngx_DllProxy
     explicit Nvngx_Custom(std::string name) : _name(std::move(name)) { LoadLibraries(); }
 
     // DLSS-G reports its count only after init; providers that report it before init say so here
-    int getMaxFakeFramesCount() override { return _reportedMaxFakeFrames > 0 ? _reportedMaxFakeFrames : 5; }
+    int getMaxFakeFramesCount() override { return reportedMaxFakeFrames > 0 ? reportedMaxFakeFrames : 5; }
     FGNvngxReplacement getType() override { return FGNvngxReplacement::Custom; }
 
     const std::string& name() const { return _name; }

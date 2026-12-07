@@ -59,6 +59,9 @@
     <ClInclude Include="upscalers\IFeature_Dx11.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="upscalers\ForwardedTransitions.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="upscalers\IFeature_Dx12.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -275,6 +278,18 @@
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader_Dx11.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader_Dx11.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader_Dx11.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="shaders\output_scaling\precompile\BCUS_Shader.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -363,6 +378,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="misc\FrameLimit.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="misc\FrameLimitClock.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="misc\DeferredRelease.h">
@@ -552,6 +570,9 @@
     <ClInclude Include="native\DepthFinderCore.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="native\DxvkSwapchainRule.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="native\FrameContract.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -565,6 +586,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="dlssnr\DlssNr_FinishedVkRules.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11Rules.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_FinishedDx11.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="native\GuideRunner.h">
@@ -933,10 +960,25 @@
     <ClInclude Include="shaders\depth_transfer\DT_Vk.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="shaders\resource_copy\RC_Common.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\resource_copy\RC_Dx11.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\resource_copy\RC_Dx12.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\resource_copy\precompile\rc_offset_Shader.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\resource_copy\precompile\rc_offset_Shader_Dx11.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="shaders\resource_copy\RC_Vk.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="shaders\resource_copy\precompile\rc_Shader_Vk.h">
+    <ClInclude Include="shaders\resource_copy\precompile\rc_offset_Shader_Vk.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\velocity_convert\VC_Vk.h">
@@ -973,6 +1015,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\output_scaling\precompile\bcds_magc_Shader_Vk.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_mitchell_Shader_Vk.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\output_scaling\precompile\bcds_ewa_robidoux_Shader_Vk.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\output_scaling\precompile\bcus_Shader_Vk.h">
@@ -1095,7 +1143,22 @@
     <ClInclude Include="framegen\dlssg\DLSSG_Dx12.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="framegen\flipmeter\FlipMeterFG_Dx12.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="framegen\flipmeter\FlipMeterSwapChain.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="framegen\dlssg\DLSSG_Common.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_SceneCut_Vk.inl">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="motion\precompile_vk\SceneCut_Shader_Vk.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNrSceneCut_Vk.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="framegen\dlssg\DLSSG_Vk.h">
@@ -1185,6 +1248,9 @@
     <ClInclude Include="framegen\nvngx\Nvngx_FG.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="framegen\nvngx\NvngxVkLayouts.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="NVNGX_Parameter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -1210,6 +1276,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\hudless_compare_compute\HCC_Dx12.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="hooks\AmdExtFlipMeter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="hooks\Amdxc64_Hooks.h">
@@ -1243,6 +1312,15 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="low_latency\input\input_reflex_vk.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Dx11.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Vk.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader.h">
@@ -1294,6 +1372,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="menu\input\input_system.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="menu\input\input_system_di_filter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="menu\input\input_system_internal.h">
@@ -1518,6 +1599,9 @@
     <ClCompile Include="fsr4\FSR4Models.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="shaders\dlssnr\DlssNrSceneCut_Vk.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="shaders\bias\Bias_Dx11.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -1687,6 +1771,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="dlssnr\DlssNr_FinishedVk.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="dlssnr\DlssNr_FinishedDx11.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="native\GuideRunner.cpp">
@@ -1911,6 +1998,12 @@
     <ClCompile Include="shaders\depth_transfer\DT_Vk.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="shaders\resource_copy\RC_Dx11.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="shaders\resource_copy\RC_Dx12.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="shaders\resource_copy\RC_Vk.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -1975,6 +2068,12 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="framegen\dlssg\DLSSG_Dx12.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="framegen\flipmeter\FlipMeterFG_Dx12.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="framegen\flipmeter\FlipMeterSwapChain.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="framegen\dlssg\Kcd2Hdr.cpp">
@@ -2176,6 +2275,17 @@
   <ItemGroup>
     <ClInclude Include="dlssnr\DlssNr_StreamlinePicture.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_GpuLifetime.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTap.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinMask.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinPlausible.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_RegionLook.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_SkinScatter.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapCore.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapData.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapDataB.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapProfiles.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapKernel.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\ModelTapRecKey.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_AllocatorEpochs.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_GuidedShaping.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_InterPassPolicy.h"><Filter>Header Files</Filter></ClInclude>
@@ -2189,6 +2299,7 @@
     <ClInclude Include="shaders\dlssnr\superior\Shader.inl"><Filter>Header Files</Filter></ClInclude>
     <ClCompile Include="dlssnr\DlssNr_StreamlinePicture.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="dlssnr\DlssNr_GpuLifetime.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="dlssnr\ModelTap.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="dlssnr\DlssNr_AllocatorEpochs.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
