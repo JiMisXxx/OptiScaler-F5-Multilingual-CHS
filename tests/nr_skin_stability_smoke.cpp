@@ -2,7 +2,7 @@
 // measurement of what it does to the mask, printed as numbers. No GPU; the GPU kernel is checked against the same
 // FilterScore in tests/nr_skin_stability_gpu.cpp.
 //
-// Scene statistics come from the real token maps of three NBA 2K27 runs (NrSkinTap dumps, 32 maps of 168 x 96 tokens;
+// Scene statistics come from the real token maps of three NBA 2K27 runs (32 maps of 168 x 96 tokens;
 // the maps are shots seconds apart, not consecutive frames, so they give the SCORE DISTRIBUTION and not the frame-to-frame
 // noise): 92 % of tokens score below 0.25, 5.8 % lie in the ramp's own zone (0.25 .. 0.45), 1.8 % are above 0.45; the
 // overall spread (std) is 0.07 .. 0.15. The frame-to-frame noise is not in the data: it is swept (0.03, 0.06, 0.10 std per

@@ -12,7 +12,7 @@ namespace ModelTapDataB
 inline constexpr unsigned kStageBlocks =
     0; // no "chained" 256-channel launches between the 256-channel upsample and the writer on the small network
 inline constexpr unsigned kWriterLaunch = 71, kReaderLaunch = 72,
-                          kLaunchCount = 79; // from the saved capture nba2k27_309_small, unverified at game resolution
+                          kLaunchCount = 79; // the same in a game run (2026-12-06)
 inline constexpr float kBias = 0.284981887f;
 inline constexpr float kGain = 1.0f;
 inline constexpr float kWeights[256] = {
