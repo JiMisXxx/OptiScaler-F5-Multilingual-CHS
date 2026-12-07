@@ -18,7 +18,10 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <new>
 #include <vector>
+
+#include "DlssNr_WeightsOutcome.h"
 
 namespace DlssNr::WeightsDiff
 {
@@ -36,7 +39,8 @@ enum class Status
     WrongFullSize,  // not the size of the DLL's own resource
     WrongStockCrc,  // made against another DLL
     BadPayloadSize, // not the rest of the file
-    UnpackFailed,
+    UnpackFailed,   // the packed data is damaged
+    CannotUnpack,   // this system cannot unpack (no decompressor, or it refused): not the file's fault
     WrongResultCrc, // the rebuilt weights are not what the file was made for
     OutOfMemory
 };
@@ -61,6 +65,8 @@ inline const char* Reason(Status s)
         return "the file is cut short or has extra data";
     case Status::UnpackFailed:
         return "the packed data is damaged";
+    case Status::CannotUnpack:
+        return "this system cannot unpack the file";
     case Status::WrongResultCrc:
         return "the rebuilt weights do not match the file's check value";
     case Status::OutOfMemory:
@@ -123,8 +129,45 @@ inline void Wr64(std::vector<unsigned char>& v, uint64_t x)
 }
 } // namespace detail
 
-// Unpacks `size` packed bytes into exactly `outSize` bytes at `out`; false on any failure.
-using Unpack = std::function<bool(const unsigned char* packed, size_t size, unsigned char* out, size_t outSize)>;
+// What an unpacker says: Damaged is the file's fault, System is not (no decompressor, it refused, or it reported a
+// size we did not ask for), OutOfMemory is neither. osError = the Windows error, 0 when there is none.
+enum class UnpackResult
+{
+    Ok,
+    Damaged,
+    System,
+    OutOfMemory
+};
+struct Unpacked
+{
+    UnpackResult result = UnpackResult::Damaged;
+    unsigned long osError = 0;
+};
+
+// Unpacks `size` packed bytes into exactly `outSize` bytes at `out`.
+using Unpack = std::function<Unpacked(const unsigned char* packed, size_t size, unsigned char* out, size_t outSize)>;
+
+// The menu's word for a failed rebuild (the forwarder keeps it for the menu and the Status page)
+inline WeightsOutcome::Kind OutcomeOf(Status s)
+{
+    using K = WeightsOutcome::Kind;
+    switch (s)
+    {
+    case Status::Ok:
+        return K::Served;
+    case Status::BadVersion:
+        return K::NewerFormat;
+    case Status::WrongFullSize:
+    case Status::WrongStockCrc:
+        return K::OtherDll;
+    case Status::CannotUnpack:
+        return K::CannotUnpack;
+    case Status::OutOfMemory:
+        return K::OutOfMemory;
+    default:
+        return K::Damaged;
+    }
+}
 
 // The header checks alone (also what the forwarder can run before reading the payload). `fileSize` is the size on disk.
 inline Status CheckHeader(const unsigned char* file, uint64_t fileSize, uint64_t stockSize, uint32_t stockCrc)
@@ -148,9 +191,10 @@ inline Status CheckHeader(const unsigned char* file, uint64_t fileSize, uint64_t
 inline uint64_t MaxFileSize(uint64_t stockSize) { return kHeaderSize + stockSize + stockSize / 8 + 4096; }
 
 // Rebuilds the full weights into `out`. `stock` is the model DLL's own resource. Never throws; on failure `out` is
-// empty.
+// empty. osError gets the unpacker's Windows error, when it gave one.
 inline Status Rebuild(const unsigned char* file, uint64_t fileSize, const unsigned char* stock, uint64_t stockSize,
-                      uint32_t stockCrc, const Unpack& unpack, std::vector<unsigned char>& out)
+                      uint32_t stockCrc, const Unpack& unpack, std::vector<unsigned char>& out,
+                      unsigned long* osError = nullptr)
 {
     out.clear();
     Status s = CheckHeader(file, fileSize, stockSize, stockCrc);
@@ -167,19 +211,30 @@ inline Status Rebuild(const unsigned char* file, uint64_t fileSize, const unsign
         out = {};
         return Status::OutOfMemory;
     }
-    bool ok = false;
+    Unpacked done;
     try
     {
-        ok = unpack && unpack(file + kHeaderSize, (size_t) (fileSize - kHeaderSize), out.data(), out.size());
+        if (unpack)
+            done = unpack(file + kHeaderSize, (size_t) (fileSize - kHeaderSize), out.data(), out.size());
+        else
+            done.result = UnpackResult::System;
+    }
+    catch (const std::bad_alloc&)
+    {
+        done.result = UnpackResult::OutOfMemory;
     }
     catch (...)
     {
-        ok = false;
+        done.result = UnpackResult::Damaged;
     }
-    if (!ok)
+    if (osError != nullptr)
+        *osError = done.osError;
+    if (done.result != UnpackResult::Ok)
     {
         out = {};
-        return Status::UnpackFailed;
+        return done.result == UnpackResult::System        ? Status::CannotUnpack
+               : done.result == UnpackResult::OutOfMemory ? Status::OutOfMemory
+                                                          : Status::UnpackFailed;
     }
     for (size_t i = 0; i < out.size(); i++)
         out[i] = (unsigned char) (out[i] + stock[i]);
@@ -191,7 +246,7 @@ inline Status Rebuild(const unsigned char* file, uint64_t fileSize, const unsign
     return Status::Ok;
 }
 
-// Header for a payload of `packedSize` bytes (used by the tests; the packing tool writes the same layout)
+// Header for a payload of `packedSize` bytes (used by the tests; a packer writes the same layout)
 inline std::vector<unsigned char> MakeHeader(uint64_t fullSize, uint32_t stockCrc, uint32_t resultCrc,
                                              uint64_t packedSize)
 {

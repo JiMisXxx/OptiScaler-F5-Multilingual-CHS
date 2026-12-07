@@ -677,7 +677,8 @@ static std::optional<std::pair<PassPresetUndo, PassPresetUndo>> g_passPresetUndo
 
 // [DlssNr] WeightsSetA / WeightsSetB: the folders in OptiScaler/nr_weights, read again each time a list opens. Every
 // pass on a model uses that model's set; a change rebuilds the Neural Rendering features (the model reads its weights
-// at create). Model A = Preset A (WEIGHTS_HT.*), Model B = Preset B or Default (WEIGHTS_CC_SMALL_FP8.*).
+// at create). Model A = Preset A (WEIGHTS_HT.*), Model B = Preset B or Default (WEIGHTS_CC_SMALL_FP8.*), each as a full
+// .bin or a .diff file.
 static DlssNr::WeightsRules::Models ScanWeightsSet(const std::string& name)
 {
     DlssNr::WeightsRules::Models m;
@@ -747,6 +748,16 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp)
 
     if (current.empty())
         return;
+
+    // What the forwarder did with the set at the last create, in words. An older forwarder (no outcome export) does not
+    // read a difference file at all and says nothing: that is told here from the file names.
+    const auto& found = scannedModels[slot];
+    if (DlssNr::Weights::NeedsNewerForwarderFor(modelA ? found.aBin : found.bBin, modelA ? found.a : found.b))
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f),
+                           "Not in use: this set needs the forwarder from this release (nvngx.dll_dlssnr.dll). The "
+                           "DLL's own weights run.");
+    else if (const auto outcome = DlssNr::Weights::Outcome(modelA); DlssNr::WeightsOutcome::NotInUse(outcome))
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f), "%s", DlssNr::WeightsOutcome::MenuLine(outcome));
 
     // Preset A (1) runs Model A; Default, B and the legacy 3 run Model B on 310.9 DLLs (310.8 has only Model A, so
     // the line says "on 310.9 DLLs": the model DLL's version is not known here). Passes 4 and up use Pass 1's; the

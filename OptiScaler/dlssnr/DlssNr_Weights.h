@@ -2,6 +2,7 @@
 // [DlssNr] WeightsSetA / WeightsSetB: weight set folders for the two Neural Rendering models (Preset A, Preset B).
 // The forwarder (nvngx.dll_dlssnr.dll) serves the files; this only says where they are.
 #include <Config.h>
+#include <dlssnr/DlssNr_WeightsOutcome.h>
 #include <dlssnr/DlssNr_WeightsRules.h>
 #include <misc/CustomProviders.h>
 
@@ -39,6 +40,26 @@ struct Exports
     bool Available() const { return select2 != nullptr || select != nullptr; }
 };
 
+// dlssnr_weights_outcome(model B?) of the forwarder, null with an older one. Both graphics paths load the same
+// forwarder file, so one pointer serves the menu; forwarderLoaded tells "an older forwarder" from "no forwarder yet".
+using OutcomeFn = int (*)(int);
+inline std::atomic<OutcomeFn> g_outcomeFn { nullptr };
+inline std::atomic<bool> g_forwarderLoaded { false };
+
+// What the last read of a model's set got, as the menu and the Status page say it
+inline WeightsOutcome::Kind Outcome(bool modelA)
+{
+    const OutcomeFn fn = g_outcomeFn.load();
+    return fn != nullptr ? (WeightsOutcome::Kind) fn(modelA ? 0 : 1) : WeightsOutcome::Kind::None;
+}
+
+// A set that has only a difference file for this model, with a forwarder that cannot say what it did (it also cannot
+// read the file): the menu says the forwarder from this release is needed.
+inline bool NeedsNewerForwarderFor(bool setHasFullFile, bool setHasAnyFile)
+{
+    return g_forwarderLoaded.load() && g_outcomeFn.load() == nullptr && setHasAnyFile && !setHasFullFile;
+}
+
 // Set by Select: the chosen sets cannot be served (old forwarder, or none); the menu says so
 inline std::atomic<bool> g_needsNewForwarder { false };
 
@@ -46,6 +67,8 @@ inline void Load(Exports& exports, HMODULE forwarder)
 {
     exports.select2 = (Select2Fn) GetProcAddress(forwarder, "dlssnr_weights_select2");
     exports.select = (SelectFn) GetProcAddress(forwarder, "dlssnr_weights_select");
+    g_outcomeFn = (OutcomeFn) GetProcAddress(forwarder, "dlssnr_weights_outcome");
+    g_forwarderLoaded = true;
     if (!exports.Available()) // no weights exports: a set chosen later cannot be served; the card says so at once
         g_needsNewForwarder = true;
 }
