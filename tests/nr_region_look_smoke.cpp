@@ -176,9 +176,6 @@ int main()
         f.requestedPasses = 2;
         expect(Decide(f) == Why::MorePasses, "more than one pass is off");
         f = Good();
-        f.packed = true;
-        expect(Decide(f) == Why::CompressEdges, "Compress screen edges is off");
-        f = Good();
         f.passFailed = true;
         expect(Decide(f) == Why::PassFailed, "a failed pass latches it off");
     }

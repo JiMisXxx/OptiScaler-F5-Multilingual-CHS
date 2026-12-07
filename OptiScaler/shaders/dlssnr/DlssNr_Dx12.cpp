@@ -4323,7 +4323,6 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         regionFacts.proxyBackend = proxyBackend;
         regionFacts.port = g_nr.isPort;
         regionFacts.requestedPasses = requestedPasses;
-        regionFacts.packed = spatial;
         regionFacts.gameMask = false;
         regionFacts.passFailed = g_nr.regionFailed;
         const DlssNrRegionLook::Why regionWhy = DlssNrRegionLook::Decide(regionFacts);
@@ -6322,6 +6321,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         region.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
         region.width = modelWidth;
         region.height = modelHeight;
+        region.packed = spatial ? &EdgeCompression::Layout() : nullptr;
         region.ratios = DlssNrRegionLook::MakeRatios(
             base.tone, base.structure, cfg.DlssNrRegionToneSkin.value_or_default(),
             cfg.DlssNrRegionStructureSkin.value_or_default(), cfg.DlssNrRegionToneRest.value_or_default(),

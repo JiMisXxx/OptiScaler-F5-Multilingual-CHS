@@ -5,10 +5,16 @@
 //   - a mask with not-a-number and out-of-range values reads as none / clamped,
 //   - the user's slider survives the whole trip: stored G, times the cap, is the slider within one 8-bit step,
 //   - with the debug layer on (when installed) the runtime reports no error or warning.
+//   - Compress screen edges: the model's picture is the packed one and the held mask is on the native screen. Each texel
+//     is unpacked to a native uv (pw::Unpack, the PeripheralWarp mapping the skin mask pass uses too) before the mask is
+//     read. Both curves, a layout off centre, a mask of another size, and the unpacked cases next to them unchanged.
 // It uses the skin mask pass's root signature (the renderer builds the control pass on it).
 //
 // Build (vcvars64, from the repo root):
 //   cl /nologo /std:c++20 /EHsc /W3 /I. /IOptiScaler tests\nr_region_look_gpu.cpp /link d3d12.lib dxgi.lib
+// Optional bit-identity check against the kernel as it was before the packed mapping: add /DREGION_LOOK_OLD_BLOB="path"
+// (quote it for the include) with that older dlssnr_controlmask_Shader.h; every unpacked case then has to match it byte
+// for byte.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -28,7 +34,14 @@
 #include <vector>
 
 #include "../OptiScaler/shaders/dlssnr/DlssNr_RegionLook.h"
+#include "../OptiScaler/shaders/dlssnr/DlssNr_SkinMask.h"
+#include "../external/peripheral_warp/SpatialWarp.h"
 #include "../OptiScaler/shaders/dlssnr/precompile/dlssnr_controlmask_Shader.h"
+#ifdef REGION_LOOK_OLD_BLOB
+#define dlssnr_controlmask_cso old_controlmask_cso
+#include REGION_LOOK_OLD_BLOB
+#undef dlssnr_controlmask_cso
+#endif
 
 using Microsoft::WRL::ComPtr;
 using namespace DlssNrRegionLook;
@@ -59,6 +72,7 @@ struct Gpu
     ComPtr<ID3D12InfoQueue> info;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12PipelineState> psoOld; // the kernel before the packed mapping (only with REGION_LOOK_OLD_BLOB)
 
     void Submit()
     {
@@ -187,12 +201,21 @@ bool MakeGpu(Gpu& g)
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd {};
     pd.pRootSignature = g.root.Get();
     pd.CS = { dlssnr_controlmask_cso, sizeof(dlssnr_controlmask_cso) };
-    return SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso)));
+    if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso))))
+        return false;
+#ifdef REGION_LOOK_OLD_BLOB
+    pd.CS = { old_controlmask_cso, sizeof(old_controlmask_cso) };
+    if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.psoOld))))
+        return false;
+#endif
+    return true;
 }
 
 // Runs the pass the way the renderer does (DlssNr_RegionLook.inl, DispatchControlMask) and reads the texture back.
-// mask = null: no held mask (the 1x1 stand-in sits at t3).
-std::vector<uint8_t> Run(Gpu& g, UINT w, UINT h, const Ratios& r, const std::vector<float>* mask, UINT mw, UINT mh)
+// mask = null: no held mask (the 1x1 stand-in sits at t3). packed = the layout of Compress screen edges (the texture is
+// then the packed picture), null for the plain case. oldKernel runs the kernel from before the packed mapping.
+std::vector<uint8_t> Run(Gpu& g, UINT w, UINT h, const Ratios& r, const std::vector<float>* mask, UINT mw, UINT mh,
+                         const pw::Layout* packed = nullptr, bool oldKernel = false)
 {
     auto out = Tex(g, DXGI_FORMAT_R8G8B8A8_UNORM, w, h, UAV);
     auto dummy = Tex(g, DXGI_FORMAT_R32_FLOAT, 1, 1, UAV);
@@ -217,6 +240,8 @@ std::vector<uint8_t> Run(Gpu& g, UINT w, UINT h, const Ratios& r, const std::vec
     c.ToneSkin = r.toneSkin;
     c.StructureRest = r.structureRest;
     c.StructureSkin = r.structureSkin;
+    if (packed != nullptr)
+        DlssNrSkinMask::SetWarp(c, pw::MakeShaderConstants(*packed));
 
     auto cb = Buf(g, sizeof(Constants), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     void* mapped = nullptr;
@@ -260,7 +285,7 @@ std::vector<uint8_t> Run(Gpu& g, UINT w, UINT h, const Ratios& r, const std::vec
     ID3D12DescriptorHeap* heaps[] = { heap.Get() };
     g.list->SetDescriptorHeaps(1, heaps);
     g.list->SetComputeRootSignature(g.root.Get());
-    g.list->SetPipelineState(g.pso.Get());
+    g.list->SetPipelineState(oldKernel && g.psoOld != nullptr ? g.psoOld.Get() : g.pso.Get());
     g.list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
     g.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     Barrier(g, out.Get(), UAV, SRV);
@@ -269,9 +294,9 @@ std::vector<uint8_t> Run(Gpu& g, UINT w, UINT h, const Ratios& r, const std::vec
 }
 
 // CPU version: bilinear of the mask at the texel centre, clamp addressing; not-a-number reads as 0
-float CpuMask(const std::vector<float>& m, UINT mw, UINT mh, UINT x, UINT y, UINT w, UINT h)
+float CpuMaskUv(const std::vector<float>& m, UINT mw, UINT mh, float u, float v0)
 {
-    const float px = ((x + 0.5f) / w) * mw - 0.5f, py = ((y + 0.5f) / h) * mh - 0.5f;
+    const float px = u * mw - 0.5f, py = v0 * mh - 0.5f;
     const int x0 = (int) std::floor(px), y0 = (int) std::floor(py);
     const float fx = px - x0, fy = py - y0;
     const auto at = [&](int ix, int iy)
@@ -281,6 +306,17 @@ float CpuMask(const std::vector<float>& m, UINT mw, UINT mh, UINT x, UINT y, UIN
     const float a = at(x0, y0), b = at(x0 + 1, y0), c = at(x0, y0 + 1), d = at(x0 + 1, y0 + 1);
     const float v = (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
     return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+}
+float CpuMask(const std::vector<float>& m, UINT mw, UINT mh, UINT x, UINT y, UINT w, UINT h)
+{
+    return CpuMaskUv(m, mw, mh, (x + 0.5f) / w, (y + 0.5f) / h);
+}
+
+// The packed texel (x, y) of a layout: the native uv the mask is read at (pw::Unpack of the texel centre)
+void NativeUv(const pw::Layout& l, UINT x, UINT y, float& u, float& v)
+{
+    u = std::clamp(pw::Unpack(x + 0.5f, l.x) / l.x.nativeExtent, 0.0f, 1.0f);
+    v = std::clamp(pw::Unpack(y + 0.5f, l.y) / l.y.nativeExtent, 0.0f, 1.0f);
 }
 } // namespace
 
@@ -351,6 +387,104 @@ int main()
             inRange = inRange && px[i * 4 + 1] >= std::min(Quantize(r.toneSkin), Quantize(r.toneRest)) &&
                       px[i * 4 + 1] <= std::max(Quantize(r.toneSkin), Quantize(r.toneRest));
         Check(inRange, "bad mask values never push G outside the rest..skin range");
+    }
+
+    // 3b. The unpacked cases are bit for bit what the kernel gave before the packed mapping existed
+#ifdef REGION_LOOK_OLD_BLOB
+    {
+        const UINT w = 40, h = 24, mw = 16, mh = 12;
+        std::vector<float> m((size_t) mw * mh);
+        for (UINT y = 0; y < mh; ++y)
+            for (UINT x = 0; x < mw; ++x)
+                m[(size_t) y * mw + x] = std::clamp(((float) x - 5.0f) / 6.0f, 0.0f, 1.0f);
+        Check(Run(g, w, h, r, &m, mw, mh) == Run(g, w, h, r, &m, mw, mh, nullptr, true),
+              "unpacked, held mask: identical to the kernel before the packed mapping");
+        Check(Run(g, 33, 21, r, nullptr, 0, 0) == Run(g, 33, 21, r, nullptr, 0, 0, nullptr, true),
+              "unpacked, no held mask: identical to the kernel before the packed mapping");
+        m[0] = std::numeric_limits<float>::quiet_NaN();
+        m[5] = 7.0f;
+        Check(Run(g, w, h, r, &m, mw, mh) == Run(g, w, h, r, &m, mw, mh, nullptr, true),
+              "unpacked, bad mask values: identical to the kernel before the packed mapping");
+    }
+#else
+    std::printf("skip  bit-identity with the old kernel (build with /DREGION_LOOK_OLD_BLOB)\n");
+#endif
+
+    // 3c. Compress screen edges. A 96 x 64 native frame, the model's picture 64 x 40 (packed). The held mask is native: a soft
+    // disc of skin in the compressed periphery (centre (84, 32), radius 11, a 2 pixel soft edge), made at the mask's own size.
+    {
+        const UINT W = 96, H = 64;
+        const auto disc = [&](UINT mw, UINT mh)
+        {
+            std::vector<float> m((size_t) mw * mh);
+            for (UINT y = 0; y < mh; ++y)
+                for (UINT x = 0; x < mw; ++x)
+                {
+                    const float nx = (x + 0.5f) / mw * W - 84.0f, ny = (y + 0.5f) / mh * H - 32.0f;
+                    m[(size_t) y * mw + x] = std::clamp(1.0f - (std::sqrt(nx * nx + ny * ny) - 11.0f) / 2.0f, 0.0f, 1.0f);
+                }
+            return m;
+        };
+        struct Case
+        {
+            const char* name;
+            pw::Layout layout;
+            UINT mw, mh;
+        };
+        const auto make = [&](uint32_t curve, float offX, float offY, float shiftX)
+        {
+            pw::Layout l;
+            l.x = pw::BuildAxis(W, 64, 64, 0.5f, offX, shiftX, curve);
+            l.y = pw::BuildAxis(H, 40, 40, 0.5f, offY, 0.0f, curve);
+            return l;
+        };
+        const Case cases[] = {
+            { "rational curve, centred, mask 24x16", make(2u, 0.0f, 0.0f, 0.0f), 24, 16 },
+            { "smooth curve, centred, mask 24x16", make(3u, 0.0f, 0.0f, 0.0f), 24, 16 },
+            { "rational curve, off centre (0.18, -0.12, shifted), mask 24x16", make(2u, 0.18f, -0.12f, 0.05f), 24, 16 },
+            { "smooth curve, off centre (-0.2, 0.15, shifted), mask 24x16", make(3u, -0.2f, 0.15f, -0.06f), 24, 16 },
+            { "smooth curve, centred, mask of the frame's own size 96x64", make(3u, 0.0f, 0.0f, 0.0f), 96, 64 },
+            { "rational curve, centred, a small mask 7x5", make(2u, 0.0f, 0.0f, 0.0f), 7, 5 },
+        };
+        for (const Case& cs : cases)
+        {
+            const UINT tw = 64, th = 40;
+            const auto m = disc(cs.mw, cs.mh);
+            const auto px = Run(g, tw, th, r, &m, cs.mw, cs.mh, &cs.layout);
+            const auto flat = Run(g, tw, th, r, &m, cs.mw, cs.mh); // the same mask read without the mapping
+            int worst = 0, differs = 0;
+            UINT skinInside = 0, insideTotal = 0;
+            for (UINT y = 0; y < th; ++y)
+                for (UINT x = 0; x < tw; ++x)
+                {
+                    float u, v;
+                    NativeUv(cs.layout, x, y, u, v);
+                    const Texel t = TexelFor(r, CpuMaskUv(m, cs.mw, cs.mh, u, v));
+                    const size_t i = ((size_t) y * tw + x) * 4;
+                    worst = std::max({ worst, std::abs((int) px[i + 1] - (int) Quantize(t.g)),
+                                       std::abs((int) px[i + 2] - (int) Quantize(t.b)) });
+                    if (px[i] != 255 || px[i + 3] != 255)
+                        worst = 99;
+                    differs += flat[i + 1] != px[i + 1];
+                    // a texel whose native position is inside the disc's core is nearer the Skin values than the Rest ones (the
+                    // core is smaller for a coarse mask, which blurs the disc)
+                    const float nx = u * W - 84.0f, ny = v * H - 32.0f;
+                    if (std::sqrt(nx * nx + ny * ny) < (cs.mw >= 24 ? 6.0f : 2.0f))
+                    {
+                        ++insideTotal;
+                        skinInside += std::abs((int) px[i + 1] - (int) Quantize(r.toneSkin)) <
+                                      std::abs((int) px[i + 1] - (int) Quantize(r.toneRest));
+                    }
+                }
+            // 2 steps: the GPU's rsqrt on the smooth curve is not the CPU's sqrt
+            Check(worst <= 2, std::string("packed, ") + cs.name + ": G / B match the CPU unpack + lerp (worst " +
+                                  std::to_string(worst) + ")");
+            Check(insideTotal >= 1 && skinInside == insideTotal,
+                  std::string("packed, ") + cs.name + ": texels inside the native disc core take the Skin side (" +
+                      std::to_string(skinInside) + "/" + std::to_string(insideTotal) + ")");
+            Check(differs > 50, std::string("packed, ") + cs.name + ": differs from reading the mask unmapped (" +
+                                    std::to_string(differs) + " texels)");
+        }
     }
 
     // 4. The debug layer saw nothing wrong

@@ -136,8 +136,15 @@ struct alignas(256) Constants
     uint32_t HasMask;       // 0 = flat at the Rest values
     uint32_t Pad[3];
     float ToneRest, ToneSkin, StructureRest, StructureSkin;
+    // Compress screen edges: the model's picture is the packed one, the held mask is on the native screen. Options[1] =
+    // 1 turns the mapping on (each texel is unpacked to a native uv before the mask is read); Options[0] is the smooth
+    // curve flag and the rest is the layout's own constants, copied by DlssNrSkinMask::SetWarp (the names are the
+    // spatial shader's). All zero = the plain case, where the texel's own uv reads the mask as before.
+    uint32_t Options[4];
+    float NativeWorkSize[4], BandCenter[4], SideNeg[4], SidePos[4], SideWorkNeg[4], SideWorkPos[4], SideEdgeSlope[4],
+        WorkScale[4];
 };
-static_assert(sizeof(Constants) == 256);
+static_assert(sizeof(Constants) == 256); // 192 bytes of values, padded by alignas
 
 // Why the region look is not running (the log and the menu say it in words)
 enum class Why : uint32_t
@@ -150,7 +157,6 @@ enum class Why : uint32_t
     ProxyBackend,   // the driver's own NGX path (UseProxy) is not wired
     Port,           // the vendor-neutral port has no control mask
     MorePasses,     // more than one model pass: the other passes' tone / structure are their own
-    CompressEdges,  // Compress screen edges: the model's picture is a packed one, the held mask is not
     GameMask,       // the game supplied its own ControlMask: never replaced
     PassFailed,     // the texture or its pass could not be made
 };
@@ -164,7 +170,6 @@ struct Facts
     bool proxyBackend = false;
     bool port = false;
     unsigned requestedPasses = 1;
-    bool packed = false;
     bool gameMask = false; // the call carries a ControlMask the game made
     bool passFailed = false;
 };
@@ -187,8 +192,6 @@ inline Why Decide(const Facts& f)
         return Why::NoExport;
     if (f.requestedPasses != 1)
         return Why::MorePasses;
-    if (f.packed)
-        return Why::CompressEdges;
     if (f.passFailed)
         return Why::PassFailed;
     return Why::None;
@@ -221,8 +224,6 @@ inline const char* WhyText(Why why)
         return "off (the vendor-neutral port takes no control mask)";
     case Why::MorePasses:
         return "off (it needs a single model pass)";
-    case Why::CompressEdges:
-        return "off (not with Compress screen edges)";
     case Why::GameMask:
         return "off (the game supplies its own control mask, which is never replaced)";
     case Why::PassFailed:

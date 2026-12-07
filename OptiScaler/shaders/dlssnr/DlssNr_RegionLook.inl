@@ -19,6 +19,8 @@ struct RegionFrame
     ID3D12Device* device = nullptr;
     unsigned int source = 0;               // [DlssNr] SkinMaskSource, clamped
     unsigned int width = 0, height = 0;    // the model's picture = the texture's size
+    // Compress screen edges: the model's picture is the packed one, the held mask is on the native screen
+    const DlssNr::Spatial::Layout* packed = nullptr;
     DlssNrRegionLook::Ratios ratios;
 };
 
@@ -88,6 +90,8 @@ ID3D12Resource* RegionLookPrepare(const RegionFrame& f)
         c.ToneSkin = f.ratios.toneSkin;
         c.StructureRest = f.ratios.structureRest;
         c.StructureSkin = f.ratios.structureSkin;
+        if (f.packed != nullptr)
+            DlssNrSkinMask::SetWarp(c, pw::MakeShaderConstants(f.packed->warp));
 
         ID3D12Resource* const tex = g_nr.regionTexture;
         Barrier(f.cmd, tex, g_nr.regionState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

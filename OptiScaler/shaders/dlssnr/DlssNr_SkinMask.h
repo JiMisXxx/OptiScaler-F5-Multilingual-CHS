@@ -278,8 +278,9 @@ struct alignas(256) ScoreConstants
 };
 static_assert(sizeof(ScoreConstants) == 256);
 
-// The packed layout's mapping (a pw::ShaderConstants, DlssNr::Spatial::MakeConstants(layout, ...).warp)
-template <class WarpConstants> inline void SetWarp(Constants& c, const WarpConstants& w)
+// The packed layout's mapping (a pw::ShaderConstants, DlssNr::Spatial::MakeConstants(layout, ...).warp). Any constants
+// block with the same Options / layout members takes it: this one and the per-region look's (DlssNr_RegionLook.h).
+template <class Block, class WarpConstants> inline void SetWarp(Block& c, const WarpConstants& w)
 {
     c.Options[0] = w.mode; // 3 = smooth curve, 2 = the other
     c.Options[1] = 1u;
