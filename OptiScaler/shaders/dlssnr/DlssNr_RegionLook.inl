@@ -2,13 +2,19 @@
 // reasons and the one-frame lag are in DlssNr_RegionLook.h, the kernel in precompile/dlssnr_controlmask.hlsl). Included
 // by DlssNr_Dx12.cpp after DlssNr_SkinMask.inl (it reads the held mask through SkinMaskForStyle).
 //
+// Where the look is decided (before the model is built), RegionLookEnsureResources makes the textures (one per different
+// look, see DlssNrRegionLook::MakePlan) and the pass's pipeline, so a model is never built at the cap for a texture that
+// cannot exist: a failure turns the look off instead.
+//
 // Per Neural Rendering call that runs the model:
-//  - before the model, RegionLookPrepare writes the texture from the held skin mask (the one the call before made; flat
-//    at the Rest values when there is none) on the same list, and leaves it at rest as a shader resource;
-//  - the forwarder is handed the texture before each evaluate (dlssnr_call_set_control_mask) and takes it back when the
-//    look is off, so a texture of ours never outlives its use as a stale pointer in the shared parameter block.
-// The texture is one resource rewritten every call, in order with the model's reads on the same queue like the other
-// scratch textures here; a resize parks the old one (ParkNrResource) until the GPU is done with it.
+//  - before the first pass, RegionLookPrepare writes every texture from the held skin mask (the one the call before made;
+//    flat at the Rest values when there is none) on the same list, and leaves them at rest as shader resources. They are
+//    all written before the first evaluate and not touched between the passes;
+//  - the forwarder is handed a pass's texture before that pass's evaluate (dlssnr_call_set_control_mask), null for a pass
+//    that does not follow the regions, and takes it back when the look is off, so a texture of ours never outlives its use
+//    as a stale pointer in the shared parameter block.
+// The textures are rewritten every call, in order with the model's reads on the same queue like the other scratch
+// textures here; a resize or a texture no longer needed parks the old one (ParkNrResource) until the GPU is done with it.
 
 namespace
 {
@@ -21,7 +27,7 @@ struct RegionFrame
     unsigned int width = 0, height = 0;    // the model's picture = the texture's size
     // Compress screen edges: the model's picture is the packed one, the held mask is on the native screen
     const DlssNr::Spatial::Layout* packed = nullptr;
-    DlssNrRegionLook::Ratios ratios;
+    const DlssNrRegionLook::Plan* plan = nullptr; // the textures to write (their ratios) and which pass uses which
 };
 
 void RegionLookNoteWhy(DlssNrRegionLook::Why why)
@@ -37,101 +43,175 @@ void RegionLookNoteWhy(DlssNrRegionLook::Why why)
     LOG_INFO("DLSS-NR per-region look: {}", DlssNrRegionLook::WhyText(why));
 }
 
-// The texture (made again when the model's picture changes size) and the 1x1 stand-in for "no held mask"
-bool RegionLookEnsureTextures(ID3D12Device* device, unsigned int width, unsigned int height)
+// The textures (one per different look; made again when the model's picture changes size, the ones no longer needed are
+// parked) and the 1x1 stand-in for "no held mask". False = something could not be made.
+bool RegionLookEnsureTextures(ID3D12Device* device, unsigned int width, unsigned int height, unsigned int count)
 {
-    if (g_nr.regionTexture != nullptr && (g_nr.regionTexture->GetDesc().Width != width ||
-                                          g_nr.regionTexture->GetDesc().Height != height))
-        ParkNrResource(g_nr.regionTexture);
-    if (g_nr.regionTexture == nullptr)
+    bool ok = true;
+    for (unsigned int i = 0; i < DlssNrRegionLook::kMaxTextures; ++i)
     {
-        g_nr.regionTexture = CreateScratch(device, DXGI_FORMAT_R8G8B8A8_UNORM, width, height);
-        g_nr.regionState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        ID3D12Resource*& tex = g_nr.regionTexture[i];
+        if (i >= count)
+        {
+            ParkNrResource(tex);
+            g_nr.regionState[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            continue;
+        }
+        if (tex != nullptr && (tex->GetDesc().Width != width || tex->GetDesc().Height != height))
+            ParkNrResource(tex);
+        if (tex == nullptr)
+        {
+            tex = CreateScratch(device, DXGI_FORMAT_R8G8B8A8_UNORM, width, height);
+            g_nr.regionState[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        ok = ok && tex != nullptr;
     }
     if (g_nr.regionDummy == nullptr)
     {
         g_nr.regionDummy = CreateScratch(device, DXGI_FORMAT_R32_FLOAT, 1, 1);
         g_nr.regionDummyState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
-    return g_nr.regionTexture != nullptr && g_nr.regionDummy != nullptr;
+    return ok && g_nr.regionDummy != nullptr;
 }
 
-// The texture for this call's model, at rest as a shader resource, or null when it could not be made
-ID3D12Resource* RegionLookPrepare(const RegionFrame& f)
+// What the look needs before a model is built for it: the pass's pipeline and every texture of the plan. Called where the
+// look is decided, so a failure turns the look off before any model is made at the cap (a model built at the cap that
+// runs without its texture would show tone and structure 3 everywhere).
+bool RegionLookEnsureResources(DlssNr_Dx12* pass, ID3D12Device* device, unsigned int width, unsigned int height,
+                               unsigned int count)
 {
-    if (f.pass == nullptr || f.cmd == nullptr || f.device == nullptr || f.width == 0 || f.height == 0)
-        return nullptr;
+    if (pass == nullptr || device == nullptr || width == 0 || height == 0 || count == 0)
+        return false;
+    try
+    {
+        return pass->ControlMaskReady() && RegionLookEnsureTextures(device, width, height, count);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
 
-    // What the gap limit left, for the menu (cheap, every call)
-    DlssNrRegionLook::gStatusValues[0] = f.ratios.toneSkinValue;
-    DlssNrRegionLook::gStatusValues[1] = f.ratios.toneRestValue;
-    DlssNrRegionLook::gStatusValues[2] = f.ratios.structureSkinValue;
-    DlssNrRegionLook::gStatusValues[3] = f.ratios.structureRestValue;
-    DlssNrRegionLook::gStatusLimited = f.ratios.limited;
+// The look is off: nothing of it is kept (parked until the GPU is done, like every resource here)
+void RegionLookRelease()
+{
+    for (unsigned int i = 0; i < DlssNrRegionLook::kMaxTextures; ++i)
+    {
+        ParkNrResource(g_nr.regionTexture[i]);
+        g_nr.regionState[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+    ParkNrResource(g_nr.regionDummy);
+    g_nr.regionDummyState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+}
+
+// Writes every texture of the plan for this call's model(s), all at rest as shader resources when it returns true. False
+// when one could not be written: the caller must not run the model this frame (it is built at the cap).
+bool RegionLookPrepare(const RegionFrame& f)
+{
+    if (f.pass == nullptr || f.cmd == nullptr || f.device == nullptr || f.width == 0 || f.height == 0 ||
+        f.plan == nullptr || f.plan->textureCount == 0 || f.plan->textureCount > DlssNrRegionLook::kMaxTextures)
+        return false;
+    const DlssNrRegionLook::Plan& plan = *f.plan;
+
+    // What the gap limit left on the first following pass, for the menu (cheap, every call)
+    DlssNrRegionLook::gStatusValues[0] = plan.textures[0].toneSkinValue;
+    DlssNrRegionLook::gStatusValues[1] = plan.textures[0].toneRestValue;
+    DlssNrRegionLook::gStatusValues[2] = plan.textures[0].structureSkinValue;
+    DlssNrRegionLook::gStatusValues[3] = plan.textures[0].structureRestValue;
+    DlssNrRegionLook::gStatusLimited = plan.textures[0].limited;
 
     try
     {
-        if (!RegionLookEnsureTextures(f.device, f.width, f.height) || !f.pass->SkinMaskReady())
-            return nullptr;
+        if (!f.pass->SkinMaskReady() || g_nr.regionDummy == nullptr)
+            return false;
+        for (unsigned int i = 0; i < plan.textureCount; ++i)
+        {
+            ID3D12Resource* const tex = g_nr.regionTexture[i];
+            if (tex == nullptr || tex->GetDesc().Width != f.width || tex->GetDesc().Height != f.height)
+                return false;
+        }
 
         // The mask of the call before (age 2 now), or none: SkinMaskForStyle is the same rule "Faces only" reads by
         ID3D12Resource* const held = SkinMaskForStyle(f.source);
 
-        DlssNrRegionLook::Constants c {};
-        c.Width = f.width;
-        c.Height = f.height;
-        if (held != nullptr)
-        {
-            c.HasMask = 1u;
-            c.MaskW = (uint32_t) held->GetDesc().Width;
-            c.MaskH = held->GetDesc().Height;
-        }
-        c.ToneRest = f.ratios.toneRest;
-        c.ToneSkin = f.ratios.toneSkin;
-        c.StructureRest = f.ratios.structureRest;
-        c.StructureSkin = f.ratios.structureSkin;
-        if (f.packed != nullptr)
-            DlssNrSkinMask::SetWarp(c, pw::MakeShaderConstants(f.packed->warp));
-
-        ID3D12Resource* const tex = g_nr.regionTexture;
-        Barrier(f.cmd, tex, g_nr.regionState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        g_nr.regionState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         Barrier(f.cmd, g_nr.regionDummy, g_nr.regionDummyState, kSkinRest);
         g_nr.regionDummyState = kSkinRest;
 
-        const bool ok = f.pass->DispatchControlMask(f.cmd, c, held, g_nr.regionDummy, tex);
-
-        // Back to rest whatever happened, so the next call finds the state it expects
-        Barrier(f.cmd, tex, g_nr.regionState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        g_nr.regionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if (!ok)
-            return nullptr;
-
-        // One line per model feature (and when the held mask comes or goes), so a game log proves what was handed over
-        static void* loggedFeature = nullptr;
-        static ID3D12Resource* loggedTexture = nullptr;
-        static int loggedHeld = -1;
-        if (loggedFeature != g_nr.feature || loggedTexture != tex || loggedHeld != (held != nullptr ? 1 : 0))
+        bool ok = true;
+        for (unsigned int i = 0; i < plan.textureCount; ++i)
         {
-            loggedFeature = g_nr.feature;
-            loggedTexture = tex;
-            loggedHeld = held != nullptr ? 1 : 0;
-            LOG_INFO("DLSS-NR per-region look: DLSSNR.ControlMask = {}x{} R8G8B8A8_UNORM, resource {:p}, GPU address "
-                     "0x{:X}; model created at tone (what reached the runtime; whether it honours > 2 is untested) {} structure {} skin -1 (mode B); held skin mask {}; G tone {:.3f} "
-                     "(rest) .. {:.3f} (skin), B structure {:.3f} (rest) .. {:.3f} (skin); values after the skin / rest gap limit "
-                     "(gap limit {}): tone rest {:.3f} skin {:.3f}, structure rest {:.3f} skin {:.3f}",
-                     f.width, f.height, (void*) tex, (unsigned long long) tex->GetGPUVirtualAddress(),
-                     DlssNrRegionLook::kCap, DlssNrRegionLook::kCap,
-                     held != nullptr ? "used" : "none (flat at the Rest values)", f.ratios.toneRest,
-                     f.ratios.toneSkin, f.ratios.structureRest, f.ratios.structureSkin,
-                     f.ratios.limited ? "changed them" : "left them", f.ratios.toneRestValue, f.ratios.toneSkinValue,
-                     f.ratios.structureRestValue, f.ratios.structureSkinValue);
+            const DlssNrRegionLook::Ratios& ratios = plan.textures[i];
+            ID3D12Resource* const tex = g_nr.regionTexture[i];
+
+            DlssNrRegionLook::Constants c {};
+            c.Width = f.width;
+            c.Height = f.height;
+            if (held != nullptr)
+            {
+                c.HasMask = 1u;
+                c.MaskW = (uint32_t) held->GetDesc().Width;
+                c.MaskH = held->GetDesc().Height;
+            }
+            c.ToneRest = ratios.toneRest;
+            c.ToneSkin = ratios.toneSkin;
+            c.StructureRest = ratios.structureRest;
+            c.StructureSkin = ratios.structureSkin;
+            if (f.packed != nullptr)
+                DlssNrSkinMask::SetWarp(c, pw::MakeShaderConstants(f.packed->warp));
+
+            Barrier(f.cmd, tex, g_nr.regionState[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            g_nr.regionState[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+            // Back to rest whatever happened, so the next call finds the state it expects
+            if (ok)
+                ok = f.pass->DispatchControlMask(f.cmd, c, held, g_nr.regionDummy, tex);
+            Barrier(f.cmd, tex, g_nr.regionState[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            g_nr.regionState[i] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
-        return tex;
+        if (!ok)
+            return false;
+
+        // One line per texture and model feature (and when the held mask comes or goes, or the passes change), so a game
+        // log proves what was handed over
+        static void* loggedFeature = nullptr;
+        static ID3D12Resource* loggedTexture[DlssNrRegionLook::kMaxTextures] = {};
+        static std::string loggedPasses[DlssNrRegionLook::kMaxTextures];
+        static int loggedHeld = -1;
+        bool changed = loggedFeature != g_nr.feature || loggedHeld != (held != nullptr ? 1 : 0);
+        for (unsigned int i = 0; i < DlssNrRegionLook::kMaxTextures; ++i)
+        {
+            const std::string passes = i < plan.textureCount ? DlssNrRegionLook::PassesText(plan, i) : std::string();
+            ID3D12Resource* const tex = i < plan.textureCount ? g_nr.regionTexture[i] : nullptr;
+            changed = changed || loggedTexture[i] != tex || loggedPasses[i] != passes;
+            loggedTexture[i] = tex;
+            loggedPasses[i] = passes;
+        }
+        loggedFeature = g_nr.feature;
+        loggedHeld = held != nullptr ? 1 : 0;
+        if (changed)
+        {
+            for (unsigned int i = 0; i < plan.textureCount; ++i)
+            {
+                const DlssNrRegionLook::Ratios& ratios = plan.textures[i];
+                ID3D12Resource* const tex = g_nr.regionTexture[i];
+                LOG_INFO("DLSS-NR per-region look: DLSSNR.ControlMask {} of {} for {} = {}x{} R8G8B8A8_UNORM, resource {:p}, "
+                         "GPU address 0x{:X}; model created at tone (what reached the runtime; whether it honours > 2 is "
+                         "untested) {} structure {} skin -1 (mode B); held skin mask {}; G tone {:.3f} (rest) .. {:.3f} "
+                         "(skin), B structure {:.3f} (rest) .. {:.3f} (skin); values after the skin / rest gap limit (gap "
+                         "limit {}): tone rest {:.3f} skin {:.3f}, structure rest {:.3f} skin {:.3f}",
+                         i + 1, plan.textureCount, loggedPasses[i], f.width, f.height, (void*) tex,
+                         (unsigned long long) tex->GetGPUVirtualAddress(), DlssNrRegionLook::kCap,
+                         DlssNrRegionLook::kCap, held != nullptr ? "used" : "none (flat at the Rest values)",
+                         ratios.toneRest, ratios.toneSkin, ratios.structureRest, ratios.structureSkin,
+                         ratios.limited ? "changed them" : "left them", ratios.toneRestValue, ratios.toneSkinValue,
+                         ratios.structureRestValue, ratios.structureSkinValue);
+            }
+        }
+        return true;
     }
     catch (...)
     {
-        return nullptr;
+        return false;
     }
 }
 } // namespace

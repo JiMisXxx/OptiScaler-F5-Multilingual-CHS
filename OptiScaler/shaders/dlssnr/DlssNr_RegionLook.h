@@ -18,6 +18,13 @@
 // rest the Rest values, blended by the skin mask. Changing a slider moves the texture, not the feature, so nothing is
 // rebuilt.
 //
+// Several model passes: every pass is its own feature and gets its own control texture handed over before its evaluate,
+// so the forwarder needs nothing new. [DlssNr] RegionLookPass says which passes follow the regions (PassFollows): 0
+// every pass, 1..30 that pass, a number above the requested pass count the last one. A following pass is built at the
+// cap like pass 1 was, and uses its own Local tone / Local structure (PassTuning) times the same four multipliers and
+// the gap limit. Passes whose four values come out equal share one texture (MakePlan); more than kMaxTextures different
+// ones turn the look off. A pass that does not follow gets no control texture and runs with its ordinary values.
+//
 // One frame of lag: the skin mask comes from the model's OWN evaluation, which runs after the first block that reads
 // the control texture. The texture for call N is therefore made from the mask of call N-1 (the held mask, with the
 // age rules of DlssNr_SkinMask.h). With no usable held mask the texture is flat at the Rest values.
@@ -26,6 +33,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 namespace DlssNrRegionLook
 {
@@ -41,6 +49,36 @@ constexpr float kMultiplierMax = 3.0f;
 constexpr uint32_t kModeOff = 0;
 constexpr uint32_t kModeOn = 1;
 inline uint32_t ClampMode(uint32_t value) { return value == kModeOn ? kModeOn : kModeOff; }
+
+// [DlssNr] RegionLookPass: which model pass follows the regions. 0 = every pass; 1..kMaxPasses = that pass (1 is the
+// first); a number above the REQUESTED pass count means the last one (the menu stores kPassLast = 30 for "Last pass",
+// so it follows a changed pass count). Resolved against the requested count, never the running one: passes ramp up one
+// build at a time, and resolving against the running count would rebuild the models again and again. Out of range reads
+// as kPassLast.
+constexpr unsigned kMaxPasses = 30;
+constexpr uint32_t kPassEvery = 0;
+constexpr uint32_t kPassLast = kMaxPasses;
+constexpr uint32_t kPassDefault = 1;
+inline uint32_t ClampPass(uint32_t value) { return std::min<uint32_t>(value, kMaxPasses); }
+
+// The pass the setting means for this many requested passes: 0 = every pass, else 1..requested
+inline unsigned ResolvedPass(uint32_t setting, unsigned requestedPasses)
+{
+    const uint32_t s = ClampPass(setting);
+    const unsigned n = std::clamp(requestedPasses, 1u, (unsigned) kMaxPasses);
+    return s == kPassEvery ? 0u : std::min<unsigned>(s, n);
+}
+
+// Does pass `pass` (0 is the first) follow the regions? The one rule the renderer, the texture preparation, the
+// hand-over and the menu all use.
+inline bool PassFollows(unsigned pass, uint32_t setting, unsigned requestedPasses)
+{
+    const unsigned n = std::clamp(requestedPasses, 1u, (unsigned) kMaxPasses);
+    if (pass >= n)
+        return false;
+    const unsigned resolved = ResolvedPass(setting, n);
+    return resolved == 0 || resolved == pass + 1;
+}
 
 // RegionToneSkin etc.: a 0..kMultiplierMax multiplier. Not a number reads as 1 (no change).
 inline float ClampMultiplier(float value)
@@ -146,6 +184,114 @@ struct alignas(256) Constants
 };
 static_assert(sizeof(Constants) == 256); // 192 bytes of values, padded by alignas
 
+// The look of each pass that follows the regions. Passes whose texture would come out the same (their four 8-bit
+// channels are equal) share one; kMaxTextures is how many different ones the renderer keeps (a 4K texture is 33 MB).
+constexpr unsigned kMaxTextures = 4;
+
+// A pass's own Local tone / Local structure sliders (PassTuning: a later pass has tone 0 unless it was given one)
+struct LocalValues
+{
+    float tone = 0.0f, structure = 0.0f;
+};
+
+// The four multipliers and the gap limit, as set (clamped inside MakeRatios)
+struct Multipliers
+{
+    float toneSkin = 1.0f, structureSkin = 1.0f, toneRest = 1.0f, structureRest = 1.0f;
+    float maxGap = kMaxGapDefault;
+};
+
+struct Plan
+{
+    unsigned textureCount = 0;
+    Ratios textures[kMaxTextures];
+    int passTexture[kMaxPasses]; // per pass: the texture it uses, -1 = it does not follow the regions
+    bool tooMany = false;        // more than kMaxTextures different looks: the plan is refused
+    Plan()
+    {
+        for (int& t : passTexture)
+            t = -1;
+    }
+    unsigned Followers() const
+    {
+        unsigned n = 0;
+        for (int t : passTexture)
+            n += t >= 0 ? 1u : 0u;
+        return n;
+    }
+};
+
+inline bool SameTexture(const Ratios& a, const Ratios& b)
+{
+    return Quantize(a.toneRest) == Quantize(b.toneRest) && Quantize(a.toneSkin) == Quantize(b.toneSkin) &&
+           Quantize(a.structureRest) == Quantize(b.structureRest) &&
+           Quantize(a.structureSkin) == Quantize(b.structureSkin);
+}
+
+// Which passes follow the regions and which texture each one uses. `local` holds the Local values of passes 0 ..
+// requestedPasses - 1 (at least that many entries). A pass's texture comes from MakeRatios with its own values, so with
+// one following pass this is exactly the single texture of before.
+inline Plan MakePlan(uint32_t passSetting, unsigned requestedPasses, const LocalValues* local, const Multipliers& m)
+{
+    Plan plan;
+    const unsigned n = std::clamp(requestedPasses, 1u, (unsigned) kMaxPasses);
+    for (unsigned pass = 0; pass < n && local != nullptr; ++pass)
+    {
+        if (!PassFollows(pass, passSetting, n))
+            continue;
+        const Ratios r = MakeRatios(local[pass].tone, local[pass].structure, m.toneSkin, m.structureSkin, m.toneRest,
+                                    m.structureRest, m.maxGap);
+        unsigned found = plan.textureCount;
+        for (unsigned i = 0; i < plan.textureCount; ++i)
+            if (SameTexture(plan.textures[i], r))
+            {
+                found = i;
+                break;
+            }
+        if (found == plan.textureCount)
+        {
+            if (plan.textureCount == kMaxTextures)
+            {
+                plan.tooMany = true;
+                return plan;
+            }
+            plan.textures[plan.textureCount++] = r;
+        }
+        plan.passTexture[pass] = (int) found;
+    }
+    return plan;
+}
+
+// The passes a texture serves, for the log: "pass 1", "passes 2-3, 5"
+inline std::string PassesText(const Plan& plan, unsigned texture)
+{
+    std::string out;
+    unsigned count = 0;
+    for (unsigned p = 0; p < kMaxPasses;)
+    {
+        if (plan.passTexture[p] != (int) texture)
+        {
+            ++p;
+            continue;
+        }
+        unsigned q = p;
+        while (q + 1 < kMaxPasses && plan.passTexture[q + 1] == (int) texture)
+            ++q;
+        out += (out.empty() ? "" : ", ") + std::to_string(p + 1) + (q > p ? "-" + std::to_string(q + 1) : "");
+        count += q - p + 1;
+        p = q + 1;
+    }
+    return std::string(count == 1 ? "pass " : "passes ") + out;
+}
+
+// The chosen pass (ResolvedPass) when it is not running yet, for the menu: nothing is rebuilt because of it
+enum class PassState : uint32_t
+{
+    Ready = 0,   // built (or every pass is chosen, or it is the first)
+    NotBuiltYet, // the passes come up one build at a time, or fewer are running than requested
+    BuildFailed, // its feature could not be built
+};
+
 // Why the region look is not running (the log and the menu say it in words)
 enum class Why : uint32_t
 {
@@ -156,7 +302,7 @@ enum class Why : uint32_t
     NoExport,       // the forwarder (nvngx.dll_dlssnr.dll) is too old to take a control mask
     ProxyBackend,   // the driver's own NGX path (UseProxy) is not wired
     Port,           // the vendor-neutral port has no control mask
-    MorePasses,     // more than one model pass: the other passes' tone / structure are their own
+    TooManyLooks,   // the passes that follow the regions need more than kMaxTextures different textures
     GameMask,       // the game supplied its own ControlMask: never replaced
     PassFailed,     // the texture or its pass could not be made
 };
@@ -169,7 +315,7 @@ struct Facts
     bool forwarderExport = false;
     bool proxyBackend = false;
     bool port = false;
-    unsigned requestedPasses = 1;
+    bool tooManyLooks = false; // MakePlan refused: more than kMaxTextures different looks
     bool gameMask = false; // the call carries a ControlMask the game made
     bool passFailed = false;
 };
@@ -190,8 +336,8 @@ inline Why Decide(const Facts& f)
         return Why::Port;
     if (!f.forwarderExport)
         return Why::NoExport;
-    if (f.requestedPasses != 1)
-        return Why::MorePasses;
+    if (f.tooManyLooks)
+        return Why::TooManyLooks;
     if (f.passFailed)
         return Why::PassFailed;
     return Why::None;
@@ -203,6 +349,11 @@ inline std::atomic<uint32_t> gStatusWhy { (uint32_t) Why::Off };
 // changed
 inline std::atomic<float> gStatusValues[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 inline std::atomic<bool> gStatusLimited { false };
+// The pass the look is on: ResolvedPass (0 = every pass, else the 1-based pass), the requested pass count, and whether
+// that pass is built (PassState), for the menu
+inline std::atomic<uint32_t> gStatusChosenPass { 1 };
+inline std::atomic<uint32_t> gStatusPasses { 1 };
+inline std::atomic<uint32_t> gStatusPassState { (uint32_t) PassState::Ready };
 
 inline const char* WhyText(Why why)
 {
@@ -222,8 +373,8 @@ inline const char* WhyText(Why why)
         return "off (not wired for the driver's own NGX path)";
     case Why::Port:
         return "off (the vendor-neutral port takes no control mask)";
-    case Why::MorePasses:
-        return "off (it needs a single model pass)";
+    case Why::TooManyLooks:
+        return "off (more than 4 passes with different tone / structure)";
     case Why::GameMask:
         return "off (the game supplies its own control mask, which is never replaced)";
     case Why::PassFailed:

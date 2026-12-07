@@ -399,12 +399,18 @@ struct NrState
     ID3D12Device* skinPlausDevice = nullptr; // the device the buffers were made on (never dereferenced)
     DlssNrSkinMask::Plausibility skinPlaus;
 
-    // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control texture handed to the model as
-    // DLSSNR.ControlMask (RGBA8 at the model's picture size, at rest as a shader resource between its writes), and a
-    // 1x1 stand-in for the held mask when there is none. regionActive is decided once per call before the model is
-    // built (the model is created with Local tone / structure at the cap while it is on).
-    ID3D12Resource* regionTexture = nullptr;
-    D3D12_RESOURCE_STATES regionState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control textures handed to the model as
+    // DLSSNR.ControlMask (RGBA8 at the model's picture size, at rest as a shader resource between their writes; one per
+    // different look of the passes that follow the regions, see regionPlan), and a 1x1 stand-in for the held mask when
+    // there is none. regionActive and regionPlan are decided once per call before the model is built (a model is
+    // created with Local tone / structure at the cap while its pass follows the regions). The plan is not per view: it
+    // is made again every call.
+    ID3D12Resource* regionTexture[DlssNrRegionLook::kMaxTextures] = {};
+    D3D12_RESOURCE_STATES regionState[DlssNrRegionLook::kMaxTextures] = { D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    DlssNrRegionLook::Plan regionPlan;
     ID3D12Resource* regionDummy = nullptr;
     D3D12_RESOURCE_STATES regionDummyState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     bool regionActive = false;
@@ -2349,13 +2355,14 @@ void SelectWeights(const Config& cfg)
 // The forwarder's account of what each weights read got (stock or which file), into OptiScaler.log.
 void LogWeightsReads() { DlssNr::Weights::LogReads(g_nr.weightsTakeLog, ""); }
 
-// The tuning a model pass is built and evaluated with. With the per-region look on, pass 0 is built with Local tone
-// and Local structure at the cap, skin structure off and the automatic mask off (the model's mode B): the control
-// texture carries the real values per pixel (DlssNr_RegionLook.h).
+// The tuning a model pass is built and evaluated with. With the per-region look on, a pass that follows the regions
+// (the plan of this call, DlssNrRegionLook::PassFollows) is built with Local tone and Local structure at the cap, skin
+// structure off and the automatic mask off (the model's mode B): the control texture carries the real values per
+// pixel (DlssNr_RegionLook.h). A pass that does not follow keeps its ordinary tuning.
 NrPassTuning TunedPass(const Config& cfg, unsigned int pass)
 {
     NrPassTuning tuning = PassTuning(cfg, pass);
-    if (g_nr.regionActive && pass == 0)
+    if (g_nr.regionActive && pass < DlssNrRegionLook::kMaxPasses && g_nr.regionPlan.passTexture[pass] >= 0)
     {
         tuning.structure = DlssNrRegionLook::kCap;
         tuning.tone = DlssNrRegionLook::kCap;
@@ -2749,13 +2756,14 @@ void ParkLoadedView()
         ParkNrFeature(g_nr.passFeature[i]);
 
     for (ID3D12Resource** r :
-         { &g_nr.output,        &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
-           &g_nr.colorCopy,     &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
-           &g_nr.activeColor,   &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
-           &g_nr.heldColor,     &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
-           &g_nr.hdrCopySpare,  &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
-           &g_nr.skinMask[1],   &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
-           &g_nr.regionTexture, &g_nr.regionDummy })
+         { &g_nr.output,           &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
+           &g_nr.colorCopy,        &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
+           &g_nr.activeColor,      &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
+           &g_nr.heldColor,        &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
+           &g_nr.hdrCopySpare,     &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
+           &g_nr.skinMask[1],      &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
+           &g_nr.regionTexture[0], &g_nr.regionTexture[1], &g_nr.regionTexture[2], &g_nr.regionTexture[3],
+           &g_nr.regionDummy })
         ParkNrResource(*r);
 
     // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
@@ -4309,12 +4317,39 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (!spatial)
         EdgeCompression::Release();
 
-    // The per-region look is decided here, before the model is built: while it is on the model is created at the cap
-    // (TunedPass) and a changed answer rebuilds it once. The game never supplies a control mask on this path: the
-    // model is OptiScaler's own feature with its own call, and the game's own Neural Rendering (when it has one) is a
-    // separate feature this code does not touch, so gameMask is false here; the rule stays in Decide for the day a
-    // call carries one.
+    // The per-region look is decided here, before the model is built: while it is on, the passes that follow the
+    // regions are created at the cap (TunedPass) and a changed answer rebuilds them once. Which passes follow is the
+    // pass rule (DlssNrRegionLook::PassFollows) resolved against the REQUESTED pass count, not the running one: passes
+    // come up one build at a time, and resolving against the running count would rebuild the models again and again.
+    // The game never supplies a control mask on this path: the model is OptiScaler's own feature with its own call, and
+    // the game's own Neural Rendering (when it has one) is a separate feature this code does not touch, so gameMask is
+    // false here; the rule stays in Decide for the day a call carries one.
+    DlssNrRegionLook::Why regionWhy = DlssNrRegionLook::Why::Off;
     {
+        const uint32_t regionPassSetting = DlssNrRegionLook::ClampPass(cfg.DlssNrRegionLookPass.value_or_default());
+        DlssNrRegionLook::LocalValues regionLocal[DlssNrRegionLook::kMaxPasses];
+        for (unsigned int i = 0; i < requestedPasses && i < DlssNrRegionLook::kMaxPasses; ++i)
+        {
+            const auto passTuning = PassTuning(cfg, i);
+            regionLocal[i] = { passTuning.tone, passTuning.structure };
+        }
+        g_nr.regionPlan = DlssNrRegionLook::MakePlan(
+            regionPassSetting, requestedPasses, regionLocal,
+            { DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionToneSkin.value_or_default()),
+              DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionStructureSkin.value_or_default()),
+              DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionToneRest.value_or_default()),
+              DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionStructureRest.value_or_default()),
+              DlssNrRegionLook::ClampMaxGap(cfg.DlssNrRegionLookMaxGap.value_or_default()) });
+        // The chosen pass and whether it is built, for the menu: nothing is rebuilt because of it
+        const unsigned chosen = DlssNrRegionLook::ResolvedPass(regionPassSetting, requestedPasses);
+        DlssNrRegionLook::gStatusChosenPass = chosen;
+        DlssNrRegionLook::gStatusPasses = requestedPasses;
+        DlssNrRegionLook::gStatusPassState =
+            (uint32_t) (chosen < 2                                ? DlssNrRegionLook::PassState::Ready
+                        : g_nr.passFeature[chosen - 1] != nullptr ? DlssNrRegionLook::PassState::Ready
+                        : g_nr.passCreateFailed[chosen - 1]       ? DlssNrRegionLook::PassState::BuildFailed
+                                                                  : DlssNrRegionLook::PassState::NotBuiltYet);
+
         DlssNrRegionLook::Facts regionFacts;
         regionFacts.mode = DlssNrRegionLook::ClampMode(cfg.DlssNrRegionLookMode.value_or_default());
         regionFacts.d3d12 = State::Instance().api != Vulkan;
@@ -4322,16 +4357,28 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         regionFacts.forwarderExport = g_nr.setControlMask != nullptr;
         regionFacts.proxyBackend = proxyBackend;
         regionFacts.port = g_nr.isPort;
-        regionFacts.requestedPasses = requestedPasses;
+        regionFacts.tooManyLooks = g_nr.regionPlan.tooMany;
         regionFacts.gameMask = false;
         regionFacts.passFailed = g_nr.regionFailed;
-        const DlssNrRegionLook::Why regionWhy = DlssNrRegionLook::Decide(regionFacts);
+        regionWhy = DlssNrRegionLook::Decide(regionFacts);
         g_nr.regionActive = regionWhy == DlssNrRegionLook::Why::None;
-        RegionLookNoteWhy(regionWhy);
     }
 
     const unsigned int modelWidth = spatial ? EdgeCompression::Layout().modelW : workWidth;
     const unsigned int modelHeight = spatial ? EdgeCompression::Layout().modelH : workHeight;
+
+    // The look's textures and pipeline, made now, before any model is built at the cap. When they cannot be made the
+    // look is off from here on (the latch), so no model is built for it. Nothing is made while the look is off.
+    if (g_nr.regionActive &&
+        !RegionLookEnsureResources(this, device, modelWidth, modelHeight, g_nr.regionPlan.textureCount))
+    {
+        g_nr.regionFailed = true;
+        g_nr.regionActive = false;
+        regionWhy = DlssNrRegionLook::Why::PassFailed;
+    }
+    if (!g_nr.regionActive)
+        RegionLookRelease();
+    RegionLookNoteWhy(regionWhy);
     const DXGI_FORMAT modelFormat = spatial ? EdgeCompression::kFormat : colourFormat;
 
     // The Replace curves take the model's answer as the picture and never read the proxy, so the unpack's loss at the
@@ -6309,11 +6356,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             skinEvalBefore = tapNow.evaluation;
     }
 
-    // The per-region look's control texture, from the held skin mask (one frame behind, DlssNr_RegionLook.h)
-    ID3D12Resource* regionTexture = nullptr;
+    // The per-region look's control textures, from the held skin mask (one frame behind, DlssNr_RegionLook.h), all
+    // written here, before the first evaluate. If they cannot be written the model is not run this frame: its passes
+    // that follow the regions are built at the cap and must not run without their texture. (Failing the frame is the
+    // smallest way out that leaves every resource state as the next call expects: no model work was recorded. The look
+    // is then off from the next call, which rebuilds the models with their ordinary values.)
+    bool regionReady = false;
     if (g_nr.regionActive && !reused && !cached)
     {
-        const auto base = PassTuning(cfg, 0);
         RegionFrame region;
         region.pass = this;
         region.cmd = cmdList;
@@ -6322,15 +6372,15 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         region.width = modelWidth;
         region.height = modelHeight;
         region.packed = spatial ? &EdgeCompression::Layout() : nullptr;
-        region.ratios = DlssNrRegionLook::MakeRatios(
-            base.tone, base.structure, cfg.DlssNrRegionToneSkin.value_or_default(),
-            cfg.DlssNrRegionStructureSkin.value_or_default(), cfg.DlssNrRegionToneRest.value_or_default(),
-            cfg.DlssNrRegionStructureRest.value_or_default(), cfg.DlssNrRegionLookMaxGap.value_or_default());
-        regionTexture = RegionLookPrepare(region);
-        if (regionTexture == nullptr)
+        region.plan = &g_nr.regionPlan;
+        regionReady = RegionLookPrepare(region);
+        if (!regionReady)
         {
             g_nr.regionFailed = true;
-            LOG_WARN("DLSS-NR per-region look: the control texture could not be made; off from the next call");
+            LOG_WARN(
+                "DLSS-NR per-region look: a control texture could not be written; the model does not run this frame, "
+                "the look is off from the next call");
+            result = NVSDK_NGX_Result_Fail;
         }
     }
 
@@ -6344,6 +6394,18 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         void* const passFeature = pass == 0 ? g_nr.feature : g_nr.passFeature[pass];
         const bool passReset = g_nr.reset || (pass > 0 && g_nr.passNeedsReset[pass]);
         const auto tuning = TunedPass(cfg, pass);
+
+        // A pass built at the cap must never be evaluated without its texture. The textures were all written above, and
+        // a frame where that failed never gets here, so this cannot happen; if it ever did, the model must not run.
+        if (g_nr.regionActive && pass < DlssNrRegionLook::kMaxPasses && g_nr.regionPlan.passTexture[pass] >= 0 &&
+            (!regionReady || g_nr.regionTexture[g_nr.regionPlan.passTexture[pass]] == nullptr))
+        {
+            LOG_ERROR("DLSS-NR per-region look: pass {} is built at the cap but has no texture; the model does not run",
+                      pass + 1);
+            g_nr.regionFailed = true;
+            result = NVSDK_NGX_Result_Fail;
+            break;
+        }
 
         MakeModelWritable(passOutput);
         // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how
@@ -6365,10 +6427,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                                     vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
                                     (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull), cmdList,
                                     cfg.DlssNrKernelProfile.value_or_default(), copySets, (int) pass);
-        // The control texture goes to the first pass only, and is taken back as soon as the look is off
+        // A pass that follows the regions gets its texture, every other pass null (its ordinary tuning); everything is
+        // taken back as soon as the look is off. A pass built at the cap never runs without its texture.
+        const int regionIndex = g_nr.regionActive && regionReady && pass < DlssNrRegionLook::kMaxPasses
+                                    ? g_nr.regionPlan.passTexture[pass]
+                                    : -1;
         if (g_nr.setControlMask != nullptr)
         {
-            ID3D12Resource* const handOver = pass == 0 ? regionTexture : nullptr;
+            ID3D12Resource* const handOver = regionIndex >= 0 ? g_nr.regionTexture[regionIndex] : nullptr;
             if (handOver != nullptr || g_nr.regionHandedOver)
             {
                 g_nr.setControlMask(g_nr.capabilityParams, handOver);
@@ -8646,7 +8712,8 @@ void Shutdown()
     }
 
     for (ID3D12Resource** r : { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens, &g_nr.skinScores[0],
-                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy })
+                                &g_nr.skinScores[1], &g_nr.regionTexture[0], &g_nr.regionTexture[1],
+                                &g_nr.regionTexture[2], &g_nr.regionTexture[3], &g_nr.regionDummy })
         if (*r != nullptr)
         {
             (*r)->Release();

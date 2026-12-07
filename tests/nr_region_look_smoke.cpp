@@ -1,6 +1,8 @@
 // Host test for the per-region look's rules (shaders/dlssnr/DlssNr_RegionLook.h): the key clamps, the ratio maths (the
 // texture carries value / cap, the model multiplies it back), the per-pixel lerp and its 8-bit storage, and the
-// decision (the game's own control mask wins over everything, every other reason is named). No GPU.
+// decision (the game's own control mask wins over everything, every other reason is named), and the pass rule (which of
+// several model passes follow the regions, resolved against the requested count) with the texture plan (passes with equal
+// values share a texture, at most four different, more is refused). No GPU.
 //
 // Build: cl /nologo /std:c++20 /EHsc /W4 /I. /IOptiScaler tests\nr_region_look_smoke.cpp
 #include <cmath>
@@ -173,8 +175,8 @@ int main()
         f.port = true;
         expect(Decide(f) == Why::Port, "the port is off");
         f = Good();
-        f.requestedPasses = 2;
-        expect(Decide(f) == Why::MorePasses, "more than one pass is off");
+        f.tooManyLooks = true;
+        expect(Decide(f) == Why::TooManyLooks, "more than four different looks is off");
         f = Good();
         f.passFailed = true;
         expect(Decide(f) == Why::PassFailed, "a failed pass latches it off");
@@ -186,10 +188,116 @@ int main()
         expect(Decide(f) == Why::GameMask, "the game's mask is never replaced");
         f.d3d12 = false;
         f.tapEnabled = false;
-        f.requestedPasses = 3;
+        f.tooManyLooks = true;
         expect(Decide(f) == Why::GameMask, "the game's mask wins over every other reason");
         f.mode = kModeOff;
         expect(Decide(f) == Why::Off, "key off says only off");
+    }
+
+    // The pass setting: 0 every pass, 1..30 that pass, above the requested count the last one; out of range reads as last
+    expect(kPassDefault == 1 && kPassLast == 30 && kPassEvery == 0 && kMaxPasses == 30, "pass setting constants");
+    expect(ClampPass(0) == 0 && ClampPass(1) == 1 && ClampPass(30) == 30 && ClampPass(31) == 30 &&
+               ClampPass(0xFFFFFFFFu) == 30,
+           "pass setting clamps to 0..30");
+    expect(ResolvedPass(0, 3) == 0 && ResolvedPass(1, 3) == 1 && ResolvedPass(2, 3) == 2 && ResolvedPass(3, 3) == 3,
+           "resolved pass: every pass and numbered passes");
+    expect(ResolvedPass(5, 3) == 3 && ResolvedPass(30, 3) == 3 && ResolvedPass(30, 30) == 30 && ResolvedPass(99, 2) == 2,
+           "resolved pass: a number above the requested count is the last pass");
+    expect(ResolvedPass(1, 0) == 1 && ResolvedPass(30, 0) == 1 && ResolvedPass(30, 99) == 30,
+           "resolved pass: the requested count is clamped to 1..30 too");
+    {
+        const auto follows = [](uint32_t setting, unsigned requested)
+        {
+            std::string s;
+            for (unsigned p = 0; p < 6; ++p)
+                s += PassFollows(p, setting, requested) ? '1' : '0';
+            return s;
+        };
+        expect(follows(1, 1) == "100000" && follows(0, 1) == "100000" && follows(30, 1) == "100000",
+               "one pass: it follows whatever the setting says (as in 0.1.41)");
+        expect(follows(1, 3) == "100000", "default (pass 1) of three passes: the first only");
+        expect(follows(2, 3) == "010000" && follows(3, 3) == "001000", "a numbered pass");
+        expect(follows(0, 3) == "111000", "every pass: all that run");
+        expect(follows(30, 3) == "001000" && follows(30, 2) == "010000", "last pass follows the requested count");
+        expect(follows(5, 3) == "001000", "a number above the count is the last pass");
+        expect(follows(30, 30) == "000000" && PassFollows(29, 30, 30) && !PassFollows(30, 30, 30),
+               "pass numbers stop at the requested count");
+        // the running pass count never enters: the same answer for a pass whether it is built or not
+        expect(PassFollows(2, 30, 3) && !PassFollows(1, 30, 3), "last of three is pass 3 however many run");
+    }
+
+    // The texture plan
+    {
+        const auto local = [](float tone0, float tone1, float tone2, float structure)
+        {
+            static LocalValues v[kMaxPasses];
+            for (unsigned i = 0; i < kMaxPasses; ++i)
+                v[i] = { i == 0 ? tone0 : i == 1 ? tone1 : tone2, structure };
+            return v;
+        };
+        // 1 pass: the plan is the one texture MakeRatios gives (what 0.1.41 made)
+        {
+            const Multipliers m { 0.5f, 0.25f, 1.0f, 1.0f, 1.0f };
+            const Plan p = MakePlan(kPassDefault, 1, local(1.4f, 0.0f, 0.0f, 1.0f), m);
+            const Ratios r = MakeRatios(1.4f, 1.0f, 0.5f, 0.25f, 1.0f, 1.0f, 1.0f);
+            expect(p.textureCount == 1 && !p.tooMany && p.passTexture[0] == 0 && p.passTexture[1] == -1,
+                   "plan: one pass, one texture");
+            expect(p.textures[0].toneSkin == r.toneSkin && p.textures[0].toneRest == r.toneRest &&
+                       p.textures[0].structureSkin == r.structureSkin && p.textures[0].structureRest == r.structureRest &&
+                       p.textures[0].limited == r.limited,
+                   "plan: the texture is MakeRatios of the pass's own values");
+        }
+        // 3 default passes, every pass: pass 1 has the Local tone, passes 2 and 3 tone 0: two textures, 2 and 3 share
+        {
+            const Plan p = MakePlan(kPassEvery, 3, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 2 && !p.tooMany, "plan: 3 default passes need 2 textures");
+            expect(p.passTexture[0] == 0 && p.passTexture[1] == 1 && p.passTexture[2] == 1 && p.passTexture[3] == -1,
+                   "plan: passes 2 and 3 share the second texture");
+            expect(p.Followers() == 3, "plan: three followers");
+            expect(PassesText(p, 0) == "pass 1" && PassesText(p, 1) == "passes 2-3", "plan: log text of the passes");
+        }
+        // 30 default passes: still 2
+        {
+            const Plan p = MakePlan(kPassEvery, 30, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 2 && !p.tooMany && p.Followers() == 30, "plan: 30 default passes need 2 textures");
+            expect(PassesText(p, 1) == "passes 2-30", "plan: log text 2-30");
+        }
+        // the chosen pass alone, and the last one
+        {
+            const Plan p = MakePlan(2, 3, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 1 && p.passTexture[0] == -1 && p.passTexture[1] == 0 && p.passTexture[2] == -1,
+                   "plan: only the chosen pass follows");
+            // pass 2 has Local tone 0: its tone ratio is 0 whatever the multipliers say
+            expect(p.textures[0].toneSkin == 0.0f && p.textures[0].toneRest == 0.0f, "plan: a pass's own Local tone 0 stays 0");
+            const Plan last = MakePlan(kPassLast, 3, local(1.0f, 0.5f, 0.75f, 1.0f), Multipliers { 2.0f, 1.0f, 1.0f, 1.0f, 3.0f });
+            expect(last.textureCount == 1 && last.passTexture[2] == 0 && last.Followers() == 1, "plan: last pass");
+            expect(near(last.textures[0].toneSkinValue, 1.5f) && near(last.textures[0].toneRestValue, 0.75f),
+                   "plan: the last pass uses its own Local tone times the multipliers");
+        }
+        // equal values share one texture whatever the pass; five different looks are refused, four are not
+        {
+            const auto four = [](unsigned passes)
+            {
+                static LocalValues v[kMaxPasses];
+                for (unsigned i = 0; i < kMaxPasses; ++i)
+                    v[i] = { 0.3f * (float) i, 1.0f }; // every pass its own tone
+                return MakePlan(kPassEvery, passes, v, Multipliers {});
+            };
+            expect(!four(4).tooMany && four(4).textureCount == 4 && four(4).passTexture[3] == 3, "plan: four different looks are kept");
+            const Plan five = four(5);
+            expect(five.tooMany, "plan: five different looks are refused");
+            expect(MakePlan(kPassEvery, 30, local(1.0f, 0.4f, 0.8f, 1.0f), Multipliers {}).textureCount == 3,
+                   "plan: 30 passes with three different values need three textures");
+            // two values that store the same 8-bit channel are one texture
+            LocalValues v[2] = { { 1.0f, 1.0f }, { 1.0f + 0.001f, 1.0f } };
+            expect(MakePlan(kPassEvery, 2, v, Multipliers {}).textureCount == 1, "plan: values equal in 8 bits share");
+        }
+        // a null list or a bad count never walks off the arrays
+        {
+            expect(MakePlan(kPassEvery, 3, nullptr, Multipliers {}).textureCount == 0, "plan: no values, no textures");
+            const Plan p = MakePlan(kPassEvery, 500, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 2 && p.Followers() == 30, "plan: a count above 30 reads as 30");
+        }
     }
 
     // Every reason has words; the constants block is the size the root signature's constant buffer expects
