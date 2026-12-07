@@ -157,7 +157,14 @@ int main()
                    Why::WrongGrid, Why::PassFailed })
         expect(WhyText(w) != nullptr && WhyText(w)[0] != 0, "every reason has words");
     expect(std::string(WhyText(Why::UnsupportedApi)).find("Direct3D 12") != std::string::npos, "api text says Direct3D 12");
-    expect(std::string(WhyText(Why::TapOff)).find("ModelSkinMask") != std::string::npos, "off text names the key");
+    // the menu's box, by its label (no ini key); with the box already on the text says restart and does not say to turn it on
+    expect(std::string(WhyText(Why::TapOff)).find("Read skin from the model") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("turn on") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("ModelSkinMask") == std::string::npos,
+           "off text names the box");
+    expect(std::string(WhyText(Why::TapOff, true)).find("restart") != std::string::npos &&
+               std::string(WhyText(Why::TapOff, true)).find("turn on") == std::string::npos,
+           "off text with the box on says restart only");
 
     std::printf(fails ? "nr_skin_mask_smoke: %d FAILED\n" : "nr_skin_mask_smoke: all passed\n", fails);
     return fails ? 1 : 0;

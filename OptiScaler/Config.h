@@ -436,8 +436,8 @@ class Config
     CustomOptional<bool> DlssNrShowSkinMask { false };
     // Where the skin controls' mask comes from: 0 auto (the model's mask when the model tap has a fresh one, else the
     // colour test), 1 colour test, 2 the model's mask (colour test when there is none). Out of range reads as auto.
-    // The model's mask needs [DlssNr] ModelSkinMask=true (restart) and Direct3D 12. See
-    // shaders/dlssnr/DlssNr_SkinMask.h.
+    // The model's mask needs [DlssNr] ModelSkinMask=true (menu: "Read skin from the model"; restart) and Direct3D 12.
+    // See shaders/dlssnr/DlssNr_SkinMask.h.
     CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
     // How steady the model's skin mask is held on a still picture: 0 = off (the raw scores, exactly as before), 1 = the
     // steadiest. A running average of each token's score before the ramp; a moving or changing token takes the raw
@@ -624,7 +624,8 @@ class Config
 
     // Direct3D 12, and Direct3D 11 games whose Neural Rendering runs on the paired Direct3D 12 device (DLSS on 12, not
     // run there yet): read a skin score per token from inside NVIDIA's Neural Rendering model while it runs
-    // (dlssnr/ModelTap.h). Read once at start. Nothing uses the scores yet; off by default.
+    // (dlssnr/ModelTap.h). Read once at start; the menu's checkbox "Read skin from the model" sets it and a restart
+    // applies it. Off by default.
     CustomOptional<bool> DlssNrModelSkinMask { false };
     // The model tap's reader tries any model whose launches pass its structural checks (default), tagged "unverified
     // model" when it is not on the table of tested ones or has other weights; false reads only tested models with the

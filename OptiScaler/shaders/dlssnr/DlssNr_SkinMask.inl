@@ -46,7 +46,8 @@ void SkinMaskLogWhy(DlssNrSkinMask::Why why, unsigned int source)
     const bool quiet = source == DlssNrSkinMask::kAuto && why == DlssNrSkinMask::Why::TapOff && before < 0;
     lastWhy.store((int) why, std::memory_order_relaxed);
     if (!quiet)
-        LOG_INFO("DLSS-NR skin mask source: {}", DlssNrSkinMask::WhyText(why));
+        LOG_INFO("DLSS-NR skin mask source: {}",
+                 DlssNrSkinMask::WhyText(why, Config::Instance()->DlssNrModelSkinMask.value_or_default()));
 }
 
 // A route that does not run the mask pass says so: the status and the log name the colour test instead of keeping the

@@ -40,7 +40,8 @@ void RegionLookNoteWhy(DlssNrRegionLook::Why why)
     // Off with nothing asked for is the normal case and says nothing
     if (why == DlssNrRegionLook::Why::Off && before < 0)
         return;
-    LOG_INFO("DLSS-NR per-region look: {}", DlssNrRegionLook::WhyText(why));
+    LOG_INFO("DLSS-NR per-region look: {}",
+             DlssNrRegionLook::WhyText(why, Config::Instance()->DlssNrModelSkinMask.value_or_default()));
 }
 
 // The textures (one per different look; made again when the model's picture changes size, the ones no longer needed are

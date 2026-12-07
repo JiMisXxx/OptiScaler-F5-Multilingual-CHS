@@ -142,7 +142,7 @@ enum class Why : uint32_t
 {
     None = 0,       // the model's mask is in use
     ChosenColour,   // SkinMaskSource = colour
-    TapOff,         // ModelSkinMask is off (needs the ini key and a restart)
+    TapOff,         // ModelSkinMask is off (the "Read skin from the model" box, a restart)
     NoReading,      // the reader is on but has no reading for this model (warming up, another model, not tested)
     UnsupportedApi, // not Direct3D 12 (Vulkan, the Vulkan bridge, dxvk)
     RouteSkipped,   // this route never calls the mask pass (a cached frame of the edit cache)
@@ -198,7 +198,8 @@ inline Decision Decide(const Facts& f)
     return d;
 }
 
-inline const char* WhyText(Why why)
+// tapBoxOn: the menu's "Read skin from the model" box is already on, so the player only has to restart
+inline const char* WhyText(Why why, bool tapBoxOn = false)
 {
     switch (why)
     {
@@ -207,7 +208,9 @@ inline const char* WhyText(Why why)
     case Why::ChosenColour:
         return "colour (chosen)";
     case Why::TapOff:
-        return "colour (the model mask is off: set ModelSkinMask=true in OptiScaler.ini and restart)";
+        return tapBoxOn ? "colour (restart the game: \"Read skin from the model\" is on now but was off at start)"
+                        : "colour (the model mask is off: turn on \"Read skin from the model\" in the Skin mask card, "
+                          "save and restart)";
     case Why::NoReading:
         return "colour (the model reader is on but has no reading for this model yet: the reader line below says why)";
     case Why::UnsupportedApi:

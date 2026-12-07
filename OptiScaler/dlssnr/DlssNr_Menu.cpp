@@ -4954,7 +4954,8 @@ static void RenderInputPage(Config* config, float menuResScale, const NrCommon& 
             changed |= ImGui::Checkbox("Faces only (skin mask)##inputstyle", &styles.facesOnly);
             HelpMarker("Apply the input styles only on skin, by the same mask as the skin controls (Colour: skin and "
                        "environment, mask source). By colour, warm materials can match too and coloured light can hide "
-                       "skin; the model's mask (Direct3D 12, ModelSkinMask) follows faces, arms and hands. The model's "
+                       "skin; the model's mask (Direct3D 12, needs \"Read skin from the model\" in the Skin mask card) "
+                       "follows faces, arms and hands. The model's "
                        "mask here is the one made one frame earlier (it is made whenever Faces only is on, with or "
                        "without the "
                        "skin controls); with Compress screen edges on, the styles use the colour test.");
@@ -5544,6 +5545,25 @@ static void RenderPassesPage(Config* config, float menuResScale)
     const bool vulkanApi = State::Instance().api == API::Vulkan; // the Vulkan paths never run the model's mask
     if (NrCard card("Skin mask", menuResScale, false); card.IsOpen())
     {
+        // The reader's setting is latched when it is first read (ModelTap::Enabled), so latch it here, before the
+        // checkbox below can change the config in this frame. StartedOn is what the game started with.
+        const bool tapStarted = ModelTap::StartedOn();
+        ImGui::BeginDisabled(vulkanApi);
+        bool readSkin = config->DlssNrModelSkinMask.value_or_default();
+        if (ImGui::Checkbox("Read skin from the model", &readSkin))
+            config->DlssNrModelSkinMask = readSkin;
+        HelpMarker(
+            "Reads skin from inside NVIDIA's Neural Rendering model instead of guessing from colour. The model's "
+            "skin mask, Tone and structure per region and Skin softening all need it.\n"
+            "Direct3D 12 only. Needs a restart: save the settings and restart the game. While on it runs every "
+            "frame, even with Mask source on Colour test and the skin features off.");
+        ImGui::EndDisabled();
+        if (vulkanApi)
+            ImGui::TextColored(kWarnAmber, "Direct3D 12 only: not available on this API");
+        else if (readSkin != tapStarted)
+            ImGui::TextColored(kWarnAmber, readSkin ? "Save the settings and restart the game to turn this on."
+                                                    : "Save the settings and restart the game to turn this off.");
+
         static const char* sourceNames[] = { "Auto", "Colour test", "Model's skin mask" };
         int source = (int) DlssNrSkinMask::ClampSource(config->DlssNrSkinMaskSource.value_or_default());
         if (ImGui::Combo("Mask source", &source, sourceNames, IM_ARRAYSIZE(sourceNames)))
@@ -5551,7 +5571,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         HelpMarker("Where the skin / non-skin split comes from, for these controls and the input styles' Faces only. "
                    "Colour test: a guess from the colour (warm floors and walls match, dark skin can miss). Model's "
                    "skin mask: read from inside NVIDIA's Neural Rendering model, follows faces, arms and hands. It "
-                   "is Direct3D 12 only and needs ModelSkinMask=true in OptiScaler.ini (a restart); without it the "
+                   "is Direct3D 12 only and needs \"Read skin from the model\" above, on at game start; without it the "
                    "colour test is used, said below. Auto: the model's mask when it is running, else the colour test.");
 
         // Which one is really in use, so a choice never silently differs from what runs
@@ -5562,11 +5582,14 @@ static void RenderPassesPage(Config* config, float menuResScale)
         // else as the plain "Mask in use" line
         if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
-                               vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
+                               vulkanApi
+                                   ? "Direct3D 12 only"
+                                   : DlssNrSkinMask::WhyText(why, config->DlssNrModelSkinMask.value_or_default()));
         else if (vulkanApi)
             ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
         else if (seen)
-            ImGui::TextDisabled("Mask in use: %s", DlssNrSkinMask::WhyText(why));
+            ImGui::TextDisabled("Mask in use: %s",
+                                DlssNrSkinMask::WhyText(why, config->DlssNrModelSkinMask.value_or_default()));
         else
             ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
         ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
@@ -5604,7 +5627,11 @@ static void RenderPassesPage(Config* config, float menuResScale)
         if (vulkanApi)
             ImGui::TextColored(kWarnAmber, "Direct3D 12 only: not available on this API");
         else if (!tapOn)
-            ImGui::TextColored(kWarnAmber, "Needs ModelSkinMask=true in OptiScaler.ini (a restart).");
+            ImGui::TextColored(
+                kWarnAmber,
+                config->DlssNrModelSkinMask.value_or_default()
+                    ? "Restart the game: \"Read skin from the model\" is on now but was off at start."
+                    : "Needs \"Read skin from the model\" in the Skin mask card: turn it on, save and restart.");
 
         ImGui::BeginDisabled(unavailable);
         bool on =
@@ -5744,7 +5771,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
                                 DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
         else if (on && !unavailable)
             ImGui::TextDisabled("%s: waiting for the look to run", modelGets);
-        ImGui::TextDisabled("Per-region look: %s", DlssNrRegionLook::WhyText(regionWhy));
+        ImGui::TextDisabled("Per-region look: %s",
+                            DlssNrRegionLook::WhyText(regionWhy, config->DlssNrModelSkinMask.value_or_default()));
     }
 
     if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
@@ -5821,8 +5849,11 @@ static void RenderPassesPage(Config* config, float menuResScale)
                 if (vulkanApi)
                     ImGui::TextColored(kWarnAmber, "Skin softening: Direct3D 12 only, not available on this API");
                 else if (!tapOn)
-                    ImGui::TextColored(kWarnAmber,
-                                       "Skin softening needs ModelSkinMask=true in OptiScaler.ini (a restart).");
+                    ImGui::TextColored(kWarnAmber, config->DlssNrModelSkinMask.value_or_default()
+                                                       ? "Skin softening: restart the game, \"Read skin from the "
+                                                         "model\" is on now but was off at start."
+                                                       : "Skin softening needs \"Read skin from the model\" in the "
+                                                         "Skin mask card: turn it on, save and restart.");
                 else if (scatter)
                 {
                     const auto why = (DlssNrSkinScatter::Why) DlssNrSkinScatter::gStatusWhy.load();
@@ -5833,7 +5864,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
                     else if (why == DlssNrSkinScatter::Why::NoModelMask)
                         ImGui::TextColored(
                             kWarnAmber, "Skin softening: %s (the mask now: %s)", DlssNrSkinScatter::WhyText(why),
-                            DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load()));
+                            DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load(),
+                                                    config->DlssNrModelSkinMask.value_or_default()));
                     else if (why != DlssNrSkinScatter::Why::On)
                         ImGui::TextColored(kWarnAmber, "Skin softening: %s", DlssNrSkinScatter::WhyText(why));
                     else

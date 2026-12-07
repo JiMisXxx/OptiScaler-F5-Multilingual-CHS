@@ -298,7 +298,7 @@ enum class Why : uint32_t
     None = 0,       // running
     Off,            // RegionLookMode is 0
     UnsupportedApi, // not Direct3D 12 (Vulkan, the Vulkan bridge, dxvk): backlog row
-    TapOff,         // ModelSkinMask is off (needs the ini key and a restart): there would be no mask
+    TapOff,         // ModelSkinMask is off (the "Read skin from the model" box, a restart): there would be no mask
     NoExport,       // the forwarder (nvngx.dll_dlssnr.dll) is too old to take a control mask
     ProxyBackend,   // the driver's own NGX path (UseProxy) is not wired
     Port,           // the vendor-neutral port has no control mask
@@ -355,7 +355,8 @@ inline std::atomic<uint32_t> gStatusChosenPass { 1 };
 inline std::atomic<uint32_t> gStatusPasses { 1 };
 inline std::atomic<uint32_t> gStatusPassState { (uint32_t) PassState::Ready };
 
-inline const char* WhyText(Why why)
+// tapBoxOn: the menu's "Read skin from the model" box is already on, so the player only has to restart
+inline const char* WhyText(Why why, bool tapBoxOn = false)
 {
     switch (why)
     {
@@ -366,7 +367,8 @@ inline const char* WhyText(Why why)
     case Why::UnsupportedApi:
         return "off (Direct3D 12 only)";
     case Why::TapOff:
-        return "off (needs ModelSkinMask=true in OptiScaler.ini and a restart)";
+        return tapBoxOn ? "off (restart the game: \"Read skin from the model\" is on now but was off at start)"
+                        : "off (turn on \"Read skin from the model\" in the Skin mask card, save and restart)";
     case Why::NoExport:
         return "off (nvngx.dll_dlssnr.dll is too old: copy the one from the same release)";
     case Why::ProxyBackend:

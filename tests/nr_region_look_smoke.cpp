@@ -304,6 +304,14 @@ int main()
     for (uint32_t i = 0; i <= (uint32_t) Why::PassFailed; ++i)
         expect(WhyText((Why) i) != nullptr && WhyText((Why) i)[0] != 0, "reason " + std::to_string(i) + " has text");
     expect(sizeof(Constants) == 256, "constants are 256 bytes");
+    // the reader's box in the menu, by its label (no ini key); with the box already on the text says restart only
+    expect(std::string(WhyText(Why::TapOff)).find("Read skin from the model") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("turn on") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("ModelSkinMask") == std::string::npos,
+           "tap-off text names the box");
+    expect(std::string(WhyText(Why::TapOff, true)).find("restart") != std::string::npos &&
+               std::string(WhyText(Why::TapOff, true)).find("turn on") == std::string::npos,
+           "tap-off text with the box on says restart only");
 
     if (fails == 0)
         std::printf("nr_region_look_smoke: all checks passed\n");
