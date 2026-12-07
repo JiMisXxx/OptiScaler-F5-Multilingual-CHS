@@ -273,12 +273,6 @@ bool RCAS_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* I
 
     LOG_DEBUG("[{0}] Start!", _name);
 
-    ScopedGpuTime_Dx12 scopedGpuTime(GpuTime.get(), InCmdList);
-
-    _counter++;
-    _counter = _counter % RCAS_NUM_OF_HEAPS;
-    FrameDescriptorHeap& currentHeap = _frameHeaps[_counter];
-
     auto sharpnessShader = Config::Instance()->SharpnessShader.value_or_default();
 
     // Depth aware shaders fall back to plain RCAS without depth
@@ -300,6 +294,12 @@ bool RCAS_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* I
 
     if (ShouldSkipNoOpSharpen(sharpnessShader, InConstants, InResource == OutResource))
         return true;
+
+    ScopedGpuTime_Dx12 scopedGpuTime(GpuTime.get(), InCmdList);
+
+    _counter++;
+    _counter = _counter % RCAS_NUM_OF_HEAPS;
+    FrameDescriptorHeap& currentHeap = _frameHeaps[_counter];
 
     ID3D12PipelineState* optiPipeline = nullptr;
     if (sharpnessShader == SharpenShader::OptiSharpen)

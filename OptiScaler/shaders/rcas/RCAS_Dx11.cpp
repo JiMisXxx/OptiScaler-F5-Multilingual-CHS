@@ -382,8 +382,6 @@ bool RCAS_Dx11::Dispatch(ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
 
     LOG_DEBUG("[{0}] Start!", _name);
 
-    ScopedGpuTime_Dx11 scopedGpuTime(GpuTime.get(), InContext);
-
     _device = InDevice;
 
     auto sharpnessShader = Config::Instance()->SharpnessShader.value_or_default();
@@ -407,6 +405,8 @@ bool RCAS_Dx11::Dispatch(ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
 
     if (ShouldSkipNoOpSharpen(sharpnessShader, InConstants, InResource == OutResource))
         return true;
+
+    ScopedGpuTime_Dx11 scopedGpuTime(GpuTime.get(), InContext);
 
     ID3D11ComputeShader* optiShader = nullptr;
     if (sharpnessShader == SharpenShader::OptiSharpen)
