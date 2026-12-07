@@ -5,6 +5,8 @@
 
 #include <imgui/imgui.h>
 
+#include <i18n/OptiI18n.h>
+
 class IFGFeature;
 
 class ScopedIndent
@@ -100,7 +102,7 @@ class ScopedCollapsingHeader
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, MenuStyle::CardHeaderActiveColor());
         }
 
-        _headerOpen = ImGui::CollapsingHeader(label, flags);
+        _headerOpen = ImGui::CollapsingHeader(OptiI18n::Text(label), flags);
 
         if (cardColours)
             ImGui::PopStyleColor(3);
