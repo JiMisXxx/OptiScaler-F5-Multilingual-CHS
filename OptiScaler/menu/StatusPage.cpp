@@ -372,8 +372,8 @@ void RenderFork(Config* config, float menuResScale)
             {
                 const auto setA = config->DlssNrWeightsSetA.value_or_default();
                 const auto setB = config->DlssNrWeightsSetB.value_or_default();
-                const auto kindA = DlssNr::Weights::Outcome(true);
-                const auto kindB = DlssNr::Weights::Outcome(false);
+                const auto kindA = DlssNr::Weights::Outcome(true, setA);
+                const auto kindB = DlssNr::Weights::Outcome(false, setB);
                 Row("  Model",
                     NrModelText(config->DlssNrPreset.value_or_default(), setA, setB,
                                 DlssNr::WeightsOutcome::NotInUse(kindA) ? DlssNr::WeightsOutcome::ShortText(kindA) : "",

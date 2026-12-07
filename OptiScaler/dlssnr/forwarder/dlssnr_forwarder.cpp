@@ -14,8 +14,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
+#include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,7 +55,10 @@ std::map<std::wstring, std::vector<unsigned char>> g_files;
 std::unordered_map<HGLOBAL, const unsigned char*> g_served; // the model's LoadResource handle -> our copy
 unsigned g_reads = 0;
 // What the last read of each model's set got (A, B), for dlssnr_weights_outcome
-DlssNr::WeightsOutcome::Kind g_outcome[2] = {};
+// atomic: the menu asks from its own thread while a read may be unpacking
+std::atomic<int> g_outcome[2] {};
+// Preset B sets already reported as unusable on a DLL without a Preset B model, once per module and folder
+std::set<std::pair<HMODULE, std::wstring>> g_noModelLogged;
 
 using PFN_FindResourceA = HRSRC(WINAPI*)(HMODULE, LPCSTR, LPCSTR);
 using PFN_LockResource = LPVOID(WINAPI*)(HGLOBAL);
@@ -292,28 +297,37 @@ int modelIndex(LPCSTR name) { return strcmp(name, "WEIGHTS_CC_SMALL_FP8") == 0 ?
 
 // No exception may leave this hook: it runs inside the model DLL's own frames. Out of memory while reading or
 // rebuilding a set (or anything else unexpected) means the model's own weights and a log line.
+// A failure on the way: the model's own weights, the outcome and one log line (itself guarded, it may need memory)
+void failedRead(HMODULE module, LPCSTR name, OutcomeKind kind, const char* what)
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_served.erase(LoadResource(module, FindResourceA(module, name, MAKEINTRESOURCEA(10))));
+        if (!IS_INTRESOURCE(name))
+            g_outcome[modelIndex(name)] = (int) kind;
+        log(std::string("weights, read ") + (IS_INTRESOURCE(name) ? "?" : name) + ": stock (" + what + ")");
+    }
+    catch (...)
+    {
+    }
+}
+
 HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
 {
     try
     {
         return hookFindResource(module, name, type);
     }
+    catch (const std::bad_alloc&)
+    {
+        failedRead(module, name, OutcomeKind::OutOfMemory, "not enough memory to read the set");
+    }
     catch (...)
     {
-        try
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            g_served.erase(LoadResource(module, FindResourceA(module, name, type)));
-            if (!IS_INTRESOURCE(name))
-                g_outcome[modelIndex(name)] = OutcomeKind::Unreadable;
-            log(std::string("weights, read ") + (IS_INTRESOURCE(name) ? "?" : name) +
-                ": stock (an error while reading the set, most likely not enough memory)");
-        }
-        catch (...)
-        {
-        }
-        return FindResourceA(module, name, type);
+        failedRead(module, name, OutcomeKind::Unreadable, "an unexpected error while reading the set");
     }
+    return FindResourceA(module, name, type);
 }
 
 HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
@@ -337,9 +351,19 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
             log("read " + std::string(name) + ": stock (not a Model A or Model B weights resource)");
         return resource;
     }
+    // A Preset B set on a DLL that has no Preset B model: the model reads only Model A's weights, so this read is the
+    // one place to say the set is not in use. Once per DLL and folder.
+    if (isA && !g_dirB.empty() && FindResourceA(module, "WEIGHTS_CC_SMALL_FP8", MAKEINTRESOURCEA(10)) == nullptr)
+    {
+        g_outcome[1] = (int) OutcomeKind::NoModel;
+        if (g_noModelLogged.insert({ module, g_dirB }).second)
+            log("Model B weights: stock (this model DLL has no WEIGHTS_CC_SMALL_FP8, so no Preset B model; the set "
+                "in " +
+                narrow(g_dirB) + " is not used)");
+    }
     if (setDir.empty()) // the DLL's own weights: nothing to say, most players never pick a set
         return resource;
-    OutcomeKind& outcome = g_outcome[isA ? 0 : 1];
+    const auto setOutcome = [&](OutcomeKind kind) { g_outcome[isA ? 0 : 1] = (int) kind; };
     g_reads++;
     const std::string head = std::string(isA ? "Model A" : "Model B") + " weights, read " + std::string(name) + " #" +
                              std::to_string(g_reads) + ": ";
@@ -348,7 +372,7 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
     const DWORD size = SizeofResource(module, resource);
     if (stock == nullptr || size == 0)
     {
-        outcome = OutcomeKind::Unreadable;
+        setOutcome(OutcomeKind::Unreadable);
         log(head + "stock (the model's own resource could not be read)");
         return resource;
     }
@@ -372,7 +396,7 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
     if (const auto* data = readFile(binPath, size, bin); data != nullptr)
     {
         g_served[handle] = data->data();
-        outcome = OutcomeKind::Served;
+        setOutcome(OutcomeKind::Served);
         log(head + "served " + narrow(binPath));
         return resource;
     }
@@ -380,7 +404,7 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
     if (const auto* rebuilt = readDiff(diffPath, stock, size, crc->second, diff); rebuilt != nullptr)
     {
         g_served[handle] = rebuilt->data();
-        outcome = OutcomeKind::Served;
+        setOutcome(OutcomeKind::Served);
         std::string line =
             head + "served " + narrow(diffPath) +
             (diff.cached ? " (already rebuilt)"
@@ -394,17 +418,23 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
     // Stock. The difference file's account when there is one, else the full file's.
     if (diff.result == Read::Missing && bin.result == Read::Missing)
     {
-        outcome = OutcomeKind::NoFile;
+        setOutcome(OutcomeKind::NoFile);
         log(head + "stock (no " + narrow(binPath) + " and no " + narrow(diffPath) + ")");
     }
     else if (diff.result != Read::Missing)
     {
-        outcome = diff.kind;
-        log(head + "stock (" + narrow(diffPath) + " " + diff.why + ")");
+        setOutcome(diff.kind);
+        std::string line = head + "stock (" + narrow(diffPath) + " " + diff.why;
+        if (bin.result == Read::WrongSize)
+            line += "; " + narrow(binPath) + " is " + std::to_string(bin.onDisk) + " bytes, the model's is " +
+                    std::to_string(size);
+        else if (bin.result != Read::Missing)
+            line += "; " + narrow(binPath) + " " + bin.why;
+        log(line + ")");
     }
     else
     {
-        outcome = bin.kind;
+        setOutcome(bin.kind);
         if (bin.result == Read::WrongSize)
             log(head + "stock (" + narrow(binPath) + " is " + std::to_string(bin.onDisk) + " bytes, the model's is " +
                 std::to_string(size) + ")");
@@ -1469,9 +1499,9 @@ __declspec(dllexport) void dlssnr_weights_select2(const wchar_t* dirA, const wch
     const auto newA = nrweights::trimDir(dirA);
     const auto newB = nrweights::trimDir(dirB);
     if (newA != nrweights::g_dirA)
-        nrweights::g_outcome[0] = {};
+        nrweights::g_outcome[0] = 0;
     if (newB != nrweights::g_dirB)
-        nrweights::g_outcome[1] = {};
+        nrweights::g_outcome[1] = 0;
     nrweights::g_dirA = newA;
     nrweights::g_dirB = newB;
 }
@@ -1480,8 +1510,8 @@ __declspec(dllexport) void dlssnr_weights_select2(const wchar_t* dirA, const wch
 // nothing read yet with the folder that is chosen now; the menu says in words when a set is not in use.
 __declspec(dllexport) int dlssnr_weights_outcome(int modelB)
 {
-    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
-    return (int) nrweights::g_outcome[modelB != 0 ? 1 : 0];
+    // No lock: a read may be unpacking for a while, and the menu asks from its own thread
+    return nrweights::g_outcome[modelB != 0 ? 1 : 0].load();
 }
 
 // The first version of the selector (older OptiScaler builds): one folder for both models.

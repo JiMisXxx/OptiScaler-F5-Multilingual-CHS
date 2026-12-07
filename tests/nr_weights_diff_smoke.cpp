@@ -224,7 +224,7 @@ int main()
     // the words: every failure has one, in use / not read yet has none, and each status maps to its own kind
     {
         using K = DlssNr::WeightsOutcome::Kind;
-        for (int k = (int) K::NoFile; k <= (int) K::Unreadable; k++)
+        for (int k = (int) K::NoFile; k <= (int) K::NoModel; k++)
         {
             CHECK(DlssNr::WeightsOutcome::NotInUse((K) k));
             CHECK(strncmp(DlssNr::WeightsOutcome::MenuLine((K) k), "Not in use: ", 12) == 0);
@@ -232,6 +232,9 @@ int main()
         }
         CHECK(!DlssNr::WeightsOutcome::NotInUse(K::None) && !DlssNr::WeightsOutcome::NotInUse(K::Served));
         CHECK(*DlssNr::WeightsOutcome::MenuLine(K::Served) == 0);
+        CHECK(strstr(DlssNr::WeightsOutcome::MenuLine(K::NoModel), "no Preset B model") != nullptr);
+        for (int k = (int) K::NoFile; k <= (int) K::NoModel; k++) // one wording for "the DLL's own weights run"
+            CHECK(strstr(DlssNr::WeightsOutcome::MenuLine((K) k), "The DLL's own weights run.") != nullptr);
         CHECK(OutcomeOf(Status::WrongStockCrc) == K::OtherDll && OutcomeOf(Status::WrongFullSize) == K::OtherDll);
         CHECK(OutcomeOf(Status::WrongResultCrc) == K::Damaged && OutcomeOf(Status::UnpackFailed) == K::Damaged);
         CHECK(OutcomeOf(Status::BadMagic) == K::Damaged && OutcomeOf(Status::BadPayloadSize) == K::Damaged);

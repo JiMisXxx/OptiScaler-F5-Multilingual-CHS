@@ -15,7 +15,8 @@ enum class Kind : int
     NewerFormat,  // a difference file from a newer OptiScaler
     CannotUnpack, // this system cannot unpack the file
     OutOfMemory,
-    Unreadable
+    Unreadable,
+    NoModel // the DLL has no Preset B model at all (an older version): it never reads that set
 };
 
 inline bool NotInUse(Kind k) { return k >= Kind::NoFile; }
@@ -26,21 +27,24 @@ inline const char* MenuLine(Kind k)
     switch (k)
     {
     case Kind::NoFile:
-        return "Not in use: the set has no file made for this nvngx_dlssnr.dll. NVIDIA's own weights run.";
+        return "Not in use: the set has no file made for this nvngx_dlssnr.dll. The DLL's own weights run.";
     case Kind::OtherDll:
-        return "Not in use: this nvngx_dlssnr.dll has other weights than the set was made for. NVIDIA's own weights "
+        return "Not in use: this nvngx_dlssnr.dll has other weights than the set was made for. The DLL's own weights "
                "run.";
     case Kind::Damaged:
-        return "Not in use: the file is damaged. NVIDIA's own weights run.";
+        return "Not in use: the file is damaged. The DLL's own weights run.";
     case Kind::NewerFormat:
-        return "Not in use: the file was made for a newer OptiScaler. NVIDIA's own weights run.";
+        return "Not in use: the file was made for a newer OptiScaler. The DLL's own weights run.";
     case Kind::CannotUnpack:
-        return "Not in use: this system cannot unpack the file (Windows 8 or newer is needed). NVIDIA's own weights "
+        return "Not in use: this system cannot unpack the file (Windows 8 or newer is needed). The DLL's own weights "
                "run.";
     case Kind::OutOfMemory:
-        return "Not in use: not enough memory to load the set. NVIDIA's own weights run.";
+        return "Not in use: not enough memory to load the set. The DLL's own weights run.";
     case Kind::Unreadable:
-        return "Not in use: the file could not be read. NVIDIA's own weights run.";
+        return "Not in use: the file could not be read. The DLL's own weights run.";
+    case Kind::NoModel:
+        return "Not in use: this nvngx_dlssnr.dll has no Preset B model (version 310.9.16 is needed). The DLL's own "
+               "weights run.";
     default:
         return "";
     }
@@ -65,6 +69,8 @@ inline const char* ShortText(Kind k)
         return "not enough memory";
     case Kind::Unreadable:
         return "file unreadable";
+    case Kind::NoModel:
+        return "this DLL has no Preset B model";
     default:
         return "";
     }

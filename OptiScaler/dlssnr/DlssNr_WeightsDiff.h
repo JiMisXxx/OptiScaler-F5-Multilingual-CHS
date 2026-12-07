@@ -129,8 +129,8 @@ inline void Wr64(std::vector<unsigned char>& v, uint64_t x)
 }
 } // namespace detail
 
-// What an unpacker says: Damaged is the file's fault, System is not (no decompressor, it refused, or it reported a
-// size we did not ask for), OutOfMemory is neither. osError = the Windows error, 0 when there is none.
+// What an unpacker says: Damaged is the file's fault (including a short result without an error), System is not (no
+// decompressor, or it refused), OutOfMemory is neither. osError = the Windows error, 0 when there is none.
 enum class UnpackResult
 {
     Ok,

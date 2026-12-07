@@ -17,14 +17,35 @@ inline Unpacked UnpackLzms(const unsigned char* packed, size_t size, unsigned ch
     const auto memoryError = [](DWORD e)
     { return e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_OUTOFMEMORY || e == ERROR_COMMITMENT_LIMIT; };
 
-    static HMODULE cabinet = LoadLibraryExW(L"cabinet.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (cabinet == nullptr)
-        return { UnpackResult::System, GetLastError() };
-    const auto create = (PFN_Create) GetProcAddress(cabinet, "CreateDecompressor");
-    const auto decompress = (PFN_Decompress) GetProcAddress(cabinet, "Decompress");
-    const auto close = (PFN_Close) GetProcAddress(cabinet, "CloseDecompressor");
-    if (!create || !decompress || !close)
-        return { UnpackResult::System, GetLastError() };
+    // Loaded once; the first failure is kept, so every later call reports why it could not, not an unrelated error
+    struct Api
+    {
+        PFN_Create create = nullptr;
+        PFN_Decompress decompress = nullptr;
+        PFN_Close close = nullptr;
+        DWORD error = 0;
+    };
+    static const Api api = []
+    {
+        Api a;
+        HMODULE cabinet = LoadLibraryExW(L"cabinet.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (cabinet == nullptr)
+        {
+            a.error = GetLastError();
+            return a;
+        }
+        a.create = (PFN_Create) GetProcAddress(cabinet, "CreateDecompressor");
+        a.decompress = (PFN_Decompress) GetProcAddress(cabinet, "Decompress");
+        a.close = (PFN_Close) GetProcAddress(cabinet, "CloseDecompressor");
+        if (!a.create || !a.decompress || !a.close)
+            a.error = GetLastError();
+        return a;
+    }();
+    if (!api.create || !api.decompress || !api.close)
+        return { UnpackResult::System, api.error != 0 ? api.error : ERROR_PROC_NOT_FOUND };
+    const auto create = api.create;
+    const auto decompress = api.decompress;
+    const auto close = api.close;
     void* handle = nullptr;
     if (!create(5 /*COMPRESS_ALGORITHM_LZMS*/, nullptr, &handle))
     {
@@ -37,7 +58,7 @@ inline Unpacked UnpackLzms(const unsigned char* packed, size_t size, unsigned ch
     close(handle);
     if (!ok)
         return { memoryError(e) ? UnpackResult::OutOfMemory : UnpackResult::Damaged, e };
-    // Success with another size than asked for: not what a damaged file does, so not blamed on the file
-    return { got == outSize ? UnpackResult::Ok : UnpackResult::System, 0 };
+    // Success with fewer bytes than asked for: the file does not hold the weights it says
+    return { got == outSize ? UnpackResult::Ok : UnpackResult::Damaged, 0 };
 }
 } // namespace DlssNr::WeightsDiff
