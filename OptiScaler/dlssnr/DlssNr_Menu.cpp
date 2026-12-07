@@ -5725,15 +5725,15 @@ static void RenderPassesPage(Config* config, float menuResScale)
         if (regionWhy == DlssNrRegionLook::Why::None && !modelMaskNow)
         {
             ImGui::TextColored(kWarnAmber, "no model mask now: everything gets the non-skin values");
-            ImGui::TextDisabled("Model gets: tone %.2f, structure %.2f%s", DlssNrRegionLook::gStatusValues[1].load(),
+            ImGui::TextDisabled(OptiI18n::Text("Model gets: tone %.2f, structure %.2f%s"), DlssNrRegionLook::gStatusValues[1].load(),
                                 DlssNrRegionLook::gStatusValues[3].load(),
-                                DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
+                                DlssNrRegionLook::gStatusLimited.load() ? OptiI18n::Text(" (limited by the gap)") : "");
         }
         else if (regionWhy == DlssNrRegionLook::Why::None)
-            ImGui::TextDisabled("Model gets: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s",
+            ImGui::TextDisabled(OptiI18n::Text("Model gets: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s"),
                                 DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
                                 DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load(),
-                                DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
+                                DlssNrRegionLook::gStatusLimited.load() ? OptiI18n::Text(" (limited by the gap)") : "");
         else if (on && !unavailable)
             ImGui::TextDisabled("Model gets: waiting for the look to run");
         ImGui::TextDisabled(OptiI18n::Text("Per-region look: %s"), DlssNrRegionLook::WhyText(regionWhy));
