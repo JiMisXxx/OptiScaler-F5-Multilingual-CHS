@@ -385,11 +385,18 @@ struct NrState
     int skinScoresCurrent = 0;
     bool skinScoresValid = false;
     // Is the model's map believable (DlssNr_SkinPlausible.h): now and then a copy of the raw scores goes into one of
-    // these readback buffers, and is looked at a few samples later. skinPlausCount: tokens in the copy (0 = none).
+    // these readback buffers, and is looked at a few samples later (a sample's count = tokens in the copy, 0 = none).
+    // The verdict belongs to the model, not to a view: none of this is in SwapView and ParkLoadedView leaves it alone;
+    // it is dropped when the model changes (skinPlausKey) and released in Shutdown.
+    struct SkinPlausSample
+    {
+        uint32_t count = 0, cols = 0, rows = 0, picCols = 0, picRows = 0, stamp = 0;
+    };
     ID3D12Resource* skinPlausBuf[4] = {};
-    uint32_t skinPlausCount[4] = {}, skinPlausStamp[4] = {};
+    SkinPlausSample skinPlausSample[4];
     uint32_t skinPlausFresh = 0, skinPlausSamples = 0;
-    float skinPlausLast = 0.0f;
+    unsigned long long skinPlausKey = 0;
+    ID3D12Device* skinPlausDevice = nullptr; // the device the buffers were made on (never dereferenced)
     DlssNrSkinMask::Plausibility skinPlaus;
 
     // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control texture handed to the model as
@@ -2742,14 +2749,13 @@ void ParkLoadedView()
         ParkNrFeature(g_nr.passFeature[i]);
 
     for (ID3D12Resource** r :
-         { &g_nr.output,          &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
-           &g_nr.colorCopy,       &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
-           &g_nr.activeColor,     &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
-           &g_nr.heldColor,       &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
-           &g_nr.hdrCopySpare,    &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
-           &g_nr.skinMask[1],     &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
-           &g_nr.regionTexture,   &g_nr.regionDummy,      &g_nr.skinPlausBuf[0],  &g_nr.skinPlausBuf[1],
-           &g_nr.skinPlausBuf[2], &g_nr.skinPlausBuf[3] })
+         { &g_nr.output,        &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
+           &g_nr.colorCopy,     &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
+           &g_nr.activeColor,   &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
+           &g_nr.heldColor,     &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
+           &g_nr.hdrCopySpare,  &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
+           &g_nr.skinMask[1],   &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
+           &g_nr.regionTexture, &g_nr.regionDummy })
         ParkNrResource(*r);
 
     // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
@@ -8537,6 +8543,14 @@ void Shutdown()
     CalibrationShutdown();
     EdgeCompression::Shutdown();
 
+    // The plausibility rule's readback buffers (a copy into one may still be in flight) go through the retire list like
+    // the rest, then everything parked is freed; its verdict and pending samples are dropped
+    for (ID3D12Resource*& buf : g_nr.skinPlausBuf)
+        ParkNrResource(buf);
+    SkinPlausibilityReset();
+    g_nr.skinPlausKey = 0;
+    g_nr.skinPlausDevice = nullptr;
+
     g_nrRetired.FreeAll(FreeNrRetiredNow);
 
     if (g_nr.feature != nullptr && g_nr.release != nullptr)
@@ -8632,8 +8646,7 @@ void Shutdown()
     }
 
     for (ID3D12Resource** r : { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens, &g_nr.skinScores[0],
-                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy, &g_nr.skinPlausBuf[0],
-                                &g_nr.skinPlausBuf[1], &g_nr.skinPlausBuf[2], &g_nr.skinPlausBuf[3] })
+                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy })
         if (*r != nullptr)
         {
             (*r)->Release();

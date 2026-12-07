@@ -5558,19 +5558,18 @@ static void RenderPassesPage(Config* config, float menuResScale)
         const auto why = (DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load();
         const bool seen = DlssNrSkinMask::gStatusSeen.load() || vulkanApi;
         const bool inUse = !vulkanApi && seen && why == DlssNrSkinMask::Why::None;
-        if (vulkanApi)
+        // The reason a model mask is not in use is said once: as the warning when the model's mask was asked for,
+        // else as the plain "Mask in use" line
+        if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
+                               vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
+        else if (vulkanApi)
             ImGui::TextDisabled("Mask in use: colour (model mask: Direct3D 12 only)");
         else if (seen)
             ImGui::TextDisabled("Mask in use: %s", DlssNrSkinMask::WhyText(why));
         else
             ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
-        if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
-                               vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
-        if (!vulkanApi && seen && why == DlssNrSkinMask::Why::Implausible)
-            ImGui::TextColored(kWarnAmber, "Model mask reader: mask looks wrong for this model: using the colour test");
-        else
-            ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
+        ImGui::TextDisabled("Model mask reader: %s", ModelTap::Status().c_str());
 
         float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
         if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))
@@ -5659,7 +5658,18 @@ static void RenderPassesPage(Config* config, float menuResScale)
 
         // What the model really gets, after the multipliers and the gap limit (written by the renderer each call)
         const auto regionWhy = (DlssNrRegionLook::Why) DlssNrRegionLook::gStatusWhy.load();
-        if (regionWhy == DlssNrRegionLook::Why::None)
+        // Without the model's mask (the colour test is chosen, or the model's mask fell back) the skin values go
+        // nowhere: everything takes the non-skin ones
+        const bool modelMaskNow = DlssNrSkinMask::gStatusSeen.load() &&
+                                  (DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load() == DlssNrSkinMask::Why::None;
+        if (regionWhy == DlssNrRegionLook::Why::None && !modelMaskNow)
+        {
+            ImGui::TextColored(kWarnAmber, "no model mask now: everything gets the non-skin values");
+            ImGui::TextDisabled("Model gets: tone %.2f, structure %.2f%s", DlssNrRegionLook::gStatusValues[1].load(),
+                                DlssNrRegionLook::gStatusValues[3].load(),
+                                DlssNrRegionLook::gStatusLimited.load() ? " (limited by the gap)" : "");
+        }
+        else if (regionWhy == DlssNrRegionLook::Why::None)
             ImGui::TextDisabled("Model gets: tone skin %.2f / rest %.2f, structure skin %.2f / rest %.2f%s",
                                 DlssNrRegionLook::gStatusValues[0].load(), DlssNrRegionLook::gStatusValues[1].load(),
                                 DlssNrRegionLook::gStatusValues[2].load(), DlssNrRegionLook::gStatusValues[3].load(),

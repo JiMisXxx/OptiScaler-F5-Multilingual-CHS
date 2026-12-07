@@ -148,38 +148,68 @@ bool SkinScoresEnsure(ID3D12Device* device, unsigned int count)
 
 // The plausibility rule's sampling (DlssNr_SkinPlausible.h). Every kSampleEvery-th fresh map the raw scores are copied
 // into a readback buffer of ours; a copy is looked at kSamplesBehind samples later (32 fresh maps, long after the GPU
-// finished it; the copy is of the model's own score buffer, which no fence of ours covers), its share of tokens above
-// the ramp's midpoint goes to the rule. The buffers are made again when the grid changes (the old ones are parked until
-// the GPU is done with them). Any failure here leaves the rule as it was: it never stops the mask.
+// finished it; the copy is of the model's own score buffer, which no fence of ours covers), and its spatial coherence
+// goes to the rule. The verdict belongs to the model that made the map, not to a view: it lives outside the per-view
+// state (SwapView does not carry it), it is dropped when the model, its network, kernel set, storage or grid changes
+// (and in Shutdown), and a verified read (a listed kernel set and the stock weights) is never judged. The buffers are
+// made again when the grid grows (the old ones are parked until the GPU is done with them). Any failure here leaves the
+// rule as it was: it never stops the mask.
+void SkinPlausibilityReset()
+{
+    DlssNrSkinMask::Reset(g_nr.skinPlaus);
+    for (auto& sample : g_nr.skinPlausSample)
+        sample = {};
+    g_nr.skinPlausFresh = 0;
+    g_nr.skinPlausSamples = 0;
+}
+
 void SkinPlausibilityStep(const SkinMaskFrame& f, const ModelTap::Output& tap, bool fresh)
 {
     using namespace DlssNrSkinMask;
     try
     {
+        if (f.device != g_nr.skinPlausDevice)
+        {
+            for (ID3D12Resource*& buf : g_nr.skinPlausBuf)
+                ParkNrResource(buf); // made on another device: no copy may go into it
+            g_nr.skinPlausKey = 0;
+            g_nr.skinPlausDevice = f.device;
+        }
+        if (Follow(g_nr.skinPlaus, g_nr.skinPlausKey, VerdictKey(tap.modelKey, tap.cols, tap.rows, tap.verified)))
+            SkinPlausibilityReset(); // another model, network, storage, grid: the verdict and the pending samples go
+        if (tap.verified)
+            return;
+
         for (int i = 0; i < 4; ++i)
         {
-            if (g_nr.skinPlausCount[i] == 0 || g_nr.skinPlausSamples < g_nr.skinPlausStamp[i] + kSamplesBehind ||
+            const auto sample = g_nr.skinPlausSample[i];
+            if (sample.count == 0 || g_nr.skinPlausSamples < sample.stamp + kSamplesBehind ||
                 g_nr.skinPlausBuf[i] == nullptr)
                 continue;
-            const uint32_t count = g_nr.skinPlausCount[i];
-            g_nr.skinPlausCount[i] = 0;
-            const D3D12_RANGE range { 0, (SIZE_T) count * sizeof(float) };
+            g_nr.skinPlausSample[i].count = 0;
+            const D3D12_RANGE range { 0, (SIZE_T) sample.count * sizeof(float) };
             void* mapped = nullptr;
             if (FAILED(g_nr.skinPlausBuf[i]->Map(0, &range, &mapped)) || mapped == nullptr)
                 continue;
-            bool finite = true;
-            const float fraction = FractionAbove((const float*) mapped, count, finite);
+            const Verdict verdict = Judge((const float*) mapped, sample.cols, sample.rows, sample.picCols, sample.picRows);
             const D3D12_RANGE none { 0, 0 };
             g_nr.skinPlausBuf[i]->Unmap(0, &none);
-            g_nr.skinPlausLast = fraction;
-            if (Feed(g_nr.skinPlaus, fraction, finite) && !g_nr.skinPlaus.said)
+            const bool wasBad = g_nr.skinPlaus.bad;
+            if (Feed(g_nr.skinPlaus, verdict) && !g_nr.skinPlaus.said)
             {
                 g_nr.skinPlaus.said = true;
-                LOG_WARN("DLSS-NR skin mask: the model's scores look wrong for this model ({:.1f}% of the tokens marked "
-                         "as skin, {} samples in a row{}): the skin controls use the colour test until they look right "
-                         "again",
-                         fraction * 100.0f, kBadRun, finite ? "" : ", not all finite");
+                if (verdict.finite)
+                    LOG_WARN("DLSS-NR skin mask: the model's scores look like noise for this model (neighbouring tokens "
+                             "differ {:.2f} times as much as far-apart ones, {} samples in a row): the skin controls "
+                             "use the colour test until they look right again",
+                             verdict.ratio, kBadRun);
+                else
+                    LOG_WARN("DLSS-NR skin mask: the model's scores are not numbers ({} samples in a row): the skin "
+                             "controls use the colour test until they look right again",
+                             kBadRun);
             }
+            else if (wasBad && !g_nr.skinPlaus.bad)
+                LOG_INFO("DLSS-NR skin mask: the model's scores look right again: the model's mask is used");
         }
         if (!fresh || ++g_nr.skinPlausFresh % kSampleEvery != 0)
             return;
@@ -210,8 +240,13 @@ void SkinPlausibilityStep(const SkinMaskFrame& f, const ModelTap::Output& tap, b
         uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         f.cmd->ResourceBarrier(1, &uav);
         f.cmd->CopyBufferRegion(g_nr.skinPlausBuf[slot], 0, tap.scores, 0, (UINT64) count * sizeof(float));
-        g_nr.skinPlausCount[slot] = count;
-        g_nr.skinPlausStamp[slot] = g_nr.skinPlausSamples;
+        auto& sample = g_nr.skinPlausSample[slot];
+        sample.count = count;
+        sample.cols = tap.cols;
+        sample.rows = tap.rows;
+        sample.picCols = (f.modelW + 15) / 16; // the picture's own tokens; the rest of the grid is padding
+        sample.picRows = (f.modelH + 15) / 16;
+        sample.stamp = g_nr.skinPlausSamples;
         ++g_nr.skinPlausSamples;
     }
     catch (...)
@@ -240,7 +275,8 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
     facts.pass = f.pass != nullptr && f.picture != nullptr && f.width != 0 && f.height != 0;
     if (tapRunning)
         SkinPlausibilityStep(f, tap, facts.freshMap);
-    facts.implausible = tapRunning && g_nr.skinPlaus.bad;
+    // (a verified read never falls back: the rule does not even look at it)
+    facts.implausible = tapRunning && Fallback(g_nr.skinPlaus, tap.verified);
     facts.heldAge = g_nr.skinMaskAge > 0 ? g_nr.skinMaskAge : 0xFFFFFFFFu;
     facts.heldSize = g_nr.skinMask[g_nr.skinMaskCurrent] != nullptr &&
                      g_nr.skinMask[g_nr.skinMaskCurrent]->GetDesc().Width == f.width &&
