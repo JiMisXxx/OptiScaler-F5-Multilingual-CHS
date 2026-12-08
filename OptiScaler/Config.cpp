@@ -1480,6 +1480,7 @@ void Config::ReadDlssNr()
     ReadDlssNrWeightsSets();
     DlssNrWeightsSetA.set_from_config(readString("DlssNr", "WeightsSetA"));
     DlssNrWeightsSetB.set_from_config(readString("DlssNr", "WeightsSetB"));
+    DlssNrKernelSet.set_from_config(readString("DlssNr", "KernelSet"));
     DlssNrIntensity.set_from_config(readFloat("DlssNr", "Intensity"));
     DlssNrStyle.set_from_config(readUInt("DlssNr", "Style"));
     DlssNrPass2Preset.set_from_config(readUInt("DlssNr", "Pass2Preset"));
@@ -1510,6 +1511,7 @@ void Config::ReadDlssNr()
     DlssNrRegionToneRest.set_from_config(readFloat("DlssNr", "RegionToneRest"));
     DlssNrRegionStructureRest.set_from_config(readFloat("DlssNr", "RegionStructureRest"));
     DlssNrRegionLookMaxGap.set_from_config(readFloat("DlssNr", "RegionLookMaxGap"));
+    DlssNrRegionLookPass.set_from_config(readUInt("DlssNr", "RegionLookPass"));
     DlssNrDepthFade.set_from_config(readBool("DlssNr", "DepthFade"));
     DlssNrDepthFadeFarStart.set_from_config(readFloat("DlssNr", "DepthFadeFarStart"));
     DlssNrDepthFadeFarEnd.set_from_config(readFloat("DlssNr", "DepthFadeFarEnd"));
@@ -1811,6 +1813,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "Preset", GetIntValue(c.DlssNrPreset.value_for_config()).c_str());
     out.SetValue("DlssNr", "WeightsSetA", c.DlssNrWeightsSetA.value_for_config_or("").c_str());
     out.SetValue("DlssNr", "WeightsSetB", c.DlssNrWeightsSetB.value_for_config_or("").c_str());
+    out.SetValue("DlssNr", "KernelSet", c.DlssNrKernelSet.value_for_config_or("").c_str());
     out.SetValue("DlssNr", "Intensity", GetFloatValue(c.DlssNrIntensity.value_for_config()).c_str());
     out.SetValue("DlssNr", "Style", GetIntValue(c.DlssNrStyle.value_for_config()).c_str());
     out.SetValue("DlssNr", "Pass2Preset",
@@ -1850,6 +1853,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "RegionStructureRest",
                  GetFloatValue(c.DlssNrRegionStructureRest.value_for_config()).c_str());
     out.SetValue("DlssNr", "RegionLookMaxGap", GetFloatValue(c.DlssNrRegionLookMaxGap.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionLookPass", GetIntValue(c.DlssNrRegionLookPass.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFade", GetBoolValue(c.DlssNrDepthFade.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarStart", GetFloatValue(c.DlssNrDepthFadeFarStart.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarEnd", GetFloatValue(c.DlssNrDepthFadeFarEnd.value_for_config()).c_str());
@@ -2123,6 +2127,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("Preset", DlssNrPreset),
         NR_PROFILE_FIELD("WeightsSetA", DlssNrWeightsSetA),
         NR_PROFILE_FIELD("WeightsSetB", DlssNrWeightsSetB),
+        NR_PROFILE_FIELD("KernelSet", DlssNrKernelSet),
         NR_PROFILE_FIELD("WorkingScale", DlssNrWorkingScale),
         NR_PROFILE_FIELD("ModelResolutionAuto", DlssNrModelResolutionAuto),
         NR_PROFILE_FIELD("ReducedUpscaleMethod", DlssNrReducedUpscaleMethod),
@@ -2186,6 +2191,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("RegionToneRest", DlssNrRegionToneRest),
         NR_PROFILE_FIELD("RegionStructureRest", DlssNrRegionStructureRest),
         NR_PROFILE_FIELD("RegionLookMaxGap", DlssNrRegionLookMaxGap),
+        NR_PROFILE_FIELD("RegionLookPass", DlssNrRegionLookPass),
         NR_PROFILE_FIELD("SkinToneEnabled", DlssNrSkinToneEnabled),
         NR_PROFILE_FIELD("SkinDetail", DlssNrSkinDetail),
         NR_PROFILE_FIELD("SkinColour", DlssNrSkinColour),

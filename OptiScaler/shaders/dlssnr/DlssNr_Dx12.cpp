@@ -1,6 +1,12 @@
 #include "pch.h"
 #include <dlssnr/PassProfiles.h>
 #include <dlssnr/DlssNr_SuperiorScaling.h>
+#include <dlssnr/DlssNr_KernelSet.h>
+#include <dlssnr/DlssNr_KernelRegs.h>
+#include <dlssnr/DlssNr_Engine.h>
+#include <misc/IdentifyGpu.h>
+#include <nvapi/NvApiHooks.h>
+#include <dlssnr/DlssNrFeature_Vk.h>
 #include <dlssnr/DlssNr_Weights.h>
 #include <dlssnr/DlssNr_SuperiorGains.h>
 #include <dlssnr/DlssNr_GpuLifetime.h>
@@ -32,6 +38,7 @@
 #include "DlssNr_Dx12.h"
 #include "DlssNr_CrossQueueGate.h"
 #include "DlssNr_SurfaceFormats.h"
+#include "DlssNr_MotionCrop.h"
 #include "DlssNr_ActiveColor.h"
 #include "DlssNr_Views.h"
 #include "DlssNr_Contexts.h"
@@ -284,6 +291,15 @@ struct NrState
     DlssNr::Weights::Exports weightsSelect;
     int (*weightsTakeLog)(char*, int) = nullptr;
     std::string builtWeightsSet;
+    // Live kernel set: the set the last create was asked for (empty = Base).
+    std::string kernelSetAsked;
+    // The rebuild key as it was when the create was asked for (weights sets + the latched kernel set): what the
+    // features were really built with, not what the settings say when the create has returned.
+    std::string keyAtSelect;
+    // The compile worker's epoch at the last Select, and whether that create kept some of the parent of a custom set
+    // while the edited kernels were still being compiled (then a finished batch rebuilds once)
+    unsigned regsEpochAtCreate = 0;
+    bool regsWaitingAtCreate = false;
 
     NVSDK_NGX_Parameter* capabilityParams = nullptr;
     // The loaded nvngx.dll_dlssnr.dll is the vendor-neutral port (it exports dlssnr_backend_id): it runs the
@@ -366,6 +382,12 @@ struct NrState
 
     // The frame shrunk for the model, when it is working below full resolution.
     ID3D12Resource* colorSmall = nullptr;
+    // The motion the engine set reads when the game's is a sub-rectangle of its texture: the rectangle copied out,
+    // in its own texture at rest in NON_PIXEL_SHADER_RESOURCE (the engine takes a whole texture, from 0,0)
+    ID3D12Resource* engineMotion = nullptr;
+    unsigned int engineMotionW = 0;
+    unsigned int engineMotionH = 0;
+    DXGI_FORMAT engineMotionFormat = DXGI_FORMAT_UNKNOWN;
 
     // The model's skin mask (DlssNr_SkinMask.h, DlssNr_SkinMask.inl): the latest mask and the one before it (its
     // history), both R32_FLOAT at the resolve's size and at rest as shader resources; the token guide the upsample
@@ -399,12 +421,18 @@ struct NrState
     ID3D12Device* skinPlausDevice = nullptr; // the device the buffers were made on (never dereferenced)
     DlssNrSkinMask::Plausibility skinPlaus;
 
-    // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control texture handed to the model as
-    // DLSSNR.ControlMask (RGBA8 at the model's picture size, at rest as a shader resource between its writes), and a
-    // 1x1 stand-in for the held mask when there is none. regionActive is decided once per call before the model is
-    // built (the model is created with Local tone / structure at the cap while it is on).
-    ID3D12Resource* regionTexture = nullptr;
-    D3D12_RESOURCE_STATES regionState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // The per-region look (DlssNr_RegionLook.h, DlssNr_RegionLook.inl): the control textures handed to the model as
+    // DLSSNR.ControlMask (RGBA8 at the model's picture size, at rest as a shader resource between their writes; one per
+    // different look of the passes that follow the regions, see regionPlan), and a 1x1 stand-in for the held mask when
+    // there is none. regionActive and regionPlan are decided once per call before the model is built (a model is
+    // created with Local tone / structure at the cap while its pass follows the regions). The plan is not per view: it
+    // is made again every call.
+    ID3D12Resource* regionTexture[DlssNrRegionLook::kMaxTextures] = {};
+    D3D12_RESOURCE_STATES regionState[DlssNrRegionLook::kMaxTextures] = { D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    DlssNrRegionLook::Plan regionPlan;
     ID3D12Resource* regionDummy = nullptr;
     D3D12_RESOURCE_STATES regionDummyState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     bool regionActive = false;
@@ -838,6 +866,65 @@ std::optional<std::filesystem::path> FindSelectedModel()
     return path;
 }
 
+// The router's three calls, in the forwarder's own shapes (g_nr.create / evaluate / release point at these)
+// Defined further down
+void ParkEngineDevices();
+std::string BuiltWeightsKey(const Config& cfg);
+// The reason of the last engine failure that was logged at evaluate (empty = none since the last Try again), so a new
+// reason is logged at once and a repeat only now and then
+std::string g_engineEvalReasonLogged;
+
+void* __cdecl EngineRouteCreate(const wchar_t* snippet, const wchar_t* data, ID3D12Device* device,
+                                ID3D12GraphicsCommandList* cmd, void* caps, unsigned int w, unsigned int h, int preset,
+                                float intensity, int style, float structure, float tone, float skin, int autoMask,
+                                int uiCorrection)
+{
+    auto& route = DlssNr::Engine::Route();
+    const bool couldRun = route.WouldRun();
+    void* feature = route.Create(snippet, data, device, cmd, caps, w, h, preset, intensity, style, structure, tone,
+                                 skin, autoMask, uiCorrection);
+    if (couldRun && !route.WouldRun())
+    {
+        LOG_WARN("DLSS-NR: the {} engine could not make its feature ({}); the DLL's own kernels run",
+                 DlssNr::Engine::LatchedLabel(), route.FailureReason());
+        // The engine could not make its feature and the forwarder made a Base one in the same call: that one is already
+        // the Base build, so the key it is recorded under is Base's (no second build), and whatever the engine left on
+        // the device goes behind the fence
+        g_nr.keyAtSelect = BuiltWeightsKey(*Config::Instance());
+        ParkEngineDevices();
+    }
+    return feature;
+}
+
+int __cdecl EngineRouteEvaluate(ID3D12GraphicsCommandList* cmd, void* feature, void* caps, ID3D12Resource* color,
+                                ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* output,
+                                unsigned int width, unsigned int height, unsigned int guideW, unsigned int guideH,
+                                unsigned int motionW, unsigned int motionH, unsigned int depthBX, unsigned int depthBY,
+                                unsigned int motionBX, unsigned int motionBY, int depthInverted, int reset,
+                                float intensity, int style, float structure, float tone, float skin, int autoMask,
+                                float mvX, float mvY)
+{
+    return DlssNr::Engine::Route().Evaluate(
+        cmd, feature, caps, color, depth, motion, output, width, height, guideW, guideH, motionW, motionH, depthBX,
+        depthBY, motionBX, motionBY, depthInverted, reset, intensity, style, structure, tone, skin, autoMask, mvX, mvY);
+}
+
+void __cdecl EngineRouteRelease(void* feature) { DlssNr::Engine::Route().Release(feature); }
+
+const char* EngineRouteError()
+{
+    static thread_local std::string text;
+    text = DlssNr::Engine::Route().LastError();
+    return text.c_str();
+}
+
+// Just before a create that will run the engine: the safe start's marker (DlssNr_SafeStart.h)
+void __cdecl EngineArm() { DlssNr::KernelRegs::Arm(DlssNr::KernelSet::Latched("")); }
+
+// Defined with the retire list below
+bool EngineSaveWatcher(ID3D12GraphicsCommandList* cmd, const std::shared_ptr<std::atomic<int>>& state);
+void EngineDeviceAddRef(ID3D12Device* device);
+
 // Loads the forwarder that owns the calls into the snippet.
 bool EnsureForwarder()
 {
@@ -894,12 +981,31 @@ bool EnsureForwarder()
     g_nr.lastCreate = (int*) GetProcAddress(g_nr.forwarder, "dlssnr_call_last_create");
     g_nr.lastModelError = (const char*(*)()) GetProcAddress(g_nr.forwarder, "dlssnr_call_error");
     DlssNr::Weights::Load(g_nr.weightsSelect, g_nr.forwarder);
+    DlssNr::KernelSet::Load(g_nr.forwarder);
+    DlssNr::KernelRegs::Load(g_nr.forwarder);
     g_nr.weightsTakeLog = (int (*)(char*, int)) GetProcAddress(g_nr.forwarder, "dlssnr_weights_take_log");
 
     if (g_nr.create == nullptr || g_nr.evaluate == nullptr)
     {
         g_nr.reason = "this nvngx.dll_dlssnr.dll is too old. Copy the one from the release zip";
         return false;
+    }
+
+    // Every create / evaluate / release goes through the router: the forwarder as it was, except a pass on Preset A of
+    // a ready engine set (DlssNr_EngineRouter.h). Nothing changes while no engine set is latched.
+    {
+        DlssNr::EngineRouter::Forwarder fwd;
+        fwd.create = (DlssNr::EngineRouter::CreateFn) g_nr.create;
+        fwd.evaluate = (DlssNr::EngineRouter::EvaluateFn) g_nr.evaluate;
+        fwd.release = (DlssNr::EngineRouter::ReleaseFn) g_nr.release;
+        fwd.error = g_nr.lastModelError;
+        DlssNr::Engine::Route().SetForwarder(fwd);
+        DlssNr::Engine::Route().SetWatcher(&EngineSaveWatcher, &EngineDeviceAddRef);
+        DlssNr::Engine::Route().SetBeforeEngine(&EngineArm);
+        g_nr.create = &EngineRouteCreate;
+        g_nr.evaluate = &EngineRouteEvaluate;
+        g_nr.release = &EngineRouteRelease;
+        g_nr.lastModelError = &EngineRouteError;
     }
 
     LOG_INFO("DLSS-NR forwarder loaded from {} ({})", path.string(),
@@ -1115,6 +1221,9 @@ void WatchNrList(ID3D12GraphicsCommandList* cmdList)
         return;
 
     const bool reported = ResTrack_Dx12::HookLateNrQueue(device);
+    // A device lost while a set is on trial (edited kernels or the engine) holds that set back at the next start
+    if (DlssNr::KernelRegs::Safe().Armed() && device->GetDeviceRemovedReason() != S_OK)
+        DlssNr::KernelRegs::DeviceLost();
     device->Release();
 
     if (!reported && g_nrListsReported != reported)
@@ -1172,6 +1281,95 @@ void ParkNrFeature(void*& feature, void (*releaseFn)(void*) = nullptr,
     }
 
     ParkNr(r);
+}
+
+// Engine sets: a ViT result kept for Reuse bottleneck is written on the game's list. It may only be restored while that
+// list was not discarded (reset or destroyed without being executed): the lifetime tracker says so. When the hooks that
+// see lists are not on this cannot be watched, so the engine never reuses (returns false).
+bool EngineSaveWatcher(ID3D12GraphicsCommandList* cmd, const std::shared_ptr<std::atomic<int>>& state)
+{
+    if (!g_nrListsReported || cmd == nullptr)
+        return false;
+    return NrLifetime().AfterRecording(cmd,
+                                       [state](bool submitted)
+                                       {
+                                           state->store((int) (submitted ? DlssNr::EngineRules::SaveState::Done
+                                                                         : DlssNr::EngineRules::SaveState::Discarded));
+                                       });
+}
+
+void EngineDeviceAddRef(ID3D12Device* device)
+{
+    if (device != nullptr)
+        device->AddRef();
+}
+
+// One plugin's kernels and weights of a device, released once no feature of that plugin lives on the device and the GPU
+// is done with the lists that used them (parked behind the features, in the same retire list). One that came back in
+// use meanwhile goes back to the router, which hands it over again when its last feature is released. It is always the
+// plugin that made the features, not the one latched now: a set switch leaves parked features of the old plugin.
+void ReleaseEngineDevice(const DlssNr::EngineRouter::OwnedDevice& owned)
+{
+    ID3D12Device* dev = owned.device;
+    if (DlssNr::Engine::Route().FeaturesOnDevice(dev, owned.plugin.id) != 0)
+    {
+        if (!DlssNr::Engine::Route().GiveBackDevice(owned))
+            dev->Release(); // noted again meanwhile: that noting holds a reference
+        return;
+    }
+    if (owned.plugin.releaseDevice)
+        owned.plugin.releaseDevice(dev);
+    DlssNr::Engine::Route().DeviceReleased(owned); // the weights it held there are gone
+    // What was set aside for this device went with it: the tickets are void, their references are dropped here
+    for (size_t n = DlssNr::Engine::Route().DropRetiredFor(dev, owned.plugin.id); n > 0; --n)
+        dev->Release();
+    dev->Release();
+}
+
+void __cdecl EngineDeviceRelease(void* item)
+{
+    auto* owned = static_cast<DlssNr::EngineRouter::OwnedDevice*>(item);
+    ReleaseEngineDevice(*owned);
+    delete owned;
+}
+
+// Buffers the engine set aside for resolutions no feature needs any more: freed once the GPU is done with the lists
+// recorded before they were set aside
+struct EngineRetiredBuffers
+{
+    ID3D12Device* device = nullptr;
+    unsigned long long ticket = 0;
+    DlssNr::EngineRouter::Plugin plugin; // the plugin that set them aside frees them
+};
+
+void __cdecl EngineRetiredRelease(void* item)
+{
+    auto* retired = static_cast<EngineRetiredBuffers*>(item);
+    if (retired->plugin.freeRetired)
+        retired->plugin.freeRetired(retired->device, retired->ticket);
+    retired->device->Release();
+    delete retired;
+}
+
+// Parks one device release per device an engine feature was made on (after the features themselves were parked), and
+// the buffers the engine retired since the last call
+void ParkEngineDevices()
+{
+    for (const auto& retired : DlssNr::Engine::Route().TakeRetired())
+    {
+        // the ticket's reference on the device goes to the parked release (EngineRetiredRelease drops it)
+        NrRetired r;
+        r.feature = new EngineRetiredBuffers { retired.device, retired.ticket, retired.plugin };
+        r.featureRelease = &EngineRetiredRelease;
+        ParkNr(r);
+    }
+    for (const auto& owned : DlssNr::Engine::Route().TakeDevices())
+    {
+        NrRetired r;
+        r.feature = new DlssNr::EngineRouter::OwnedDevice(owned);
+        r.featureRelease = &EngineDeviceRelease;
+        ParkNr(r);
+    }
 }
 
 // A resize shader the frame may still be using on the GPU: parked like a texture (NrRetired::scaler).
@@ -1241,6 +1439,12 @@ void ReleaseNrFeature(const NrRetired& r)
     // After the feature, never before -- same order as DlssNr_DeferredSr.inl's ~Generation.
     if (r.parameters != nullptr && NVNGXProxy::D3D12_DestroyParameters())
         NVNGXProxy::D3D12_DestroyParameters()(r.parameters);
+
+    // The last engine feature of a device is gone, and the GPU is done with it: the engine's objects of that device go
+    // now (a device given back while a feature lived on it, a half-made create, a view that was parked on its own)
+    if (r.feature != nullptr)
+        for (const auto& owned : DlssNr::Engine::Route().TakeIdleDevices())
+            ReleaseEngineDevice(owned);
 }
 
 void FreeNrRetiredNow(const NrRetired& r)
@@ -1319,6 +1523,8 @@ void ReleaseSurfacesIfFormatChanged(DXGI_FORMAT modelFormat, DXGI_FORMAT colourF
         g_nr.passCreateFailed[i] = false;
         g_nr.passPendingSubmission[i] = false;
     }
+    // The engine's objects of the device go behind the features just parked
+    ParkEngineDevices();
 
     for (ID3D12Resource** r : { &g_nr.output, &g_nr.passScratch, &g_nr.passClampScratch, &g_nr.passClampScratch2,
                                 &g_nr.colorCopy, &g_nr.hdrCopy, &g_nr.colorSmall, &g_nr.outputNative, &g_nr.activeColor,
@@ -2177,6 +2383,40 @@ ID3D12Resource* CreateGuideClone(ID3D12Device* device, ID3D12Resource* source, b
 // copy of it when it is not. NGX requires its inputs in NON_PIXEL_SHADER_RESOURCE at evaluate time,
 // which is a documented contract rather than a guess about any one game's frame graph, so that is
 // the state transitioned away from and back to here.
+// The engine reads the motion from 0,0 of a texture of the motion's own size. When the game's motion is a sub-rectangle
+// of a bigger texture (or starts away from 0,0), the rectangle is copied out into a texture of its own. Returns null
+// when the game's motion can be used as it is, or the copy could not be made (the engine then says so itself).
+ID3D12Resource* CropEngineMotion(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID3D12Resource* motion,
+                                 unsigned int baseX, unsigned int baseY, unsigned int& width, unsigned int& height)
+{
+    if (motion == nullptr)
+        return nullptr;
+    const auto desc = motion->GetDesc();
+    if (baseX == 0 && baseY == 0 && width == desc.Width && height == desc.Height)
+        return nullptr;
+    if (width == 0 || height == 0 || baseX + width > desc.Width || baseY + height > desc.Height)
+        return nullptr;
+
+    if (g_nr.engineMotion != nullptr &&
+        (g_nr.engineMotionW != width || g_nr.engineMotionH != height || g_nr.engineMotionFormat != desc.Format))
+        ParkNrResource(g_nr.engineMotion);
+    if (g_nr.engineMotion == nullptr)
+    {
+        g_nr.engineMotion = CreateScratch(device, desc.Format, width, height);
+        if (g_nr.engineMotion == nullptr)
+            return nullptr;
+        g_nr.engineMotionW = width;
+        g_nr.engineMotionH = height;
+        g_nr.engineMotionFormat = desc.Format;
+        // Born in UAV state; it lives in the state the engine reads it in
+        Barrier(cmdList, g_nr.engineMotion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+
+    DlssNr::CopyMotionRegion(cmdList, motion, g_nr.engineMotion, baseX, baseY, width, height);
+    return g_nr.engineMotion;
+}
+
 ID3D12Resource* ReadableGuide(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
                               ID3D12Resource* source, ID3D12Resource** clone)
 {
@@ -2340,22 +2580,56 @@ void SetExtras(const Config& cfg, ID3D12Resource* ui, ID3D12Resource* backbuffer
 
 // Hands the forwarder the weight set the next feature creates read (OptiScaler/nr_weights/<set>), or none.
 // SelectWeights is called before every create; DlssNr::Weights resolves and checks the folder.
-void SelectWeights(const Config& cfg)
+// primary: the create of the view's main feature; the compile epoch is read there only (a pass created later in the
+// same frame must not move it)
+void SelectWeights(const Config& cfg, bool primary = false)
 {
-    DlssNr::Weights::Select(g_nr.weightsSelect, cfg.DlssNrWeightsSetA.value_or_default(),
+    // With an engine set latched the Preset A weights name is the engine's (Original, 2xPass, 3xPass): the plugin gets
+    // its number, the DLL gets none (a pass the engine does not run uses Base kernels and the stock Preset A weights)
+    const bool engineSet = DlssNr::Engine::EngineSetLatched();
+    DlssNr::Weights::Select(g_nr.weightsSelect, engineSet ? std::string() : cfg.DlssNrWeightsSetA.value_or_default(),
                             cfg.DlssNrWeightsSetB.value_or_default(), "");
+    DlssNr::Engine::Route().SetWeights(DlssNr::EngineRules::WeightsNumber(DlssNr::Engine::CurrentManifest(),
+                                                                          cfg.DlssNrWeightsSetA.value_or_default()));
+    // The kernel set rides on the same call: every feature we create (passes, Finished Picture, the native path) comes
+    // through here before its create, so they all use the one latched set, the first create after game start included.
+    // The forwarder is never handed an engine set: it runs Base.
+    g_nr.kernelSetAsked = DlssNr::KernelSet::Select(
+        engineSet ? std::string() : DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()));
+    g_nr.keyAtSelect = BuiltWeightsKey(cfg);
+    if (primary)
+        g_nr.regsEpochAtCreate = DlssNr::KernelRegs::Epoch();
+}
+
+// The weights sets and the latched kernel set the current features are built with, as one rebuild key
+std::string BuiltWeightsKey(const Config& cfg)
+{
+    // The latched set with the recipe it was latched with (the same name with another recipe is another set). A custom
+    // set that kept parent kernels while its own were being compiled is built again once, when they are done (the epoch
+    // the create saw is in g_nr.regsEpochAtCreate; TuningMatchesFeature).
+    return DlssNr::KernelSetRules::BuiltKey(DlssNr::WeightsRules::BuiltKey(cfg.DlssNrWeightsSetA.value_or_default(),
+                                                                           cfg.DlssNrWeightsSetB.value_or_default()),
+                                            DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()),
+                                            DlssNr::KernelSet::LatchedHash(), DlssNr::KernelSet::RetryCount()) +
+           DlssNr::Engine::KeyPart();
 }
 
 // The forwarder's account of what each weights read got (stock or which file), into OptiScaler.log.
-void LogWeightsReads() { DlssNr::Weights::LogReads(g_nr.weightsTakeLog, ""); }
+void LogWeightsReads(bool created)
+{
+    DlssNr::Weights::LogReads(g_nr.weightsTakeLog, "");
+    // What the forwarder did with the kernel set, and whether a feature came back, for the menu
+    DlssNr::KernelSet::Refresh(g_nr.kernelSetAsked, created);
+}
 
-// The tuning a model pass is built and evaluated with. With the per-region look on, pass 0 is built with Local tone
-// and Local structure at the cap, skin structure off and the automatic mask off (the model's mode B): the control
-// texture carries the real values per pixel (DlssNr_RegionLook.h).
+// The tuning a model pass is built and evaluated with. With the per-region look on, a pass that follows the regions
+// (the plan of this call, DlssNrRegionLook::PassFollows) is built with Local tone and Local structure at the cap, skin
+// structure off and the automatic mask off (the model's mode B): the control texture carries the real values per
+// pixel (DlssNr_RegionLook.h). A pass that does not follow keeps its ordinary tuning.
 NrPassTuning TunedPass(const Config& cfg, unsigned int pass)
 {
     NrPassTuning tuning = PassTuning(cfg, pass);
-    if (g_nr.regionActive && pass == 0)
+    if (g_nr.regionActive && pass < DlssNrRegionLook::kMaxPasses && g_nr.regionPlan.passTexture[pass] >= 0)
     {
         tuning.structure = DlssNrRegionLook::kCap;
         tuning.tone = DlssNrRegionLook::kCap;
@@ -2367,10 +2641,14 @@ NrPassTuning TunedPass(const Config& cfg, unsigned int pass)
 
 bool TuningMatchesFeature(const Config& cfg, unsigned int requestedPasses)
 {
-    // All passes on a model are built from that model's weight set (no forwarder: no rebuild for nothing)
-    if (g_nr.feature != nullptr && g_nr.weightsSelect.Available() &&
-        g_nr.builtWeightsSet != DlssNr::WeightsRules::BuiltKey(cfg.DlssNrWeightsSetA.value_or_default(),
-                                                               cfg.DlssNrWeightsSetB.value_or_default()))
+    // All passes on a model are built from that model's weight set and the one kernel set (no forwarder: no rebuild
+    // for nothing)
+    // (an engine set has no weights exports to wait for: its key part is compared as well)
+    if (g_nr.feature != nullptr && (g_nr.weightsSelect.Available() || DlssNr::Engine::EngineSetLatched()) &&
+        g_nr.builtWeightsSet != BuiltWeightsKey(cfg))
+        return false;
+    // The create kept parent kernels of a custom set while its own were being compiled, and a batch has finished since
+    if (g_nr.feature != nullptr && g_nr.regsWaitingAtCreate && g_nr.regsEpochAtCreate != DlssNr::KernelRegs::Epoch())
         return false;
 
     for (unsigned int pass = 0; pass < requestedPasses; ++pass)
@@ -2392,8 +2670,9 @@ void RecordBuiltPrimaryTuning(const Config& cfg)
 {
     g_nr.builtPassTuning[0] = TunedPass(cfg, 0);
     g_nr.builtPreset[0] = PassPreset(cfg, 0);
-    g_nr.builtWeightsSet = DlssNr::WeightsRules::BuiltKey(cfg.DlssNrWeightsSetA.value_or_default(),
-                                                          cfg.DlssNrWeightsSetB.value_or_default());
+    g_nr.builtWeightsSet = g_nr.keyAtSelect.empty() ? BuiltWeightsKey(cfg) : g_nr.keyAtSelect;
+    // The forwarder says after the create whether it kept parent kernels of a custom set while compiling its own
+    g_nr.regsWaitingAtCreate = DlssNr::KernelRegs::Waiting();
     g_nr.builtIntensity = cfg.DlssNrIntensity.value_or_default();
     g_nr.builtStyle[0] = PassStyle(cfg, 0);
     g_nr.builtLocalStructure = cfg.DlssNrLocalStructure.value_or_default();
@@ -2693,6 +2972,15 @@ void SwapView(ViewState& v)
     NR_VIEW_SWAP(lastBeforeUpscale);
     NR_VIEW_SWAP(floatFlipSeen);
     NR_VIEW_SWAP(rebuildGuard);
+    // What this view's features were built with (weights sets, kernel set, engine): a view that is not loaded keeps its
+    // own, so a changed key rebuilds each view once, not only the one that happens to be loaded
+    NR_VIEW_SWAP(builtWeightsSet);
+    NR_VIEW_SWAP(regsEpochAtCreate);
+    NR_VIEW_SWAP(regsWaitingAtCreate);
+    NR_VIEW_SWAP(engineMotion);
+    NR_VIEW_SWAP(engineMotionW);
+    NR_VIEW_SWAP(engineMotionH);
+    NR_VIEW_SWAP(engineMotionFormat);
 #undef NR_VIEW_SWAP
 
     namespace ec = EdgeCompression;
@@ -2749,13 +3037,14 @@ void ParkLoadedView()
         ParkNrFeature(g_nr.passFeature[i]);
 
     for (ID3D12Resource** r :
-         { &g_nr.output,        &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
-           &g_nr.colorCopy,     &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
-           &g_nr.activeColor,   &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
-           &g_nr.heldColor,     &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
-           &g_nr.hdrCopySpare,  &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
-           &g_nr.skinMask[1],   &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
-           &g_nr.regionTexture, &g_nr.regionDummy })
+         { &g_nr.output,           &g_nr.passScratch,      &g_nr.passClampScratch, &g_nr.passClampScratch2,
+           &g_nr.colorCopy,        &g_nr.hdrCopy,          &g_nr.colorSmall,       &g_nr.outputNative,
+           &g_nr.activeColor,      &g_nr.lutScratch,       &g_nr.styled,           &g_nr.styledB,
+           &g_nr.heldColor,        &g_nr.depthClone,       &g_nr.motionClone,      &g_nr.depthConstant,
+           &g_nr.hdrCopySpare,     &g_nr.activeColorSpare, &g_nr.lutScratchSpare,  &g_nr.skinMask[0],
+           &g_nr.skinMask[1],      &g_nr.skinTokens,       &g_nr.skinScores[0],    &g_nr.skinScores[1],
+           &g_nr.regionTexture[0], &g_nr.regionTexture[1], &g_nr.regionTexture[2], &g_nr.regionTexture[3],
+           &g_nr.regionDummy,      &g_nr.engineMotion })
         ParkNrResource(*r);
 
     // The resize shaders wait for the GPU like the textures they write (ParkNrShader).
@@ -2792,6 +3081,68 @@ bool SlotHolds(int slot)
         return g_nr.feature != nullptr || g_nr.output != nullptr || EdgeCompression::color != nullptr;
     const ViewState& v = SlotState(slot);
     return v.nr.feature != nullptr || v.nr.output != nullptr || v.color != nullptr;
+}
+
+// The kernel set is changed only with Neural Rendering off. The set features are built with is latched at the player's
+// switch (or whenever the switch is seen off) and stays while it is on. When the latched set moves, every view's
+// features are parked at once (not released: the GPU may still be using them), so nothing built with the old set is
+// reused even if the player turned Neural Rendering off, changed the set and on again inside one frame; Reuse
+// bottleneck is let learn the new kernels again. A flip of the switch also clears a failed create. Called wherever
+// Neural Rendering is built or run.
+void LatchKernelSet(const Config& cfg)
+{
+    const bool nrOn = cfg.DlssNrEnabled.value_or_default();
+    // A set that did not get through its safe start last time is held back (Base runs): DlssNr_SafeStart.h. The recipe
+    // is read only when the latch will really look (Neural Rendering off, or the switch flipped), and goes into the
+    // latched identity: the same name with another recipe is another set.
+    DlssNr::KernelSetRules::LatchResult latch;
+    if (DlssNr::KernelSet::LatchDue(nrOn))
+    {
+        const std::string guarded = DlssNr::KernelRegs::Guard(cfg.DlssNrKernelSet.value_or_default());
+        const std::string effective = DlssNr::KernelSetRules::Effective(guarded);
+        latch = DlssNr::KernelSet::Latch(nrOn, guarded,
+                                         effective.empty() ? std::string() : DlssNr::KernelRegs::RecipeHash(effective));
+        if (latch.switched)
+            DlssNr::KernelRegs::ForgetFailures(); // compile failures of earlier tries are tried again
+    }
+    DlssNr::KernelRegs::NoteFrame(DlssNr::KernelSet::Latched(""), nrOn, g_frames);
+    if (latch.setChanged)
+    {
+        for (int slot = -1; slot < (int) kAllSlots; ++slot)
+            if (SlotHolds(slot))
+                ParkSlot(slot);
+        // An engine set's kernels and weights go behind the features that used them (and the same for the sets that
+        // were not engine sets: nothing is parked then)
+        ParkEngineDevices();
+        g_nr.reset = true;
+        DlssNrNative::VitReenable();
+        LOG_INFO("DLSS-NR: kernel set changed to {}; features built with the old one are parked",
+                 DlssNr::KernelSet::Latched("").empty() ? "Base" : DlssNr::KernelSet::Latched(""));
+    }
+    // Only a failed run gets another try; a quick A/B between two good sets must not wipe the failure memory of the
+    // other tracked things
+    if ((latch.switched || latch.setChanged) && g_nr.failed)
+        DlssNr::RetryAfterFailure();
+    // The engine set (if the latched one is): read its manifest and check its files off the render thread. Does nothing
+    // when the latched set has not moved.
+    // (the name can still be empty at the first read: asked again until it is there; only a kernel or engine set
+    // needs it, so a player without one never asks)
+    static bool adapterKnown = false;
+    if (!adapterKnown && !DlssNr::KernelSet::Latched("").empty())
+    {
+        const auto gpu = IdentifyGpu::getPrimaryGpu();
+        const std::string gpuName = gpu.name;
+        if (!gpuName.empty())
+        {
+            DlssNr::Engine::SetAdapter(gpuName, (unsigned) gpu.vendorId);
+            adapterKnown = true;
+        }
+    }
+    // Every look, not only where the forwarder is loaded: a game that starts with Neural Rendering off still gives the
+    // engine the driver's own entry point before its files are checked
+    DlssNr::Engine::SetDriverQuery((void*) NvApiHooks::o_NvAPI_QueryInterface);
+    DlssNr::Engine::OnLatch(DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()),
+                            DlssNr::KernelSet::Root());
 }
 
 // Several views found. The single view's model is kept: the game may switch back (an outside camera).
@@ -2880,6 +3231,7 @@ bool ReleaseWhileOff(ID3D12GraphicsCommandList* cmdList, unsigned long long epoc
             ParkSlot(slot);
             ++parked;
         }
+        ParkEngineDevices();
 
         LOG_INFO("DLSS-NR: switched off for {} s, {} view model(s) and their surfaces released",
                  std::chrono::duration_cast<std::chrono::seconds>(kOffRelease).count(), parked);
@@ -3944,6 +4296,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 {
     std::lock_guard<std::recursive_mutex> nrLock(g_nrMutex);
     const Config& cfg = *Config::Instance();
+    LatchKernelSet(cfg);
 
     // Parked features and scratch textures are released once the GPU finished every list recorded before they were
     // parked, and no sooner than 32 epochs (DlssNr_Retire.h): this list is one of them from here on. This used to tick
@@ -4057,7 +4410,18 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         lastGameFormat = desc.Format;
         g_nr.lastBeforeUpscale = frame.BeforeUpscale;
     }
-    const auto colourFormat = (DXGI_FORMAT) DlssNr::CanonicalColourFormat((int) desc.Format, g_nr.floatFlipSeen);
+    // The surfaces are shared by every pass: they are made for the engine when any pass runs on it, not only pass 1
+    const unsigned int passesNow =
+        cfg.DlssNrUseProxy.value_or_default()
+            ? 1u
+            : std::clamp(cfg.DlssNrPasses.value_or_default(), 1u,
+                         cfg.DlssNrUnlockPasses.value_or_default() ? DlssNr::MaxPassCount
+                                                                   : DlssNr::DefaultMaxPassCount);
+    const bool engineWide =
+        DlssNr::EngineRules::AnyPassUsesEngine(DlssNr::Engine::EngineSetLatched(), DlssNr::Engine::Route().WouldRun(),
+                                               passesNow, [&](unsigned pass) { return PassPreset(cfg, pass); });
+    const auto colourFormat =
+        (DXGI_FORMAT) DlssNr::CanonicalColourFormat((int) desc.Format, g_nr.floatFlipSeen, engineWide);
     const auto active =
         frame.BeforeUpscale
             ? DlssNr::PreSrColorExtent(desc, frame.RenderSubrectWidth, frame.RenderSubrectHeight,
@@ -4309,30 +4673,74 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (!spatial)
         EdgeCompression::Release();
 
-    // The per-region look is decided here, before the model is built: while it is on the model is created at the cap
-    // (TunedPass) and a changed answer rebuilds it once. The game never supplies a control mask on this path: the
-    // model is OptiScaler's own feature with its own call, and the game's own Neural Rendering (when it has one) is a
-    // separate feature this code does not touch, so gameMask is false here; the rule stays in Decide for the day a
-    // call carries one.
+    // The per-region look is decided here, before the model is built: while it is on, the passes that follow the
+    // regions are created at the cap (TunedPass) and a changed answer rebuilds them once. Which passes follow is the
+    // pass rule (DlssNrRegionLook::PassFollows) resolved against the REQUESTED pass count, not the running one: passes
+    // come up one build at a time, and resolving against the running count would rebuild the models again and again.
+    // The game never supplies a control mask on this path: the model is OptiScaler's own feature with its own call, and
+    // the game's own Neural Rendering (when it has one) is a separate feature this code does not touch, so gameMask is
+    // false here; the rule stays in Decide for the day a call carries one.
+    DlssNrRegionLook::Why regionWhy = DlssNrRegionLook::Why::Off;
     {
+        const uint32_t regionPassSetting = DlssNrRegionLook::ClampPass(cfg.DlssNrRegionLookPass.value_or_default());
+        DlssNrRegionLook::LocalValues regionLocal[DlssNrRegionLook::kMaxPasses];
+        for (unsigned int i = 0; i < requestedPasses && i < DlssNrRegionLook::kMaxPasses; ++i)
+        {
+            const auto passTuning = PassTuning(cfg, i);
+            regionLocal[i] = { passTuning.tone, passTuning.structure };
+        }
+        g_nr.regionPlan = DlssNrRegionLook::MakePlan(
+            regionPassSetting, requestedPasses, regionLocal,
+            { DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionToneSkin.value_or_default()),
+              DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionStructureSkin.value_or_default()),
+              DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionToneRest.value_or_default()),
+              DlssNrRegionLook::ClampMultiplier(cfg.DlssNrRegionStructureRest.value_or_default()),
+              DlssNrRegionLook::ClampMaxGap(cfg.DlssNrRegionLookMaxGap.value_or_default()) });
+        // The chosen pass and whether it is built, for the menu: nothing is rebuilt because of it
+        const unsigned chosen = DlssNrRegionLook::ResolvedPass(regionPassSetting, requestedPasses);
+        DlssNrRegionLook::gStatusChosenPass = chosen;
+        DlssNrRegionLook::gStatusPasses = requestedPasses;
+        DlssNrRegionLook::PassBuild builds[DlssNrRegionLook::kMaxPasses];
+        for (unsigned int i = 1; i < requestedPasses && i < DlssNrRegionLook::kMaxPasses; ++i)
+        {
+            builds[i].built = g_nr.passFeature[i] != nullptr;
+            builds[i].failed = g_nr.passCreateFailed[i];
+        }
+        DlssNrRegionLook::PassFacts buildFacts;
+        buildFacts.chosen = chosen;
+        buildFacts.requested = requestedPasses;
+        buildFacts.passes = builds;
+        buildFacts.scratchFailed = g_nr.passScratchFailed;
+        buildFacts.clampFailed = g_nr.passClampScratchFailed;
+        buildFacts.clamp2Failed = g_nr.passClampScratch2Failed;
+        DlssNrRegionLook::gStatusPassState = (uint32_t) DlssNrRegionLook::PassStateOf(buildFacts);
+        RegionLookNoteValues(g_nr.regionPlan);
+
         DlssNrRegionLook::Facts regionFacts;
         regionFacts.mode = DlssNrRegionLook::ClampMode(cfg.DlssNrRegionLookMode.value_or_default());
+        // The failure latch is cleared by the look being switched off (untick and tick again is the retry), by Retry
+        // and by shutdown; never by itself, or a texture that cannot be made would be retried every frame
+        if (regionFacts.mode == DlssNrRegionLook::kModeOff)
+            g_nr.regionFailed = false;
         regionFacts.d3d12 = State::Instance().api != Vulkan;
         regionFacts.tapEnabled = ModelTap::Enabled();
         regionFacts.forwarderExport = g_nr.setControlMask != nullptr;
         regionFacts.proxyBackend = proxyBackend;
         regionFacts.port = g_nr.isPort;
-        regionFacts.requestedPasses = requestedPasses;
-        regionFacts.packed = spatial;
+        regionFacts.tooManyLooks = g_nr.regionPlan.tooMany;
         regionFacts.gameMask = false;
         regionFacts.passFailed = g_nr.regionFailed;
-        const DlssNrRegionLook::Why regionWhy = DlssNrRegionLook::Decide(regionFacts);
+        // An engine set ignores the control texture, and the skin scores come from pass 1 in the DLL
+        regionFacts.engineRunsPass = DlssNrRegionLook::EngineBlocks(
+            regionPassSetting, requestedPasses,
+            [&](unsigned pass) { return DlssNr::Engine::Route().WouldRun() && PassPreset(cfg, pass) == 1; });
+        regionWhy = DlssNrRegionLook::Decide(regionFacts);
         g_nr.regionActive = regionWhy == DlssNrRegionLook::Why::None;
-        RegionLookNoteWhy(regionWhy);
     }
 
     const unsigned int modelWidth = spatial ? EdgeCompression::Layout().modelW : workWidth;
     const unsigned int modelHeight = spatial ? EdgeCompression::Layout().modelH : workHeight;
+
     const DXGI_FORMAT modelFormat = spatial ? EdgeCompression::kFormat : colourFormat;
 
     // The Replace curves take the model's answer as the picture and never read the proxy, so the unpack's loss at the
@@ -4387,6 +4795,21 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
     }
 
+    // The look's textures and pipeline, made now, before any model is built at the cap and below the rebuild guard
+    // above, so a game that alternates sizes (NR stands down) does not park and make them again every call. When they
+    // cannot be made the look is off from here on (the latch), so no model is built for it. Nothing is made while the
+    // look is off. Nothing between the decision above and here reads regionActive.
+    if (g_nr.regionActive &&
+        !RegionLookEnsureResources(this, device, modelWidth, modelHeight, g_nr.regionPlan.textureCount))
+    {
+        g_nr.regionFailed = true;
+        g_nr.regionActive = false;
+        regionWhy = DlssNrRegionLook::Why::PassFailed;
+    }
+    if (!g_nr.regionActive)
+        RegionLookRelease();
+    RegionLookNoteWhy(regionWhy);
+
     ReleaseSurfacesIfFormatChanged(modelFormat, colourFormat);
 
     const bool placementChanged = g_nr.feature != nullptr && placementDiffers;
@@ -4411,6 +4834,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             g_nr.passCreateFailed[i] = false;
             g_nr.passPendingSubmission[i] = false;
         }
+        // An engine feature that went with them: its device's kernels go behind the same fence
+        ParkEngineDevices();
 
         // Resolution and seam changes invalidate the scratch state. Tuning does not, and throwing
         // resources away for it would mean a reallocation every time a slider moves.
@@ -4652,7 +5077,28 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
 
         SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
-        SelectWeights(cfg);
+        SelectWeights(cfg, true);
+        // INT8 and FP8 keep each weights name on the GPU until the set's objects of the device are released (hundreds
+        // of MB): after a change of weights the new feature waits for the old ones to go, a few frames without the
+        // pass, instead of holding both. Bounded (Router::HoldCreate), and nothing here is a failure.
+        {
+            static bool holdLogged = false;
+            if (DlssNr::Engine::Route().HoldCreate(device, (int) PassPreset(cfg, 0)))
+            {
+                if (!holdLogged)
+                    LOG_INFO("DLSS-NR: waiting for the earlier {} weights to leave the GPU before the new ones load",
+                             DlssNr::Engine::LatchedLabel());
+                holdLogged = true;
+                device->Release();
+                return;
+            }
+            static unsigned gaveUpSeen = 0;
+            const unsigned gaveUp = DlssNr::Engine::Route().HoldsGivenUp();
+            if (gaveUp != gaveUpSeen)
+                LOG_WARN("DLSS-NR: the earlier weights did not leave the GPU in time; the new ones load beside them");
+            gaveUpSeen = gaveUp;
+            holdLogged = false;
+        }
         const auto tuning = TunedPass(cfg, 0);
         // Not at the same moment as a game's vkCreateDevice (native/DriverInitGate.h)
         native::DriverInitScope driverInit;
@@ -4666,7 +5112,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                         // UI correction at the model's own default: with no UI layer fed to it there
                         // is nothing for it to correct.
                         1);
-        LogWeightsReads();
+        LogWeightsReads(g_nr.feature != nullptr);
 
         if (g_nr.feature == nullptr)
         {
@@ -4808,7 +5254,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     (int) PassStyle(cfg, pass),
                     tuning.structure, tuning.tone, tuning.skin,
                     tuning.autoMask ? 1 : 0, 1);
-                LogWeightsReads();
+                LogWeightsReads(g_nr.passFeature[pass] != nullptr);
 
                 if (g_nr.passFeature[pass] != nullptr)
                 {
@@ -6310,11 +6756,19 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             skinEvalBefore = tapNow.evaluation;
     }
 
-    // The per-region look's control texture, from the held skin mask (one frame behind, DlssNr_RegionLook.h)
-    ID3D12Resource* regionTexture = nullptr;
-    if (g_nr.regionActive && !reused && !cached)
+    // The per-region look's control textures, from the held skin mask (one frame behind, DlssNr_RegionLook.h), all
+    // written here, before the first evaluate, and only those a following pass below this call's pass count uses (not
+    // yet built passes and the Tune run get none, and then nothing is written or refused). If they cannot be written
+    // the model is not run this frame: its passes that follow the regions are built at the cap and must not run without
+    // their texture. The frame is refused, not failed: regionRefused skips the passes and leaves the game's picture,
+    // but is NOT a model failure (g_nr.failed, compression and a secondary feature's own-failure guard are left alone).
+    // The look is then off from the next call, which rebuilds the models with their ordinary values.
+    bool regionReady = false;
+    bool regionRefused = false;
+    bool regionUsed[DlssNrRegionLook::kMaxTextures];
+    if (g_nr.regionActive && !reused && !cached &&
+        DlssNrRegionLook::UsedTextures(g_nr.regionPlan, effectivePasses, regionUsed) > 0)
     {
-        const auto base = PassTuning(cfg, 0);
         RegionFrame region;
         region.pass = this;
         region.cmd = cmdList;
@@ -6322,15 +6776,18 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         region.source = DlssNrSkinMask::ClampSource(cfg.DlssNrSkinMaskSource.value_or_default());
         region.width = modelWidth;
         region.height = modelHeight;
-        region.ratios = DlssNrRegionLook::MakeRatios(
-            base.tone, base.structure, cfg.DlssNrRegionToneSkin.value_or_default(),
-            cfg.DlssNrRegionStructureSkin.value_or_default(), cfg.DlssNrRegionToneRest.value_or_default(),
-            cfg.DlssNrRegionStructureRest.value_or_default(), cfg.DlssNrRegionLookMaxGap.value_or_default());
-        regionTexture = RegionLookPrepare(region);
-        if (regionTexture == nullptr)
+        region.packed = spatial ? &EdgeCompression::Layout() : nullptr;
+        region.plan = &g_nr.regionPlan;
+        region.effectivePasses = effectivePasses;
+        regionReady = RegionLookPrepare(region);
+        if (!regionReady)
         {
             g_nr.regionFailed = true;
-            LOG_WARN("DLSS-NR per-region look: the control texture could not be made; off from the next call");
+            regionRefused = true;
+            LOG_WARN("DLSS-NR per-region look: a control texture could not be written; the model does not run this "
+                     "frame, the look is off from the next call (untick and tick \"Tone and structure per region\" to "
+                     "try again)");
+            result = NVSDK_NGX_Result_Fail; // only so the passes below are skipped, see regionRefused
         }
     }
 
@@ -6338,12 +6795,30 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (g_ngxTime != nullptr)
         g_ngxTime->Start(cmdList);
 
+    DlssNr::Engine::Route().ClearEvalFailure();
+    // The motion an engine pass is handed (see CropEngineMotion): the game's own unless that is a sub-rectangle
+    ID3D12Resource* engineMotionIn = nullptr;
+    unsigned int engineMotionInW = evalMotionW, engineMotionInH = evalMotionH;
+    bool engineMotionTried = false;
     for (unsigned int pass = 0; !reused && !cached && pass < effectivePasses && result == NVSDK_NGX_Result_Success;
          ++pass)
     {
         void* const passFeature = pass == 0 ? g_nr.feature : g_nr.passFeature[pass];
         const bool passReset = g_nr.reset || (pass > 0 && g_nr.passNeedsReset[pass]);
         const auto tuning = TunedPass(cfg, pass);
+
+        // A pass built at the cap must never be evaluated without its texture. The textures were all written above, and
+        // a frame where that failed never gets here, so this cannot happen; if it ever did, the model must not run.
+        if (g_nr.regionActive && pass < DlssNrRegionLook::kMaxPasses && g_nr.regionPlan.passTexture[pass] >= 0 &&
+            (!regionReady || g_nr.regionTexture[g_nr.regionPlan.passTexture[pass]] == nullptr))
+        {
+            LOG_ERROR("DLSS-NR per-region look: pass {} is built at the cap but has no texture; the model does not run",
+                      pass + 1);
+            g_nr.regionFailed = true;
+            regionRefused = true;
+            result = NVSDK_NGX_Result_Fail;
+            break;
+        }
 
         MakeModelWritable(passOutput);
         // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how
@@ -6360,15 +6835,37 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         const bool vitEveryFrame = reusePlan.active || cachePlan.runs;
         const unsigned copySets =
             DlssNrVitReuse::CopySets(State::Instance().api == Vulkan, cfg.DlssNrVitReuseCopyFp8.value_or_default());
-        DlssNrNative::BeginEvaluate(passFeature, passReset,
-                                    vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
-                                    vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
-                                    (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull), cmdList,
-                                    cfg.DlssNrKernelProfile.value_or_default(), copySets, (int) pass);
-        // The control texture goes to the first pass only, and is taken back as soon as the look is off
+        // A pass the engine runs (DlssNr_EngineRouter.h) does its own Reuse bottleneck, on the same [DlssNr] VitEvery
+        // and the same frame slot; its launches never reach the NvAPI wrapper, so the bracket is left out for it.
+        const bool engineFeature = DlssNr::Engine::Route().Owns(passFeature);
+        if (engineFeature)
+        {
+            DlssNr::EngineRouter::EvalHints hints;
+            hints.every = std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u);
+            hints.slot = (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull);
+            hints.forcedFull = vitEveryFrame;
+            DlssNr::Engine::Route().SetHints(hints);
+            if (!engineMotionTried && !spatial)
+            {
+                engineMotionTried = true;
+                engineMotionIn = CropEngineMotion(device, cmdList, evalMotion, evalMotionBaseX, evalMotionBaseY,
+                                                  evalMotionW, evalMotionH);
+            }
+        }
+        else
+            DlssNrNative::BeginEvaluate(
+                passFeature, passReset, vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
+                vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
+                (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull), cmdList,
+                cfg.DlssNrKernelProfile.value_or_default(), copySets, (int) pass);
+        // A pass that follows the regions gets its texture, every other pass null (its ordinary tuning); everything is
+        // taken back as soon as the look is off. A pass built at the cap never runs without its texture.
+        const int regionIndex = g_nr.regionActive && regionReady && pass < DlssNrRegionLook::kMaxPasses
+                                    ? g_nr.regionPlan.passTexture[pass]
+                                    : -1;
         if (g_nr.setControlMask != nullptr)
         {
-            ID3D12Resource* const handOver = pass == 0 ? regionTexture : nullptr;
+            ID3D12Resource* const handOver = regionIndex >= 0 ? g_nr.regionTexture[regionIndex] : nullptr;
             if (handOver != nullptr || g_nr.regionHandedOver)
             {
                 g_nr.setControlMask(g_nr.capabilityParams, handOver);
@@ -6376,16 +6873,16 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             }
         }
         result = g_nr.evaluate(
-            cmdList, passFeature, g_nr.capabilityParams, passInput, modelDepth, spatial ? modelMotion : evalMotion,
-            passOutput, modelWidth, modelHeight, evalGuideW, evalGuideH, evalMotionW, evalMotionH,
-            evalDepthX, evalDepthY, spatial ? 0u : evalMotionBaseX, spatial ? 0u : evalMotionBaseY,
-            g_nr.guideDepthInverted ? 1 : 0,
-            passReset ? 1 : 0, tuning.intensity,
-            (int) PassStyle(cfg, pass), tuning.structure,
-            tuning.tone, tuning.skin,
-            tuning.autoMask ? 1 : 0, evalMvScaleX,
-            evalMvScaleY);
-        if (DlssNrNative::EndEvaluate(cmdList))
+            cmdList, passFeature, g_nr.capabilityParams, passInput, modelDepth,
+            spatial ? modelMotion : (engineFeature && engineMotionIn != nullptr ? engineMotionIn : evalMotion),
+            passOutput, modelWidth, modelHeight, evalGuideW, evalGuideH,
+            engineFeature && engineMotionIn != nullptr ? engineMotionInW : evalMotionW,
+            engineFeature && engineMotionIn != nullptr ? engineMotionInH : evalMotionH, evalDepthX, evalDepthY,
+            spatial || (engineFeature && engineMotionIn != nullptr) ? 0u : evalMotionBaseX,
+            spatial || (engineFeature && engineMotionIn != nullptr) ? 0u : evalMotionBaseY,
+            g_nr.guideDepthInverted ? 1 : 0, passReset ? 1 : 0, tuning.intensity, (int) PassStyle(cfg, pass),
+            tuning.structure, tuning.tone, tuning.skin, tuning.autoMask ? 1 : 0, evalMvScaleX, evalMvScaleY);
+        if (!engineFeature && DlssNrNative::EndEvaluate(cmdList))
             LOG_WARN("DLSS-NR: Reuse bottleneck is {}", DlssNrNative::VitStatus());
 
         for (const std::string& report : DlssNrNative::TakeProfileReports())
@@ -7166,6 +7663,37 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 g_captureWriteAtFrame = g_frames + 8;
         }
     }
+    else if (regionRefused)
+    {
+        // The per-region look's texture could not be written: no model work was recorded, the game's picture stands.
+        // Not a model failure: NR, compression and a secondary feature keep running, the look is off from the next
+        // call. The history is broken by the missing frame.
+        g_nr.reset = true;
+        if (superiorGeneration)
+            superiorGeneration->reset = true;
+        // A refused frame is no refresh and no anchor: the edit cache starts its cadence over. Reuse detail kept
+        // nothing (AfterModel got succeeded = false) and the skin mask history is only advanced in the success branch.
+        if (cachePlan.runs)
+            EditCache::Forget();
+    }
+    else if (DlssNr::Engine::Route().TakeEvalFailure())
+    {
+        // The engine failed on this frame (its words are in the model failure line): the router has made the engine
+        // unavailable, so the next create goes to the DLL. Neural Rendering stays on: no session failure, and
+        // compression is left as it is.
+        g_nr.reset = true;
+        // A view that still holds an engine feature fails each frame until it is rebuilt: said once, then now and then
+        static unsigned engineFailures = 0;
+        const std::string reason = DlssNr::Engine::Route().FailureReason();
+        ++engineFailures;
+        if (reason != g_engineEvalReasonLogged || engineFailures % 3600 == 0)
+        {
+            g_engineEvalReasonLogged = reason;
+            LOG_WARN("DLSS-NR: the {} engine failed to evaluate ({}); the DLL's own kernels take over from the next "
+                     "call (failures so far: {})",
+                     DlssNr::Engine::LatchedLabel(), reason, engineFailures);
+        }
+    }
     else if (spatialFailed)
     {
         // The unpack failed and has already turned compression off; this frame keeps the game's picture.
@@ -7528,8 +8056,12 @@ static bool FinishedPictureEffective()
 #include "DlssNr_DeferredSr.inl"
 std::string DeferredDlssStatus() { return SynchronousDeferredDlssStatus(); }
 
+void NoteNrSwitch() { DlssNr::KernelSet::NoteSwitch(); }
+
 void RetryAfterFailure()
 {
+    g_nr.regionFailed = false;
+    g_engineEvalReasonLogged.clear(); // the first failure after Try again is logged again
     g_nr.failed = false;
     g_nr.reason = "";
     g_nr.reset = true;
@@ -7560,6 +8092,7 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
     std::lock_guard<std::recursive_mutex> nrLock(g_nrMutex);
     SuperiorRun::Evaluated();
     const Config& cfg = *Config::Instance();
+    LatchKernelSet(cfg);
     // The virtual upscaler's backend pass under frame generation (ScopedNrInList) works in its own list: the
     // present-time Finished Picture pass would run on the presenting queue, which is not the game's when the library
     // presents itself.
@@ -8534,6 +9067,7 @@ void Shutdown()
     for (unsigned k = 0; k < Contexts::kOwnSlots; ++k)
         ParkSlot((int) (kContextSlot + k));
     g_contexts.Reset();
+    g_nr.regionFailed = false;
     g_contextRun = false;
     g_contextsAside.store(0, std::memory_order_relaxed);
     g_contextsOwn.store(0, std::memory_order_relaxed);
@@ -8573,6 +9107,26 @@ void Shutdown()
         g_nr.passCreateFailed[pass] = false;
         g_nr.passPendingSubmission[pass] = false;
     }
+
+    // The engine's objects of each device go once every engine feature is released (shutdown: the GPU is idle); the
+    // set-aside buffers first, they are tickets on those devices
+    for (const auto& retired : DlssNr::Engine::Route().TakeRetired())
+    {
+        if (retired.plugin.freeRetired)
+            retired.plugin.freeRetired(retired.device, retired.ticket);
+        if (retired.device != nullptr)
+            retired.device->Release(); // the ticket's reference
+    }
+    for (const auto& owned : DlssNr::Engine::Route().TakeDevices())
+        ReleaseEngineDevice(owned);
+    if (g_nr.engineMotion != nullptr)
+    {
+        g_nr.engineMotion->Release();
+        g_nr.engineMotion = nullptr;
+    }
+    // (The safe start's marker is not cleared here: nothing calls this function today, a normal exit of the game is
+    // not observed. DlssNr_SafeStart.h counts dead sessions for that reason.)
+    DlssNr::Engine::Shutdown();
 
     if (g_nr.output != nullptr)
     {
@@ -8646,7 +9200,8 @@ void Shutdown()
     }
 
     for (ID3D12Resource** r : { &g_nr.skinMask[0], &g_nr.skinMask[1], &g_nr.skinTokens, &g_nr.skinScores[0],
-                                &g_nr.skinScores[1], &g_nr.regionTexture, &g_nr.regionDummy })
+                                &g_nr.skinScores[1], &g_nr.regionTexture[0], &g_nr.regionTexture[1],
+                                &g_nr.regionTexture[2], &g_nr.regionTexture[3], &g_nr.regionDummy })
         if (*r != nullptr)
         {
             (*r)->Release();
@@ -8850,6 +9405,30 @@ bool ReleaseFinishedIdle(ID3D12GraphicsCommandList* cmd, unsigned long long epoc
     // The guide runner's own list, reset before it records again
     MarkNrListSingleSubmit(cmd);
     return holds;
+}
+
+// The Kernels page asks whether the forwarder has the kernel set exports, before the model has ever started. A
+// forwarder already loaded answers at once; otherwise it is loaded once, and only when the render path is not busy.
+bool KernelSet::ProbeForwarder()
+{
+    // The render path holds this lock while it builds; then the menu answers with what is already known
+    std::unique_lock<std::recursive_mutex> lock(g_nrMutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return CurrentExports().Available();
+    static bool probed = false;
+    if (g_nr.forwarder != nullptr)
+        return CurrentExports().Available();
+    if (probed || DlssNr::IsRunningVk())
+        return false;
+    // Only a forwarder that is there: a missing one is reported by the model start, not by a menu page
+    if (!Util::FindFilePath(Util::DllPath().remove_filename(), "nvngx.dll_dlssnr.dll").has_value() &&
+        !Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx.dll_dlssnr.dll").has_value())
+    {
+        probed = true;
+        return false;
+    }
+    probed = true;
+    return EnsureForwarder() && CurrentExports().Available();
 }
 } // namespace DlssNr
 
