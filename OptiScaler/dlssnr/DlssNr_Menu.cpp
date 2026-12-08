@@ -1679,7 +1679,7 @@ static bool PresetButton(const char* label, bool active, float width = 0.0f)
     }
 
     // One "###" ID for both states, so the mark appearing does not drop keyboard/gamepad focus.
-    const std::string shown = std::string(active ? kActiveMark : "") + OptiI18n::Text(label) + "###" + label;
+    const std::string shown = std::string(active ? kActiveMark : "") + OptiI18n::Label(label) + "###" + label;
     const bool pressed = ImGui::Button(shown.c_str(), ImVec2(width, 0.0f));
 
     if (active)
@@ -4619,20 +4619,20 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
             ImGui::TextWrapped("Loading may pause the game and look like a freeze. Please wait.");
         }
         if (detailReuseRunning)
-            ImGui::TextDisabled("Bottleneck reuse: off while Reuse detail between frames runs");
+            ImGui::TextDisabled(OptiI18n::Text("Bottleneck reuse: off while Reuse detail between frames runs"));
         else if (engineRuns)
         {
             const auto counters = DlssNr::Engine::Route().GetCounters();
             if (engineReuses)
-                ImGui::TextDisabled("Bottleneck reuse (%s): %s, %u reused, %u computed",
+                ImGui::TextDisabled(OptiI18n::Text("Bottleneck reuse (%s): %s, %u reused, %u computed"),
                                     DlssNr::EngineRules::KindLabel(engineKind), vitReuse ? "every other frame" : "off",
                                     counters.reuses, counters.saves + counters.plain);
             else
-                ImGui::TextDisabled("Bottleneck reuse (%s): not available, every frame runs in full",
+                ImGui::TextDisabled(OptiI18n::Text("Bottleneck reuse (%s): not available, every frame runs in full"),
                                     DlssNr::EngineRules::KindLabel(engineKind));
         }
         else if (DlssNrNative::VitPlainKernels() ? vitReusePlain : vitReuse)
-            ImGui::TextUnformatted((std::string(OptiI18n::Text("Bottleneck reuse: ")) + DlssNrNative::VitStatus()).c_str());
+            ImGui::TextUnformatted(VitStatusText().c_str());
 
         ImGui::Spacing();
         detailReuse = RenderDetailReuseToggle(config);
@@ -6189,16 +6189,17 @@ static void SkinReaderAdvice(Config* config, const char* prefix, const char* nee
     switch (SkinReaderNow(config))
     {
     case DlssNrSkinMask::ReaderState::GaveUp:
-        TextWrappedColoured(kWarnAmber, "%s%s.", prefix, DlssNrSkinMask::ReaderGaveUpText());
+        TextWrappedColoured(kWarnAmber, OptiI18n::Text("%s%s."), OptiI18n::Text(prefix),
+                            OptiI18n::Text(DlssNrSkinMask::ReaderGaveUpText()));
         break;
     case DlssNrSkinMask::ReaderState::NeedsRestart:
         TextWrappedColoured(kWarnAmber,
-                            "%sRestart the game: \"Read skin from the model\" is on now but was off at "
-                            "start.",
-                            prefix);
+                            OptiI18n::Text("%sRestart the game: \"Read skin from the model\" is on now but was off at "
+                                           "start."),
+                            OptiI18n::Text(prefix));
         break;
     default:
-        TextWrappedColoured(kWarnAmber, "%s%s", prefix, needsBox);
+        TextWrappedColoured(kWarnAmber, OptiI18n::Text("%s%s"), OptiI18n::Text(prefix), OptiI18n::Text(needsBox));
         break;
     }
 }
@@ -6446,8 +6447,8 @@ static void RenderPassesPage(Config* config, float menuResScale)
             TextWrappedColoured(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), OptiI18n::Text("Mask in use: %s"),
                                 OptiI18n::Text(DlssNrSkinMask::WhyText(why, SkinReaderNow(config))));
         else
-            ImGui::TextDisabled("Mask in use: shown once Neural Rendering has run with the controls on");
-        ImGui::TextDisabled(OptiI18n::Text("Model mask reader: %s"), ModelTap::Status().c_str());
+            ImGui::TextDisabled(OptiI18n::Text("Mask in use: shown once Neural Rendering has run with the controls on"));
+        ImGui::TextDisabled(OptiI18n::Text("Model mask reader: %s"), OptiI18n::Text(ModelTap::Status().c_str()));
 
         float stability = DlssNrSkinMask::ClampStability(config->DlssNrSkinMaskStability.value_or_default());
         if (ImGui::SliderFloat("Mask stability", &stability, 0.0f, 1.0f, "%.2f"))
@@ -6631,9 +6632,10 @@ static void RenderPassesPage(Config* config, float menuResScale)
         // one the skin values go nowhere and everything takes the non-skin ones
         const auto lookMask = (DlssNrSkinMask::LookMask) DlssNrSkinMask::gStatusLookMask.load();
         // With several passes the values are the first following pass's (pass 1 when every pass is chosen)
-        char modelGets[48] = "Model gets";
+        char modelGets[48];
+        std::snprintf(modelGets, sizeof(modelGets), "%s", OptiI18n::Text("Model gets"));
         if (DlssNrRegionLook::gStatusPasses.load() > 1)
-            std::snprintf(modelGets, sizeof(modelGets), "Model gets (pass %u of %u)",
+            std::snprintf(modelGets, sizeof(modelGets), OptiI18n::Text("Model gets (pass %u of %u)"),
                           std::max(1u, DlssNrRegionLook::gStatusChosenPass.load()),
                           DlssNrRegionLook::gStatusPasses.load());
         const ImVec4 disabledColour = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
@@ -6641,7 +6643,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
         // While the chosen pass is not built the look is not what the model gets: no values and no plain "on" (the
         // amber line above says which pass)
         if (runningNow && passState != DlssNrRegionLook::PassState::Ready)
-            TextWrappedColoured(disabledColour, "Per-region look: waiting for pass %u",
+            TextWrappedColoured(disabledColour, OptiI18n::Text("Per-region look: waiting for pass %u"),
                                 DlssNrRegionLook::gStatusChosenPass.load());
         else
         {
@@ -6668,6 +6670,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
                 ImGui::TextDisabled(OptiI18n::Text("%s: waiting for the look to run"), OptiI18n::Text(modelGets));
             TextWrappedColoured(disabledColour, OptiI18n::Text("Per-region look: %s"),
                                 OptiI18n::Text(DlssNrRegionLook::WhyText(regionWhy, SkinReaderNow(config))));
+        }
     }
 
     if (NrCard card("Skin and non-skin strength (final edit)", menuResScale, false); card.IsOpen())
@@ -6742,7 +6745,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
                            "it stays off, because that test also marks warm scenery.\n"
                            "Direct3D 12 only. With it on, keep Skin detail at 1 (both reduce skin detail).");
                 if (vulkanApi)
-                    ImGui::TextColored(kWarnAmber, "Skin softening: Direct3D 12 only, not available on this API");
+                    ImGui::TextColored(kWarnAmber, OptiI18n::Text("Skin softening: Direct3D 12 only, not available on this API"));
                 else if (!tapOn)
                     SkinReaderAdvice(config, "Skin softening: ",
                                      "needs \"Read skin from the model\" in the Skin mask card: turn "
@@ -6751,7 +6754,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
                 {
                     const auto why = (DlssNrSkinScatter::Why) DlssNrSkinScatter::gStatusWhy.load();
                     if (!DlssNrSkinScatter::gStatusSeen.load())
-                        ImGui::TextDisabled("Skin softening: waiting for the first frame");
+                        ImGui::TextDisabled(OptiI18n::Text("Skin softening: waiting for the first frame"));
                     else if (why == DlssNrSkinScatter::Why::Preparing)
                         ImGui::TextDisabled(OptiI18n::Text("Skin softening: %s"), DlssNrSkinScatter::WhyText(why));
                     else if (why == DlssNrSkinScatter::Why::NoModelMask)
@@ -6761,13 +6764,14 @@ static void RenderPassesPage(Config* config, float menuResScale)
                             OptiI18n::Text(DlssNrSkinMask::WhyText((DlssNrSkinMask::Why) DlssNrSkinMask::gStatusWhy.load(),
                                                                    SkinReaderNow(config))));
                     else if (why != DlssNrSkinScatter::Why::On)
-                        ImGui::TextColored(kWarnAmber, "Skin softening: %s", DlssNrSkinScatter::WhyText(why));
+                        ImGui::TextColored(kWarnAmber, OptiI18n::Text("Skin softening: %s"),
+                                           OptiI18n::Text(DlssNrSkinScatter::WhyText(why)));
                     else
                         ImGui::TextDisabled(OptiI18n::Text("Skin softening: %s"), DlssNrSkinScatter::WhyText(why));
                     if (config->DlssNrSkinDetail.value_or_default() < 1.0f - 1e-3f &&
                         config->DlssNrSkinProtection.value_or_default())
-                        ImGui::TextColored(kWarnAmber,
-                                           "Skin detail is below 1: with Skin softening on both reduce skin detail");
+                            ImGui::TextColored(kWarnAmber,
+                                               OptiI18n::Text("Skin detail is below 1: with Skin softening on both reduce skin detail"));
                 }
 
                 const bool scatterOff = scatterUnavailable || !scatter;

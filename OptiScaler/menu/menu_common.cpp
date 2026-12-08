@@ -7728,7 +7728,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
     if (fakeHdrActive)
     {
         // FAKE HDR ─────────────────
-        ImGui::SeparatorText("Fake HDR");
+        ImGui::SeparatorText(OptiI18n::Text("Fake HDR"));
 
         if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Enabled##fakehdr", &fakeHdr))
             config->FakeHdrEnabled = fakeHdr;

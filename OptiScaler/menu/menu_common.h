@@ -102,7 +102,7 @@ class ScopedCollapsingHeader
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, MenuStyle::CardHeaderActiveColor());
         }
 
-        _headerOpen = ImGui::CollapsingHeader(OptiI18n::Text(label), flags);
+        _headerOpen = ImGui::CollapsingHeader(OptiI18n::Label(label), flags);
 
         if (cardColours)
             ImGui::PopStyleColor(3);
