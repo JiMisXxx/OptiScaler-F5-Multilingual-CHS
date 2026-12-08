@@ -114,6 +114,9 @@ struct OwnedDevice
 // How long a create waits for the old weights to leave the GPU before it runs anyway (a feature of the plugin that the
 // game keeps alive would otherwise hold it for ever)
 constexpr std::chrono::milliseconds kHoldLimit { 3000 };
+// A hold nobody asked about for this long was interrupted (Neural Rendering turned off, the feature gone): the next
+// need starts a new wait instead of continuing the old start time.
+constexpr std::chrono::milliseconds kHoldGap { 2000 };
 
 // The router never holds its lock across a call into the engine or the forwarder: a create or an evaluation can take a
 // long time, and the menu reads these answers every frame.
@@ -444,6 +447,9 @@ class Router
             _holding = false;
             return false;
         }
+        if (_holding && now - _holdLast > kHoldGap)
+            _holding = false;
+        _holdLast = now;
         if (!_holding)
         {
             _holding = true;
@@ -641,7 +647,7 @@ class Router
     std::map<std::pair<uintptr_t, ID3D12Device*>, Plugin> _devices;              // (plugin id, device) -> that plugin
     std::map<std::pair<uintptr_t, ID3D12Device*>, std::set<int>> _deviceWeights; // weights each plugin keeps per device
     bool _holding = false, _holdGaveUp = false;
-    std::chrono::steady_clock::time_point _holdSince {};
+    std::chrono::steady_clock::time_point _holdSince {}, _holdLast {};
     unsigned _holdsGivenUp = 0;
     std::vector<Retired> _retired;
     std::string _reason, _lastError;

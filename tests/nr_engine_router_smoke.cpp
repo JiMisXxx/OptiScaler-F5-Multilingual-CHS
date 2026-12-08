@@ -344,6 +344,17 @@ int main()
         CHECK(!r.HoldCreate(dev, 1, t0 + seconds(16)));
         r.SetWeights(3);
         CHECK(r.HoldCreate(dev, 1, t0 + seconds(17)));
+        // a hold that timed out or was interrupted (Neural Rendering turned off during it, so nobody asked) must not
+        // leave its start time behind: the next change of weights gets its own full wait
+        r.SetWeights(2);
+        CHECK(!r.HoldCreate(dev, 1, t0 + seconds(30)));
+        r.SetWeights(3);
+        CHECK(r.HoldCreate(dev, 1, t0 + seconds(100)));                   // starts a hold
+        CHECK(r.HoldCreate(dev, 1, t0 + seconds(100) + milliseconds(500)));
+        // nobody asks for a minute (Neural Rendering off), then it is needed again
+        CHECK(r.HoldCreate(dev, 1, t0 + seconds(160)));                   // a new wait, not the old one run out
+        CHECK(r.HoldCreate(dev, 1, t0 + seconds(162)));
+        CHECK(!r.HoldCreate(dev, 1, t0 + seconds(164)) && r.HoldsGivenUp() == 2);
         r.Release(b);
         // a plugin that frees its weights with the feature never holds
         Router q;
