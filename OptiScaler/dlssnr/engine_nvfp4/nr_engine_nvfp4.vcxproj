@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <!--
-    The NVFP4 Neural Rendering engine plugin: shim.cpp is ours, wilsjo/ is a third party's host copied
+    The NVFP4, INT8 and FP8 Neural Rendering engine plugin: shim.cpp is ours, wilsjo/ is a third party's host copied
     unmodified (GPL-3.0, see wilsjo/SOURCE.txt). Self-contained: no precompiled header, no OptiScaler headers, static runtime.
     Build on its own:  MSBuild nr_engine_nvfp4.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=<repo root>\
     Not part of OptiScaler.sln yet.

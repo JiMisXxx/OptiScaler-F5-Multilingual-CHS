@@ -5,7 +5,12 @@
 //            CORRUPTION messages. Reports the video memory this process holds before the first round and after each.
 //   formats  one picture through the engine with each supported colour / output format; compares with RGBA16F in and
 //   out.
-// build: cl /O2 /MD /EHsc /std:c++20 life.cpp d3d12.lib dxgi.lib dxguid.lib
+//   run      one picture (--in a DX10 .dds, or synthetic) through one feature for --frames frames: GPU time per
+//            evaluation, the last output (--out raw RGB floats) and its CRC32 (run it in several processes to see that
+//            the output does not change). --kind 0|1|2 tells a plugin NVFP4 / INT8 / FP8 (nr_engine_set_kind).
+//   multi    --plugins "dll|pack|kind|set;..." several plugin DLLs (one copy each) alive in one process.
+// build (from the repo root, vcvars64 on): cl /O2 /MD /EHsc /std:c++20 /utf-8 /IOptiScaler\dlssnr /Iexternal\nvapi
+//   OptiScaler\dlssnr\engine_nvfp4\tests\life.cpp d3d12.lib dxgi.lib dxguid.lib
 #define NOMINMAX
 #include <windows.h>
 #include <d3d12.h>
@@ -52,6 +57,7 @@ const char*(__cdecl* status)();
 int(__cdecl* owns)(void*);
 int(__cdecl* counters)(void*, unsigned long long*, unsigned long long*, unsigned long long*);
 void(__cdecl* setLog)(void (*)(const char*));
+int(__cdecl* setKind)(int);
 unsigned long long(__cdecl* retireIdle)(ID3D12Device*, unsigned, unsigned);
 void(__cdecl* freeRetired)(ID3D12Device*, unsigned long long);
 bool Load(const wchar_t* path)
@@ -76,6 +82,7 @@ bool Load(const wchar_t* path)
     setLog = (decltype(setLog)) P("nr_engine_set_log");
     retireIdle = (decltype(retireIdle)) P("nr_engine_retire_idle");
     freeRetired = (decltype(freeRetired)) P("nr_engine_free_retired");
+    setKind = (decltype(setKind)) P("nr_engine_set_kind");
     return create && eval && release && error && configure && setReuse && releaseDevice && status && owns && counters &&
            setLog;
 }
@@ -778,8 +785,8 @@ static int ModeRouter(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h, int 
             ++fails;
         }
         // the device is given back once the last engine feature is gone and the GPU is done with it
-        for (ID3D12Device* d : router.TakeDevices())
-            Eng::releaseDevice(d);
+        for (const auto& owned : router.TakeDevices())
+            Eng::releaseDevice(owned.device);
         const UINT64 mem = g.Memory();
         if (s == 1)
             warm = mem;
@@ -942,8 +949,8 @@ static int ModeSizes(Gpu& g, const wchar_t* pack, int set, int count, int frames
         for (const auto& r : router.TakeRetired())
             if (Eng::freeRetired)
                 Eng::freeRetired(r.device, r.ticket); // (this harness's reference function does nothing)
-        for (ID3D12Device* d : router.TakeDevices())
-            Eng::releaseDevice(d);
+        for (const auto& owned : router.TakeDevices())
+            Eng::releaseDevice(owned.device);
         last = g.Memory();
         if (i == 7)
             afterEight = last;
@@ -1030,8 +1037,8 @@ static int ModeMapped(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h, int 
             printf("   evaluate refused: %s\n", router.LastError().c_str());
         router.Release(feat);
         g.WaitFor(g.Signal());
-        for (ID3D12Device* d : router.TakeDevices())
-            Eng::releaseDevice(d);
+        for (const auto& owned : router.TakeDevices())
+            Eng::releaseDevice(owned.device);
         return ok;
     };
     std::vector<uint8_t> ref, mapped, direct;
@@ -1163,8 +1170,8 @@ static int ModeCrop(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h, int fr
         auto out = ReadTexture(g, output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         router.Release(feat);
         g.WaitFor(g.Signal());
-        for (ID3D12Device* d : router.TakeDevices())
-            Eng::releaseDevice(d);
+        for (const auto& owned : router.TakeDevices())
+            Eng::releaseDevice(owned.device);
         return out;
     };
     const auto a = run(false), b = run(true), c2 = run(false);
@@ -1237,8 +1244,8 @@ static int ModeFail(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h)
     flight.clear();
     router.Release(feat);
     g.WaitFor(g.Signal());
-    for (ID3D12Device* d : router.TakeDevices())
-        Eng::releaseDevice(d);
+    for (const auto& owned : router.TakeDevices())
+        Eng::releaseDevice(owned.device);
     void* next = router.Create(nullptr, nullptr, g.dev.Get(), nullptr, nullptr, w, h, 1, 1.f, 0, 1.f, 0.f, -1.f, 1, 1);
     check(next && !router.Owns(next), "the next create is Base (the forwarder)");
     router.Release(next);
@@ -1248,10 +1255,364 @@ static int ModeFail(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h)
     return (!fails && !errors) ? 0 : 1;
 }
 
+// ---- engine kinds: run (timing, output, repeatability) and multi (several plugin DLLs live at once)
+// ---------------------------------------------------------------------------------------------------------------
+static uint32_t Crc32(const uint8_t* p, size_t n, uint32_t crc = 0xFFFFFFFFu)
+{
+    static uint32_t table[256];
+    static bool made = false;
+    if (!made)
+    {
+        for (uint32_t i = 0; i < 256; ++i)
+        {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        made = true;
+    }
+    for (size_t i = 0; i < n; ++i)
+        crc = table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    return crc;
+}
+
+// A picture from a DX10 .dds (R8G8B8A8_UNORM, what the earlier benches used) resized to w x h, or the synthetic one
+static void LoadPicture(const std::wstring& dds, UINT w, UINT h, std::vector<float>& rgb)
+{
+    if (dds.empty())
+    {
+        Picture(w, h, rgb);
+        return;
+    }
+    FILE* f = nullptr;
+    _wfopen_s(&f, dds.c_str(), L"rb");
+    if (!f)
+    {
+        fprintf(stderr, "cannot open %ls\n", dds.c_str());
+        exit(2);
+    }
+    uint8_t head[148];
+    fread(head, 1, sizeof head, f);
+    uint32_t sh = 0, sw = 0;
+    memcpy(&sh, head + 12, 4);
+    memcpy(&sw, head + 16, 4);
+    std::vector<uint8_t> px((size_t) sw * sh * 4);
+    fread(px.data(), 1, px.size(), f);
+    fclose(f);
+    rgb.resize((size_t) w * h * 3);
+    for (UINT y = 0; y < h; ++y)
+        for (UINT x = 0; x < w; ++x)
+        {
+            const float fx = (x + .5f) * sw / w - .5f, fy = (y + .5f) * sh / h - .5f;
+            const int x0 = std::clamp((int) std::floor(fx), 0, (int) sw - 1),
+                      y0 = std::clamp((int) std::floor(fy), 0, (int) sh - 1);
+            const int x1 = std::min(x0 + 1, (int) sw - 1), y1 = std::min(y0 + 1, (int) sh - 1);
+            const float ax = std::clamp(fx - x0, 0.f, 1.f), ay = std::clamp(fy - y0, 0.f, 1.f);
+            for (int k = 0; k < 3; ++k)
+            {
+                auto at = [&](int xx, int yy) { return px[((size_t) yy * sw + xx) * 4 + k] / 255.f; };
+                rgb[((size_t) y * w + x) * 3 + k] = (at(x0, y0) * (1 - ax) + at(x1, y0) * ax) * (1 - ay) +
+                                                    (at(x0, y1) * (1 - ax) + at(x1, y1) * ax) * ay;
+            }
+        }
+}
+
+// GPU time of each evaluation (timestamps around it on the direct queue)
+struct Timer
+{
+    ComPtr<ID3D12QueryHeap> heap;
+    ComPtr<ID3D12Resource> readback;
+    UINT count = 0;
+    void Init(Gpu& g, UINT frames)
+    {
+        count = frames * 2;
+        D3D12_QUERY_HEAP_DESC qd {};
+        qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        qd.Count = count;
+        CHECK(g.dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&heap)));
+        readback = Buf(g, count * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+};
+
+static int ModeRun(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h, int frames, const std::wstring& dds,
+                   const std::wstring& outFile, const std::wstring& csv)
+{
+    std::vector<float> pic;
+    LoadPicture(dds, w, h, pic);
+    auto colour =
+        Tex(g, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    Upload(g, colour.Get(), Pack(pic, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT), D3D12_RESOURCE_STATE_COPY_DEST,
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto motion = Tex(g, w, h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    Upload(g, motion.Get(), std::vector<uint8_t>((size_t) w * h * 4, 0), D3D12_RESOURCE_STATE_COPY_DEST,
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto output = Tex(g, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (!Eng::configure(pack, set))
+    {
+        printf("configure failed: %s\n", Eng::error());
+        return 1;
+    }
+    void* feat = Eng::create(nullptr, nullptr, g.dev.Get(), nullptr, nullptr, w, h, 1, 1.f, 0, 1.f, 0.f, -1.f, 1, 1);
+    if (!feat)
+    {
+        printf("create failed: %s\n", Eng::error());
+        return 1;
+    }
+    Timer t;
+    t.Init(g, (UINT) frames);
+    std::vector<ComPtr<ID3D12CommandAllocator>> keep;
+    for (int f = 1; f <= frames; ++f)
+    {
+        ComPtr<ID3D12CommandAllocator> a;
+        ComPtr<ID3D12GraphicsCommandList> l;
+        CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)));
+        CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l)));
+        l->EndQuery(t.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (UINT) (f - 1) * 2);
+        Eng::setReuse(0); // every frame in full: what the kinds without Reuse do, and the fair figure for the others
+        const int rc = Eng::eval(l.Get(), feat, nullptr, colour.Get(), nullptr, motion.Get(), output.Get(), w, h, w, h,
+                                 w, h, 0, 0, 0, 0, 0, f == 1 ? 1 : 0, 1.f, 0, 1.f, 0.f, -1.f, 1, 1.f, 1.f);
+        if (!rc)
+        {
+            printf("frame %d failed: %s\n", f, Eng::error());
+            return 1;
+        }
+        l->EndQuery(t.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (UINT) (f - 1) * 2 + 1);
+        if (f == frames)
+            l->ResolveQueryData(t.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, t.count, t.readback.Get(), 0);
+        l->Close();
+        ID3D12CommandList* c[] = { l.Get() };
+        g.q->ExecuteCommandLists(1, c);
+        g.WaitFor(g.Signal());
+        keep.push_back(a);
+    }
+    // the last output back to the CPU
+    D3D12_RESOURCE_DESC d = output->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT rows;
+    UINT64 rowBytes, total;
+    g.dev->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowBytes, &total);
+    auto rb = Buf(g, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    {
+        ComPtr<ID3D12CommandAllocator> a;
+        ComPtr<ID3D12GraphicsCommandList> l;
+        CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)));
+        CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l)));
+        Barrier(l.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dst {}, src {};
+        dst.pResource = rb.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = fp;
+        src.pResource = output.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        l->Close();
+        ID3D12CommandList* c[] = { l.Get() };
+        g.q->ExecuteCommandLists(1, c);
+        g.WaitFor(g.Signal());
+    }
+    uint8_t* p = nullptr;
+    rb->Map(0, nullptr, (void**) &p);
+    uint32_t crc = 0xFFFFFFFFu;
+    std::vector<float> outRgb((size_t) w * h * 3);
+    for (UINT y = 0; y < h; ++y)
+    {
+        crc = Crc32(p + (size_t) fp.Footprint.RowPitch * y, (size_t) w * 8, crc);
+        for (UINT x = 0; x < w; ++x)
+            Unpack(p + (size_t) fp.Footprint.RowPitch * y, x, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                   &outRgb[((size_t) y * w + x) * 3]);
+    }
+    rb->Unmap(0, nullptr);
+    crc ^= 0xFFFFFFFFu;
+    if (!outFile.empty())
+    {
+        FILE* f = nullptr;
+        _wfopen_s(&f, outFile.c_str(), L"wb");
+        fwrite(outRgb.data(), 4, outRgb.size(), f);
+        fclose(f);
+    }
+    // times
+    uint64_t* ts = nullptr;
+    t.readback->Map(0, nullptr, (void**) &ts);
+    UINT64 freq = 0;
+    g.q->GetTimestampFrequency(&freq);
+    std::vector<double> ms;
+    for (int f = 0; f < frames; ++f)
+        ms.push_back((double) (ts[f * 2 + 1] - ts[f * 2]) * 1000.0 / (double) freq);
+    t.readback->Unmap(0, nullptr);
+    std::vector<double> sorted(ms.begin() + std::min(3, frames - 1), ms.end());
+    std::sort(sorted.begin(), sorted.end());
+    const double med = sorted[sorted.size() / 2];
+    if (!csv.empty())
+    {
+        FILE* f = nullptr;
+        _wfopen_s(&f, csv.c_str(), L"ab");
+        fprintf(f, "%u,%u,%d,%.4f,%08X\n", w, h, set, med, crc);
+        fclose(f);
+    }
+    Eng::release(feat);
+    Eng::releaseDevice(g.dev.Get());
+    const UINT64 bad = g.Errors(true);
+    printf("RESULT run: %ux%u set %d frames %d median GPU ms (frames 4..) %.3f min %.3f; output crc32 %08X; D3D12 "
+           "debug-layer errors %llu\n",
+           w, h, set, frames, med, sorted.front(), crc, bad);
+    return bad ? 1 : 0;
+}
+
+// Several plugin DLLs in one process, each with its own copy and kind: features of all of them alive at the same time,
+// released in a rotating order behind a fence, each DLL asked to release the device after its last feature.
+struct Plug
+{
+    HMODULE m = nullptr;
+    Eng::Create create = nullptr;
+    Eng::Evaluate eval = nullptr;
+    void(__cdecl* release)(void*) = nullptr;
+    const char*(__cdecl* error)() = nullptr;
+    int(__cdecl* configure)(const wchar_t*, int) = nullptr;
+    int(__cdecl* setKind)(int) = nullptr;
+    void(__cdecl* releaseDevice)(ID3D12Device*) = nullptr;
+    std::wstring dll, pack;
+    int kind = 0, set = 0;
+};
+
+static int ModeMulti(Gpu& g, const std::wstring& specs, UINT w, UINT h, int rounds, int frames)
+{
+    std::vector<Plug> plugs;
+    size_t at = 0;
+    while (at < specs.size())
+    {
+        size_t end = specs.find(L';', at);
+        if (end == std::wstring::npos)
+            end = specs.size();
+        std::wstring item = specs.substr(at, end - at);
+        at = end + 1;
+        Plug p;
+        std::vector<std::wstring> part;
+        size_t s = 0;
+        while (true)
+        {
+            size_t bar = item.find(L'|', s);
+            part.push_back(item.substr(s, bar == std::wstring::npos ? bar : bar - s));
+            if (bar == std::wstring::npos)
+                break;
+            s = bar + 1;
+        }
+        if (part.size() != 4)
+        {
+            printf("spec must be dll|pack|kind|set\n");
+            return 1;
+        }
+        p.dll = part[0];
+        p.pack = part[1];
+        p.kind = _wtoi(part[2].c_str());
+        p.set = _wtoi(part[3].c_str());
+        p.m = LoadLibraryExW(p.dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!p.m)
+        {
+            printf("cannot load %ls\n", p.dll.c_str());
+            return 1;
+        }
+        auto P = [&](const char* n) { return GetProcAddress(p.m, n); };
+        p.create = (Eng::Create) P("dlssnr_call_create");
+        p.eval = (Eng::Evaluate) P("dlssnr_call_evaluate_v2");
+        p.release = (decltype(p.release)) P("dlssnr_call_release");
+        p.error = (decltype(p.error)) P("dlssnr_call_error");
+        p.configure = (decltype(p.configure)) P("nr_engine_configure");
+        p.setKind = (decltype(p.setKind)) P("nr_engine_set_kind");
+        p.releaseDevice = (decltype(p.releaseDevice)) P("nr_engine_release_device");
+        if (p.setKind)
+            p.setKind(p.kind);
+        else if (p.kind != 0)
+        {
+            printf("%ls has no nr_engine_set_kind\n", p.dll.c_str());
+            return 1;
+        }
+        plugs.push_back(p);
+    }
+    std::vector<float> pic;
+    Picture(w, h, pic);
+    auto colour =
+        Tex(g, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    Upload(g, colour.Get(), Pack(pic, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT), D3D12_RESOURCE_STATE_COPY_DEST,
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto motion = Tex(g, w, h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    Upload(g, motion.Get(), std::vector<uint8_t>((size_t) w * h * 4, 0), D3D12_RESOURCE_STATE_COPY_DEST,
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto output = Tex(g, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const UINT64 base = g.Memory();
+    int fails = 0;
+    double worst = 0;
+    UINT64 warm = 0;
+    for (int r = 1; r <= rounds; ++r)
+    {
+        std::vector<void*> feats(plugs.size(), nullptr);
+        // every plugin makes its feature: all alive together
+        for (size_t i = 0; i < plugs.size(); ++i)
+        {
+            if (!plugs[i].configure(plugs[i].pack.c_str(), plugs[i].set) ||
+                !(feats[i] = plugs[i].create(nullptr, nullptr, g.dev.Get(), nullptr, nullptr, w, h, 1, 1.f, 0, 1.f, 0.f,
+                                             -1.f, 1, 1)))
+            {
+                printf("round %d: plugin %zu create failed: %s\n", r, i, plugs[i].error());
+                return 1;
+            }
+        }
+        std::deque<Frame> flight;
+        for (int f = 1; f <= frames; ++f)
+            for (size_t i = 0; i < plugs.size(); ++i)
+            {
+                while (flight.size() >= 3)
+                {
+                    g.WaitFor(flight.front().fence);
+                    flight.pop_front();
+                }
+                Frame fr;
+                CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&fr.a)));
+                CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, fr.a.Get(), nullptr,
+                                               IID_PPV_ARGS(&fr.l)));
+                if (!plugs[i].eval(fr.l.Get(), feats[i], nullptr, colour.Get(), nullptr, motion.Get(), output.Get(), w,
+                                   h, w, h, w, h, 0, 0, 0, 0, 0, f == 1 ? 1 : 0, 1.f, 0, 1.f, 0.f, -1.f, 1, 1.f, 1.f))
+                {
+                    printf("round %d plugin %zu frame %d failed: %s\n", r, i, f, plugs[i].error());
+                    ++fails;
+                }
+                fr.l->Close();
+                ID3D12CommandList* c[] = { fr.l.Get() };
+                g.q->ExecuteCommandLists(1, c);
+                fr.fence = g.Signal();
+                flight.push_back(std::move(fr));
+            }
+        g.WaitFor(g.Signal());
+        flight.clear();
+        // released in a rotating order, each plugin's device objects after its own feature (here, the only one)
+        for (size_t k = 0; k < plugs.size(); ++k)
+        {
+            const size_t i = (k + (size_t) r) % plugs.size();
+            plugs[i].release(feats[i]);
+            plugs[i].releaseDevice(g.dev.Get());
+        }
+        const UINT64 mem = g.Memory();
+        if (r == 1)
+            warm = mem;
+        worst = std::max(worst, ((double) mem - (double) warm) / 1048576.0);
+        printf("round %2d: memory %+.1f MB vs before | errors so far %llu\n", r,
+               ((double) mem - (double) base) / 1048576.0, g.Errors(false));
+    }
+    const UINT64 bad = g.Errors(true);
+    printf("RESULT multi: %zu plugins, rounds %d; growth after round 1 at most %.1f MB (limit 16); D3D12 debug-layer "
+           "errors "
+           "%llu; failures %d => %s\n",
+           plugs.size(), rounds, worst, bad, fails, (!fails && !bad && worst <= 16.0) ? "PASS" : "FAIL");
+    return (!fails && !bad && worst <= 16.0) ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     std::wstring engine, pack, mode = L"life";
-    int set = 0, rounds = 10, frames = 16, reuse = 2;
+    int set = 0, rounds = 10, frames = 16, reuse = 2, kind = 0;
+    std::wstring dds, outFile, csv, plugins;
     UINT w = 2560, h = 1440;
     bool debug = true;
     for (int i = 1; i < argc; ++i)
@@ -1274,15 +1635,29 @@ int wmain(int argc, wchar_t** argv)
             reuse = _wtoi(nx().c_str());
         else if (a == L"--size")
             swscanf_s(nx().c_str(), L"%ux%u", &w, &h);
+        else if (a == L"--kind")
+            kind = _wtoi(nx().c_str());
+        else if (a == L"--in")
+            dds = nx();
+        else if (a == L"--out")
+            outFile = nx();
+        else if (a == L"--csv")
+            csv = nx();
+        else if (a == L"--plugins")
+            plugins = nx();
         else if (a == L"--nodebug")
             debug = false;
         else if (a == L"--verbose")
             gVerbose = true;
     }
-    if (engine.empty() || pack.empty())
+    if ((engine.empty() || pack.empty()) && mode != L"multi")
     {
-        fprintf(stderr, "usage: life --engine <dll> --pack <dir> [--mode life|formats] [--set 0] [--rounds 10] "
-                        "[--frames 16] [--reuse 2] [--size WxH] [--nodebug]\n");
+        fprintf(
+            stderr,
+            "usage: life --engine <dll> --pack <dir> [--mode life|formats|run|...] [--kind 0|1|2] [--set 0]\n"
+            "            [--rounds 10] [--frames 16] [--reuse 2] [--size WxH] [--in pic.dds] [--out f.rgbf] "
+            "[--nodebug]\n"
+            "       life --mode multi --plugins \"dll|pack|kind|set;dll|pack|kind|set\" [--size WxH] [--rounds 10]\n");
         return 1;
     }
     Gpu g;
@@ -1294,10 +1669,24 @@ int wmain(int argc, wchar_t** argv)
         a->GetDesc1(&d);
         wprintf(L"adapter: %s, debug layer %s\n", d.Description, debug ? L"on" : L"off");
     }
+    if (mode == L"multi")
+    {
+        const int rcMulti = ModeMulti(g, plugins, w, h, rounds, frames);
+        fflush(stdout);
+        ExitProcess(rcMulti);
+    }
     if (!Eng::Load(engine.c_str()))
         return 3;
     Eng::setLog(LogLine);
+    if (Eng::setKind)
+        Eng::setKind(kind); // a plugin of another kind than NVFP4 is told which one it is, before anything else
+    else if (kind != 0)
+    {
+        fprintf(stderr, "this plugin has no nr_engine_set_kind\n");
+        return 3;
+    }
     int rc = mode == L"ctx"       ? ModeCtx(g)
+             : mode == L"run"     ? ModeRun(g, pack.c_str(), set, w, h, frames, dds, outFile, csv)
              : mode == L"formats" ? ModeFormats(g, pack.c_str(), set, w, h, frames)
              : mode == L"router"  ? ModeRouter(g, pack.c_str(), set, w, h, rounds, frames)
              : mode == L"sizes"   ? ModeSizes(g, pack.c_str(), set, rounds, frames)

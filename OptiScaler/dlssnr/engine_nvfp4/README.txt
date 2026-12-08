@@ -1,20 +1,28 @@
-nr_engine_nvfp4: the NVFP4 Neural Rendering engine as a plugin DLL
+nr_engine_nvfp4: the NVFP4, INT8 and FP8 Neural Rendering engines as a plugin DLL
 ==========================================================================================================
 
 What it is
-  A third party's host (wilsjo/, GPL-3.0, copied unmodified, see wilsjo/SOURCE.txt) plus our shim (shim.cpp, vit_reuse.h).
-  The host records one whole Model A pass on the caller's command list from 4-bit kernels and weights the player supplies
-  (an "nvfp4" pack folder: host4, swin4, split4, vit4, prepost4, modelA, ffn_v2.cubin, net4_set10.txt, net4_set11.txt).
-  RTX 50 only. Nothing of NVIDIA's runtime is loaded.
+  A third party's host (wilsjo/, GPL-3.0, copied unmodified, v0.10.3.1, see wilsjo/SOURCE.txt) plus our shim (shim.cpp,
+  vit_reuse.h). The host records one whole Model A pass on the caller's command list from kernels and weights the player
+  supplies. Three kinds, picked by nr_engine_set_kind (no call means NVFP4); one build serves all of them, the engine sets
+  carry a copy of the DLL under a name per kind:
+    NVFP4  "nvfp4" pack folder (host4, swin4, split4, vit4, prepost4, modelA, ffn_v2.cubin, net4_set10/11.txt). RTX 50 only.
+           Has the ViT bottleneck reuse (nr_engine_set_reuse); it works through that host's 4-bit pass hook.
+    INT8   "int8" pack folder (modelA_i8.plan, int8_set<N>.bin/.txt). RTX 30 and newer. No reuse: every frame runs whole.
+    FP8    "fp8" pack folder (modelA_fp8.plan, fp8_set<N>.bin/.txt). RTX 30 and newer (RTX 40 runs the sm89 code, with the
+           host's per-file fallback to sm86). No reuse.
+  Nothing of NVIDIA's runtime is loaded. INT8 and FP8 never turn the 4-bit layers on.
 
 Exports (C, __cdecl)
   dlssnr_call_create / dlssnr_call_evaluate_v2 / dlssnr_call_release / dlssnr_call_error
       the forwarder's own shapes (OptiScaler/dlssnr/forwarder/dlssnr_forwarder.cpp), so the pipeline calls them the same way
-  nr_engine_configure(packDir, weightSet)   pack folder and weight set (0 Original, 10 2xPass, 11 3xPass) for the next create
+  nr_engine_set_kind(kind)                  0 NVFP4, 1 INT8, 2 FP8; once, before the first create (refused after that)
+  nr_engine_configure(packDir, weightSet)   pack folder and weight set for the next create (NVFP4 0/10/11, INT8 1-4,
+                                            FP8 5, 6)
   nr_engine_owns(feature)                   1 when this DLL made the feature (route evaluate / release by it)
   nr_engine_set_driver_query(query)         the driver's own nvapi_QueryInterface where the process hooks it (before the first create)
   nr_engine_release_device(device)          after the last feature of a device is released and the GPU is done with it
-  nr_engine_set_reuse(mode)                 the next evaluation on this thread: 0 compute, keep nothing; 1 reuse the ViT
+  nr_engine_set_reuse(mode)                 NVFP4 only; the next evaluation on this thread: 0 compute, keep nothing; 1 reuse the ViT
                                             bottleneck; 2 compute and keep it for a later 1. Consumed by that evaluation.
   nr_engine_status()                        one line of text for the menu
   nr_engine_set_log(fn), nr_engine_reuse_counters(feature, ...)   logging and test counters
@@ -24,7 +32,9 @@ Build (not part of OptiScaler.sln yet)
   MSBuild OptiScaler\dlssnr\engine_nvfp4\nr_engine_nvfp4.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=<repo root>\
   -> x64\Release\nr_engine_nvfp4\nr_engine_nvfp4.dll
 
-GPU test (needs an RTX 50 and the pack folder; checks D3D12 debug layer errors and video memory)
+GPU test (needs a GPU the kind supports and the pack folder; checks D3D12 debug layer errors and video memory)
+  --kind nvfp4|int8|fp8 picks the engine; --mode run times GPU evaluations and prints the output CRC32 (--in a DX10 RGBA8
+  .dds, --out, --csv); --mode multi keeps several plugin DLLs alive (--plugins "dll|pack|kind|set;...")
   cl /O2 /MD /EHsc /std:c++20 tests\life.cpp d3d12.lib dxgi.lib dxguid.lib
   life.exe --engine <dll> --pack <nvfp4 pack folder> --mode life
   life.exe --engine <dll> --pack <nvfp4 pack folder> --mode formats --size 1280x720
