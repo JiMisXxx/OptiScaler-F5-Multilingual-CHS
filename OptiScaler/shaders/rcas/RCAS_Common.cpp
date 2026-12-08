@@ -41,6 +41,9 @@ void RCAS_Common::SetTimedShader(SharpenShader InShader)
     case SharpenShader::BabaNeural:
         name = "Neural (BaBa)";
         break;
+    case SharpenShader::OptiSharpen:
+        name = "OptiSharpen";
+        break;
     default:
         break;
     }
@@ -111,4 +114,34 @@ void RCAS_Common::FillMotionConstants(InternalConstantsBaba& OutConstants, const
         (OutConstants.MotionWidth == OutConstants.OutputWidth && OutConstants.MotionHeight == OutConstants.OutputHeight)
             ? 1
             : 0;
+}
+
+const char* RCAS_Common::OptiVariantName(int InVariant)
+{
+    switch (InVariant)
+    {
+    case 0:
+        return "Natural fp32";
+    case 1:
+        return "Crisp fp32";
+    case 2:
+        return "Natural fp16 packed";
+    case 3:
+        return "Crisp fp16 packed";
+    default:
+        return "Natural fp32";
+    }
+}
+
+void RCAS_Common::FillMotionConstantsOpti(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants)
+{
+    // Same parameter block, strength mapping, clamp and motion values as Neural (BaBa)
+    FillMotionConstants(OutConstants, InConstants);
+
+    OutConstants.EdgeResponse = 0.0f;
+    OutConstants.Model = std::clamp(Config::Instance()->OptiSharpenModel.value_or_default(), 0, 3) & 1;
+    OutConstants.ViewMode = std::clamp(Config::Instance()->OptiSharpenDebugView.value_or_default(), 0, 2);
+
+    // The shader's maths is the same for SDR and HDR
+    OutConstants.HdrInput = 0;
 }

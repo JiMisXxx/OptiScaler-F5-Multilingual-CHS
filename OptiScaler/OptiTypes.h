@@ -96,7 +96,8 @@ enum class SharpenShader
     RCAS,
     DepthAware,
     LocalContrastDepthAware,
-    BabaNeural
+    BabaNeural,
+    OptiSharpen
 };
 
 enum class FSR4Support : uint8_t

@@ -536,7 +536,13 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
     mean /= 9.0;
 
-    float rawResidual = Model == 0 ? RunNetA(taps) - RunNetFlatA(mean) : RunNetB(taps) - RunNetFlatB(mean);
+    // A real branch: with ?: the fxc builds (D3D12 and D3D11) run both networks for every pixel
+    float rawResidual;
+
+    [branch] if (Model == 0)
+        rawResidual = RunNetA(taps) - RunNetFlatA(mean);
+    else
+        rawResidual = RunNetB(taps) - RunNetFlatB(mean);
     float normalizedResidual = saturate(abs(rawResidual) * 2.63); // 2.63 ~ 1/0.38
 
     if (ViewMode == 2)

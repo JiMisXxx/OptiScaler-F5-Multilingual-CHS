@@ -7,6 +7,8 @@
 #include "precompile/da_das_sharpen_Shader_Dx11.h"
 #include "precompile/da_rcas_sharpen_Shader_Dx11.h"
 #include "precompile/baba_neural_sharpen_Shader_Dx11.h"
+#include "precompile/opti_sharpen_fp32_natural_Shader_Dx11.h"
+#include "precompile/opti_sharpen_fp32_crisp_Shader_Dx11.h"
 
 #include <Config.h>
 
@@ -277,6 +279,86 @@ bool RCAS_Dx11::DispatchBaba(ID3D11Device* InDevice, ID3D11DeviceContext* InCont
     return true;
 }
 
+ID3D11ComputeShader* RCAS_Dx11::EnsureOptiShader(ID3D11Device* InDevice, int InModel)
+{
+    int model = InModel & 1;
+    if (_computeShaderOpti[model] != nullptr)
+        return _computeShaderOpti[model];
+    if (_optiShaderAttempted[model] || InDevice == nullptr)
+        return nullptr;
+
+    _optiShaderAttempted[model] = true;
+
+    const unsigned char* bytecode = (model == 1) ? opti_sharpen_fp32_crisp_cso : opti_sharpen_fp32_natural_cso;
+    size_t bytecodeSize = (model == 1) ? sizeof(opti_sharpen_fp32_crisp_cso) : sizeof(opti_sharpen_fp32_natural_cso);
+
+    HRESULT result = CreateComputeShader(InDevice, _computeShaderOpti[model], reinterpret_cast<const void*>(bytecode),
+                                         bytecodeSize, nullptr);
+    if (FAILED(result))
+    {
+        LOG_ERROR("[{0}] CreateComputeShader error for OptiSharpen ({1}): {2:X}", _name, OptiVariantName(model),
+                  result);
+        _computeShaderOpti[model] = nullptr;
+    }
+
+    return _computeShaderOpti[model];
+}
+
+bool RCAS_Dx11::DispatchOpti(ID3D11ComputeShader* InShader, ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
+                             ID3D11Texture2D* InResource, ID3D11Texture2D* InMotionVectors, RcasConstants InConstants,
+                             ID3D11Texture2D* OutResource)
+{
+    (void) InDevice;
+
+    if (InShader == nullptr || !InitializeViews(InResource, InMotionVectors, OutResource))
+        return false;
+
+    InternalConstantsBaba constants {};
+
+    D3D11_TEXTURE2D_DESC outDesc {};
+    OutResource->GetDesc(&outDesc);
+    D3D11_TEXTURE2D_DESC mvsDesc {};
+    InMotionVectors->GetDesc(&mvsDesc);
+
+    constants.OutputWidth = (uint32_t) outDesc.Width;
+    constants.OutputHeight = outDesc.Height;
+    constants.MotionWidth = (uint32_t) mvsDesc.Width;
+    constants.MotionHeight = mvsDesc.Height;
+
+    FillMotionConstantsOpti(constants, InConstants);
+
+    D3D11_MAPPED_SUBRESOURCE mappedResource;
+    auto hr = InContext->Map(_constantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);
+    if (FAILED(hr))
+    {
+        LOG_ERROR("[{0}] Map error {1:x}", _name, hr);
+
+        if (hr == DXGI_ERROR_DEVICE_REMOVED && _device != nullptr)
+            Util::GetDeviceRemovedReason(_device);
+
+        return false;
+    }
+
+    memcpy(mappedResource.pData, &constants, sizeof(constants));
+    InContext->Unmap(_constantBuffer, 0);
+
+    InContext->CSSetShader(InShader, nullptr, 0);
+    InContext->CSSetConstantBuffers(0, 1, &_constantBuffer);
+
+    ID3D11ShaderResourceView* srvs[2] = { _srvInput, _srvMotionVectors };
+    InContext->CSSetShaderResources(0, 2, srvs);
+    InContext->CSSetUnorderedAccessViews(0, 1, &_uavOutput, nullptr);
+
+    InContext->Dispatch((constants.OutputWidth + 15) / 16, (constants.OutputHeight + 15) / 16, 1);
+
+    ID3D11UnorderedAccessView* nullUAV = nullptr;
+    InContext->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+    ID3D11ShaderResourceView* nullSRV[2] = { nullptr, nullptr };
+    InContext->CSSetShaderResources(0, 2, nullSRV);
+
+    return true;
+}
+
 bool RCAS_Dx11::Dispatch(ID3D11Device* InDevice, ID3D11DeviceContext* InContext, ID3D11Texture2D* InResource,
                          ID3D11Texture2D* InMotionVectors, RcasConstants InConstants, ID3D11Texture2D* OutResource,
                          ID3D11Texture2D* InDepth)
@@ -312,9 +394,29 @@ bool RCAS_Dx11::Dispatch(ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
         sharpnessShader = SharpenShader::RCAS;
     }
 
+    ID3D11ComputeShader* optiShader = nullptr;
+    if (sharpnessShader == SharpenShader::OptiSharpen)
+    {
+        int model = std::clamp(Config::Instance()->OptiSharpenModel.value_or_default(), 0, 3) & 1;
+        optiShader = EnsureOptiShader(InDevice, model);
+        if (optiShader == nullptr)
+        {
+            if (!_optiFallbackLogged)
+            {
+                LOG_WARN("[{0}] OptiSharpen is not available, using RCAS", _name);
+                _optiFallbackLogged = true;
+            }
+            sharpnessShader = SharpenShader::RCAS;
+        }
+    }
+
     SetTimedShader(sharpnessShader);
 
-    if (sharpnessShader == SharpenShader::BabaNeural)
+    if (sharpnessShader == SharpenShader::OptiSharpen)
+    {
+        return DispatchOpti(optiShader, InDevice, InContext, InResource, InMotionVectors, InConstants, OutResource);
+    }
+    else if (sharpnessShader == SharpenShader::BabaNeural)
     {
         return DispatchBaba(InDevice, InContext, InResource, InMotionVectors, InConstants, OutResource);
     }
@@ -407,6 +509,8 @@ RCAS_Dx11::~RCAS_Dx11()
     SAFE_RELEASE(_computeShaderDA);
     SAFE_RELEASE(_computeShaderDASDA);
     SAFE_RELEASE(_computeShaderBaba);
+    SAFE_RELEASE(_computeShaderOpti[0]);
+    SAFE_RELEASE(_computeShaderOpti[1]);
     SAFE_RELEASE(_srvMotionVectors);
     SAFE_RELEASE(_srvDepth);
 
