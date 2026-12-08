@@ -4,6 +4,7 @@
 // and its off switch at 1, a saved result whose list was discarded is not reused, devices handed over once.
 #include "../OptiScaler/dlssnr/DlssNr_EngineRouter.h"
 
+#include <algorithm>
 #include <cstdio>
 
 using namespace DlssNr::EngineRouter;
@@ -128,9 +129,164 @@ static void Reset()
     g_error = "";
 }
 
+// Two plugins at once (an NVFP4 set and an INT8 set, each with its own copy of its DLL): the stubs count per plugin
+template <int N> struct PluginStub
+{
+    static inline int creates = 0, evals = 0, releases = 0, setReuseCalls = 0, releasedDevices = 0, retireCalls = 0,
+                      freed = 0;
+    static inline std::vector<int> modes;
+    static inline int mode = 0;
+    static inline unsigned long long ticket = 0;
+    static inline std::vector<void*> made;
+    static void Reset()
+    {
+        creates = evals = releases = setReuseCalls = releasedDevices = retireCalls = freed = 0;
+        modes.clear();
+        mode = 0;
+        ticket = 0;
+        made.clear();
+    }
+    static void* __cdecl Create(const wchar_t*, const wchar_t*, ID3D12Device*, ID3D12GraphicsCommandList*, void*,
+                                unsigned, unsigned, int, float, int, float, float, float, int, int)
+    {
+        ++creates;
+        void* f = (void*) (intptr_t) (0x100000 * N + 0x10 * creates);
+        made.push_back(f);
+        return f;
+    }
+    static int __cdecl Eval(ID3D12GraphicsCommandList*, void* f, void*, ID3D12Resource*, ID3D12Resource*,
+                            ID3D12Resource*, ID3D12Resource*, unsigned, unsigned, unsigned, unsigned, unsigned,
+                            unsigned, unsigned, unsigned, unsigned, unsigned, int, int, float, int, float, float, float,
+                            int, float, float)
+    {
+        // a plugin is only ever asked to run a feature it made
+        if (std::find(made.begin(), made.end(), f) == made.end())
+            ++failures;
+        ++evals;
+        modes.push_back(mode);
+        return 1;
+    }
+    static void __cdecl Release(void* f)
+    {
+        if (std::find(made.begin(), made.end(), f) == made.end())
+            ++failures;
+        ++releases;
+    }
+    static int Configure(const wchar_t*, int) { return 1; }
+    static void SetReuse(int m)
+    {
+        ++setReuseCalls;
+        mode = m;
+    }
+    static void ReleaseDevice(ID3D12Device*) { ++releasedDevices; }
+    static unsigned long long RetireIdle(ID3D12Device*, unsigned, unsigned)
+    {
+        ++retireCalls;
+        return ticket;
+    }
+    static void FreeRetired(ID3D12Device*, unsigned long long) { ++freed; }
+    static Plugin Make(bool reuse)
+    {
+        Plugin p;
+        p.create = Create;
+        p.evaluate = Eval;
+        p.release = Release;
+        p.configure = Configure;
+        p.setReuse = SetReuse;
+        p.releaseDevice = ReleaseDevice;
+        p.retireIdle = RetireIdle;
+        p.freeRetired = FreeRetired;
+        p.id = (uintptr_t) N;
+        p.reuse = reuse;
+        return p;
+    }
+};
+
 int main()
 {
     ID3D12Device* const dev = (ID3D12Device*) 0x1234;
+
+    // Two plugins: a set switch leaves parked features of the old plugin, which still evaluate, release and free by
+    // the plugin that made them; devices and tickets are told apart by plugin
+    {
+        Reset();
+        PluginStub<1>::Reset();
+        PluginStub<2>::Reset();
+        Router r;
+        r.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+        r.SetWatcher(Watcher, AddRef);
+        const Plugin a = PluginStub<1>::Make(true), b = PluginStub<2>::Make(false);
+        r.SetPlugin(a);
+        r.SetState(true, true, L"C:\\pack\\nvfp4");
+        PluginStub<1>::ticket = 5;
+        void* fa = CreateOn(r, 1, dev);
+        CHECK(PluginStub<1>::creates == 1 && r.FeaturesOnDevice(dev, 1) == 1);
+        // the player switches to the INT8 set: the old feature is parked, a new one is made by the new plugin
+        r.SetPlugin(b);
+        r.SetState(true, true, L"C:\\pack\\int8");
+        PluginStub<1>::ticket = 0;
+        PluginStub<2>::ticket = 6;
+        void* fb = CreateOn(r, 1, dev);
+        CHECK(PluginStub<2>::creates == 1 && PluginStub<1>::creates == 1);
+        CHECK(r.FeaturesOnDevice(dev, 1) == 1 && r.FeaturesOnDevice(dev, 2) == 1 && r.FeaturesOnDevice(dev) == 1);
+        CHECK(r.EngineFeatures() == 2);
+        // the parked feature of the old plugin is still evaluated by it, the new one by the new plugin
+        r.SetHints({ 2, 0, false });
+        CHECK(Eval(r, fa) == 1 && PluginStub<1>::evals == 1 && PluginStub<2>::evals == 0);
+        CHECK(Eval(r, fb) == 1 && PluginStub<2>::evals == 1);
+        // the plugin that can reuse is asked, the one that cannot never is (and never keeps a result)
+        r.SetHints({ 2, 1, false });
+        Eval(r, fa);
+        Eval(r, fb);
+        CHECK((PluginStub<1>::modes == std::vector<int> { 2, 1 }));
+        CHECK((PluginStub<2>::modes == std::vector<int> { 0, 0 }) && PluginStub<2>::setReuseCalls == 0);
+        CHECK(PluginStub<1>::setReuseCalls == 4); // before and after each of its two evaluations
+        // devices: one entry per plugin and device
+        const auto taken = r.TakeDevices();
+        CHECK(taken.size() == 2 && taken[0].device == dev && taken[1].device == dev &&
+              taken[0].plugin.id != taken[1].plugin.id);
+        for (const auto& t : taken)
+            CHECK(r.GiveBackDevice(t)); // both features are alive: handed back
+        // tickets carry their plugin; dropping the old plugin's leaves the new one's
+        CHECK(r.DropRetiredFor(dev, 1) >= 1);
+        // the old plugin's feature goes: ITS device entry is idle, the new plugin's is not
+        r.Release(fa);
+        CHECK(PluginStub<1>::releases == 1 && PluginStub<2>::releases == 0);
+        const auto idle = r.TakeIdleDevices();
+        CHECK(idle.size() == 1 && idle[0].plugin.id == 1 && idle[0].plugin.releaseDevice == a.releaseDevice);
+        CHECK(r.FeaturesOnDevice(dev, 2) == 1);
+        r.Release(fb);
+        CHECK(PluginStub<2>::releases == 1);
+        const auto idle2 = r.TakeIdleDevices();
+        CHECK(idle2.size() == 1 && idle2[0].plugin.id == 2);
+        // buffers set aside by one plugin are freed by it
+        for (const auto& t : r.TakeRetired())
+            CHECK(t.plugin.id == 1 || t.plugin.id == 2);
+        // a Base switch: nothing of either plugin is asked again, the forwarder runs
+        r.SetState(false, false, L"");
+        void* base = CreateOn(r, 1, dev);
+        CHECK(!r.Owns(base) && PluginStub<1>::creates == 1 && PluginStub<2>::creates == 1);
+        r.Release(base);
+        CHECK(failures == 0);
+    }
+    // Tickets: made by one plugin, freed by that plugin's function even after another one is current
+    {
+        Reset();
+        PluginStub<1>::Reset();
+        PluginStub<2>::Reset();
+        Router r;
+        r.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+        r.SetWatcher(Watcher, AddRef);
+        r.SetPlugin(PluginStub<1>::Make(true));
+        r.SetState(true, true, L"x");
+        PluginStub<1>::ticket = 11;
+        void* fa = CreateOn(r, 1, dev);
+        r.SetPlugin(PluginStub<2>::Make(false));
+        const auto tickets = r.TakeRetired();
+        CHECK(tickets.size() == 1 && tickets[0].ticket == 11 && tickets[0].plugin.freeRetired == PluginStub<1>::FreeRetired);
+        PluginStub<1>::ticket = 0;
+        r.Release(fa);
+    }
 
     // Base: not an engine set, or not ready -> the forwarder for every pass
     {
@@ -180,7 +336,7 @@ int main()
         r.Release(d);
         CHECK(g_engineReleases == 2 && g_fwdReleases == 2);
         const auto devices = r.TakeDevices();
-        CHECK(devices.size() == 1 && devices[0] == dev && r.TakeDevices().empty());
+        CHECK(devices.size() == 1 && devices[0].device == dev && r.TakeDevices().empty());
     }
     // A device taken while a feature lives on it is given back and reported again when the last feature goes
     {
@@ -191,17 +347,17 @@ int main()
         const auto taken = r.TakeDevices(); // what a park does while pass 1 is alive
         CHECK(taken.size() == 1 && r.FeaturesOnDevice(dev) == 1);
         CHECK(r.TakeIdleDevices().empty());
-        CHECK(r.GiveBackDevice(dev)); // the router owns the reference again
+        CHECK(r.GiveBackDevice(taken[0])); // the router owns the reference again
         CHECK(r.TakeIdleDevices().empty()); // a feature still lives there
         r.Release(a);
         const auto idle = r.TakeIdleDevices(); // released with the last feature
-        CHECK(idle.size() == 1 && idle[0] == dev && r.TakeIdleDevices().empty() && r.TakeDevices().empty());
+        CHECK(idle.size() == 1 && idle[0].device == dev && r.TakeIdleDevices().empty() && r.TakeDevices().empty());
         // noted again while the caller held it: the caller drops its own reference
         void* b = CreateOn(r, 1, dev);
         const auto again = r.TakeDevices();
         CHECK(again.size() == 1);
         void* c = CreateOn(r, 1, dev); // noted again (a new reference is taken)
-        CHECK(!r.GiveBackDevice(dev));
+        CHECK(!r.GiveBackDevice(again[0]));
         r.Release(b);
         r.Release(c);
     }
@@ -227,8 +383,8 @@ int main()
         Setup(r);
         g_retireTicket = 9;
         void* a = CreateOn(r, 1, dev); // makes one ticket on dev
-        CHECK(r.DropRetiredFor(dev) == 1);
-        CHECK(r.DropRetiredFor(dev) == 0 && r.TakeRetired().empty());
+        CHECK(r.DropRetiredFor(dev, 0) == 1);
+        CHECK(r.DropRetiredFor(dev, 0) == 0 && r.TakeRetired().empty());
         g_retireTicket = 0;
         r.Release(a);
     }

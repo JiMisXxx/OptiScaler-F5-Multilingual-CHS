@@ -55,6 +55,84 @@ int main()
     CHECK(SafeRelativePath("a/./b").empty() && SafeRelativePath("/a").empty() && SafeRelativePath("a/").empty());
     CHECK(PlainName("NVFP4 (RTX 50)"));
     CHECK(PlainName("2xPass") && !PlainName("a/b") && !PlainName("") && !PlainName("end."));
+    CHECK(PlainName("INT8 (RTX 30+)") && PlainName("FP8 (RTX 30+)") && !PlainName("a+/b") && !PlainName("x:y"));
+    CHECK(m.kind == Kind::Nvfp4);
+
+    // Kinds: the manifest says which one, the pack folder and the words follow it
+    {
+        const auto kindManifest = [](const char* engine, const char* name, const char* dll)
+        {
+            return std::string("format=1\nname=") + name + "\nengine=" + engine + "\nengine_dll=" + dll +
+                   "\nweights.Original=1\nweights.2xPass=2\nfile.1=" + dll + "|1|0\n";
+        };
+        const Manifest i8 = ParseManifest(kindManifest("int8", "INT8 (RTX 30+)", "nr_engine_int8.dll"));
+        const Manifest f8 = ParseManifest(kindManifest("fp8", "FP8 (RTX 30+)", "nr_engine_fp8.dll"));
+        CHECK(i8.valid && i8.kind == Kind::Int8 && f8.valid && f8.kind == Kind::Fp8);
+        CHECK(WeightsNumber(i8, "2xPass") == 2 && WeightsNumber(i8, "") == 1);
+        CHECK(std::string(KindName(Kind::Nvfp4)) == "nvfp4" && std::string(KindName(Kind::Int8)) == "int8" &&
+              std::string(KindName(Kind::Fp8)) == "fp8");
+        CHECK(std::string(KindLabel(Kind::Int8)) == "INT8" && std::string(KindLabel(Kind::Fp8)) == "FP8");
+        Kind k = Kind::Nvfp4;
+        CHECK(KindFromName("fp8", k) && k == Kind::Fp8 && !KindFromName("FP8", k) && !KindFromName("", k));
+        CHECK(!ParseManifest(kindManifest("int4", "x", "a.dll")).valid);
+        // only the 4-bit plan can reuse the bottleneck
+        CHECK(KindHasReuse(Kind::Nvfp4) && !KindHasReuse(Kind::Int8) && !KindHasReuse(Kind::Fp8));
+        CHECK(ReuseLine(Kind::Nvfp4).find("follows Performance") != std::string::npos);
+        CHECK(ReuseLine(Kind::Int8) == "Reuse bottleneck: not available with INT8 (every frame runs the whole model).");
+        CHECK(ReuseLine(Kind::Fp8).find("FP8") != std::string::npos);
+
+        // GPU rule per kind: NVFP4 needs RTX 50; INT8 and FP8 run on RTX 30, 40 and 50; RTX 20 and GTX never
+        for (const Kind kind : { Kind::Int8, Kind::Fp8 })
+        {
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 5070 Ti", kind).empty());
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 4090", kind).empty());
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 3060", kind).empty());
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 2080", kind) == "RTX 20");
+            CHECK(GpuRefusal("NVIDIA GeForce GTX 1080", kind) == "GTX");
+            CHECK(GpuRefusal("NVIDIA RTX 2000 Ada Generation", kind).empty()); // the number is the model, the card is RTX 40
+        }
+        CHECK(GpuRefusal("NVIDIA RTX 2000 Ada Generation") == "RTX 40");
+        CHECK(GpuRefusal("NVIDIA GeForce RTX 3060", Kind::Nvfp4) == "RTX 30");
+
+        // The words follow the kind
+        EngineInput e;
+        e.kind = Kind::Int8;
+        e.dllName = "nr_engine_int8.dll";
+        e.name = "INT8 (RTX 30+)";
+        e.gpuName = "RTX 3060";
+        e.featureBuilt = true;
+        e.engineRunning = true;
+        CHECK(StatusFor(e).text == "Active: INT8 (RTX 30+) on RTX 3060" && StatusFor(e).severity == 1);
+        EngineInput b = e;
+        b.gpuRefusal = "RTX 20";
+        CHECK(StatusFor(b).text == "Base is running: INT8 needs an RTX 30 or newer GPU (this is RTX 20)");
+        b = e;
+        b.kind = Kind::Fp8;
+        b.gpuRefusal = "GTX";
+        CHECK(StatusFor(b).text == "Base is running: FP8 needs an RTX 30 or newer GPU (this is GTX)");
+        b = e;
+        b.dllFailed = true;
+        CHECK(StatusFor(b).text ==
+              "Base is running: nr_engine_int8.dll is missing or would not load. Copy the nr_kernels folder again");
+        b = e;
+        b.failedEarlier = true;
+        CHECK(StatusFor(b).text == "Base is running: INT8 did not start properly last time.");
+        b.createReason = "not enough memory. Nothing was shown.";
+        CHECK(StatusFor(b).text == "Base is running: not enough free GPU memory for INT8");
+        b.createReason = "this GPU (architecture 0x140) is not an RTX 30, 40 or 50 series GPU";
+        CHECK(StatusFor(b).text == "Base is running: this GPU has no INT8 kernels");
+        b.createReason = "nvapi status -5 at create";
+        CHECK(StatusFor(b).text.find("refused an INT8 call") != std::string::npos);
+        b.createReason = "";
+        b.kind = Kind::Fp8;
+        CHECK(StatusFor(b).text == "Base is running: FP8 did not start properly last time.");
+        b = e;
+        b.anyPassOnEngine = false;
+        CHECK(StatusFor(b).text == "No pass runs Preset A: INT8 is not used");
+        CHECK(ReasonText("", Kind::Fp8) == "FP8 could not start");
+        // none of the words of another kind leak in
+        CHECK(StatusFor(e).text.find("NVFP4") == std::string::npos && StatusFor(e).text.find("RTX 50") == std::string::npos);
+    }
 
     // Weights names
     bool known = false;

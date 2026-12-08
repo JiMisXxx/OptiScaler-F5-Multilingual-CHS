@@ -1,9 +1,10 @@
 #pragma once
-// Engine sets: a folder in OptiScaler\nr_kernels whose set.txt says engine=nvfp4 is not applied to the
-// model DLL by the forwarder. It holds its own plugin DLL (nr_engine_nvfp4.dll) that runs Model A for the passes on
-// Preset A. Plain rules, no config and no ImGui, so tests/nr_engine_rules_smoke.cpp runs them: the manifest, which
-// weights names it offers, which GPU it refuses, which pass the engine runs, how often the ViT bottleneck is reused,
-// and the words of the status lines.
+// Engine sets: a folder in OptiScaler\nr_kernels whose set.txt says engine=nvfp4, engine=int8 or engine=fp8 is not
+// applied to the model DLL by the forwarder. It holds its own plugin DLL that runs Model A for the passes on Preset A.
+// The kind (what the engine computes in) decides which GPU may run it, whether the ViT bottleneck can be reused and the
+// words the player reads. Plain rules, no config and no ImGui, so tests/nr_engine_rules_smoke.cpp runs them: the
+// manifest, which weights names it offers, which GPU it refuses, which pass the engine runs, how often the ViT
+// bottleneck is reused, and the words of the status lines.
 
 #include <algorithm>
 #include <array>
@@ -27,12 +28,40 @@ struct File
     uint32_t crc = 0;
 };
 
+// What an engine set computes in. The pack folder inside the set is named like the kind.
+enum class Kind
+{
+    Nvfp4 = 0, // 4-bit weights, RTX 50
+    Int8 = 1,  // 8-bit integer, RTX 30 and newer
+    Fp8 = 2    // 8-bit float, RTX 30 and newer
+};
+
+inline const char* KindName(Kind k) { return k == Kind::Int8 ? "int8" : k == Kind::Fp8 ? "fp8" : "nvfp4"; }
+inline const char* KindLabel(Kind k) { return k == Kind::Int8 ? "INT8" : k == Kind::Fp8 ? "FP8" : "NVFP4"; }
+inline const char* KindGpuNeed(Kind k) { return k == Kind::Nvfp4 ? "an RTX 50 GPU" : "an RTX 30 or newer GPU"; }
+// Only the 4-bit plan hands the plugin its ViT launches by name, so only it can skip them
+inline bool KindHasReuse(Kind k) { return k == Kind::Nvfp4; }
+
+inline bool KindFromName(std::string_view name, Kind& out)
+{
+    if (name == "nvfp4")
+        out = Kind::Nvfp4;
+    else if (name == "int8")
+        out = Kind::Int8;
+    else if (name == "fp8")
+        out = Kind::Fp8;
+    else
+        return false;
+    return true;
+}
+
 struct Manifest
 {
     bool valid = false;
     std::string error; // why not valid, in plain words
     std::string name;
-    std::string engine; // "nvfp4"
+    std::string engine; // "nvfp4", "int8" or "fp8"
+    Kind kind = Kind::Nvfp4;
     std::string dll;    // plain file name of the plugin, one of the listed files
     std::string source;
     std::vector<std::pair<std::string, int>>
@@ -82,7 +111,8 @@ inline std::string SafeRelativePath(std::string_view raw)
     return path;
 }
 
-// A plain name: letters, digits, space, '-', '_' and '.' (not at the end), nothing a path could be built from
+// A plain name: letters, digits, space, '-', '_', '+', '(' , ')' and '.' (not at the end), nothing a path could be
+// built from
 inline bool PlainName(std::string_view name)
 {
     if (name.empty() || name.size() > 40 || name.front() == ' ' || name.back() == ' ' || name.back() == '.' ||
@@ -92,7 +122,7 @@ inline bool PlainName(std::string_view name)
                        [](char c)
                        {
                            return std::isalnum((unsigned char) c) || c == ' ' || c == '-' || c == '_' || c == '.' ||
-                                  c == '(' || c == ')';
+                                  c == '(' || c == ')' || c == '+';
                        });
 }
 
@@ -125,7 +155,7 @@ inline bool IsEngineManifest(std::string_view text)
 }
 
 // set.txt of an engine set: key=value lines, '#' starts a comment line.
-//   format=1  name=...  engine=nvfp4  engine_dll=nr_engine_nvfp4.dll  source=...
+//   format=1  name=...  engine=nvfp4|int8|fp8  engine_dll=<plugin DLL file name>  source=...
 //   weights.<Name>=<set number>     the names the weights combo lists while this set is chosen
 //   file.<n>=<relative path>|<size>|<CRC32 in hex>   every file of the set, the plugin DLL included
 inline Manifest ParseManifest(std::string_view text)
@@ -195,7 +225,7 @@ inline Manifest ParseManifest(std::string_view text)
     }
     if (format != 1)
         return fail("no manifest format");
-    if (m.engine != "nvfp4")
+    if (!KindFromName(m.engine, m.kind))
         return fail("unknown engine");
     if (!PlainName(m.name) || m.dll.empty() || m.dll.find_first_of("\\/:") != std::string::npos ||
         SafeRelativePath(m.dll).empty() ||
@@ -247,9 +277,10 @@ inline std::string WeightsListed(const Manifest& m, const std::string& chosen)
     return {};
 }
 
-// The generation of a GPU the engine cannot run on, by its name: "RTX 20" / "RTX 30" / "RTX 40" / "GTX". Empty for a
-// GPU that may run it (RTX 50, workstation cards, names this does not know), so an unknown name is still tried.
-inline std::string GpuRefusal(const std::string& adapterName)
+// The generation of a GPU the engine cannot run on, by its name: "RTX 20" / "RTX 30" / "RTX 40" / "GTX". NVFP4 needs an
+// RTX 50; INT8 and FP8 run on RTX 30, 40 and 50 (code for compute capability 8.6 runs on 30 and 40, 12.0 on 50). Empty
+// for a GPU that may run it (workstation cards, names this does not know), so an unknown name is still tried.
+inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::Nvfp4)
 {
     std::string n;
     for (char c : adapterName)
@@ -260,19 +291,23 @@ inline std::string GpuRefusal(const std::string& adapterName)
     if (at == std::string::npos)
         return {};
     at += 4;
+    // "RTX 2000 Ada", "RTX 4000 Ada" ...: the number is the model, the generation is Ada (RTX 40)
+    if (n.find(" ADA") != std::string::npos)
+        return kind == Kind::Nvfp4 ? "RTX 40" : std::string();
     if (at + 4 <= n.size() && std::isdigit((unsigned char) n[at]) && std::isdigit((unsigned char) n[at + 1]) &&
         std::isdigit((unsigned char) n[at + 2]) && std::isdigit((unsigned char) n[at + 3]))
     {
         const int family = (n[at] - '0') * 10 + (n[at + 1] - '0');
-        if (family == 20 || family == 30 || family == 40)
+        if (family == 20 || (kind == Kind::Nvfp4 && (family == 30 || family == 40)))
             return "RTX " + std::to_string(family);
     }
     return {};
 }
 
 // What the engine plugin or the host says when a feature could not be made, in plain words (after "Base is running: ")
-inline std::string ReasonText(const std::string& raw)
+inline std::string ReasonText(const std::string& raw, Kind kind = Kind::Nvfp4)
 {
+    const std::string label = KindLabel(kind);
     auto has = [&](const char* text)
     {
         std::string low;
@@ -283,15 +318,15 @@ inline std::string ReasonText(const std::string& raw)
     // The driver's own entry points missing is an old driver; an NVAPI call that failed is not (it could be anything),
     // and a decimal HRESULT 2147942414 is 0x8007000E, out of memory
     if (has("entry points") || has("cuda-on-d3d12"))
-        return "the GPU driver is too old for NVFP4. Update the driver";
+        return "the GPU driver is too old for " + label + ". Update the driver";
     if (has("memory") || has("e_outofmemory") || has("0x8007000e") || has("2147942414"))
-        return "not enough free GPU memory for NVFP4";
+        return "not enough free GPU memory for " + label;
     if (has("allocation limit"))
-        return "too many different Model resolutions were tried for NVFP4";
+        return "too many different Model resolutions were tried for " + label;
     if (has("nvapi status"))
-        return "the GPU driver refused an NVFP4 call (" + std::string(Trim(raw.substr(0, 120))) + ")";
+        return "the GPU driver refused an " + label + " call (" + std::string(Trim(raw.substr(0, 120))) + ")";
     if (has("no kernels") || has("sm_") || has("architecture"))
-        return "this GPU has no NVFP4 kernels";
+        return "this GPU has no " + label + " kernels";
     std::string text = raw;
     const std::string tail = " Nothing was shown.";
     const size_t cut = text.find(tail);
@@ -299,7 +334,7 @@ inline std::string ReasonText(const std::string& raw)
         text.erase(cut, tail.size());
     while (!text.empty() && (text.back() == ' ' || text.back() == '\n' || text.back() == '\r'))
         text.pop_back();
-    return text.empty() ? "NVFP4 could not start" : text;
+    return text.empty() ? label + " could not start" : text;
 }
 
 // Which passes the engine runs: Preset A (1) of a set that is latched and ready. Every other pass runs the DLL's own
@@ -426,7 +461,9 @@ inline bool CheckFile(const std::filesystem::path& file, const File& entry, std:
 // are KernelSetRules::StatusFor's.
 struct EngineInput
 {
-    std::string name; // the latched set, "NVFP4 (RTX 50)"
+    Kind kind = Kind::Nvfp4;
+    std::string dllName = "nr_engine_nvfp4.dll"; // the set's plugin, for "is missing or would not load"
+    std::string name;                            // the latched set, "NVFP4 (RTX 50)"
     bool manifestOk = true;
     std::string gpuName;    // the adapter, for "Active: ... on RTX 5070 Ti"
     std::string gpuRefusal; // GpuRefusal(adapter)
@@ -442,6 +479,15 @@ struct EngineInput
     bool anyPassOnEngine = true; // at least one pass is on Preset A
 };
 
+// The Reuse bottleneck line of the page for the kind of the set
+inline std::string ReuseLine(Kind kind)
+{
+    if (KindHasReuse(kind))
+        return "Reuse bottleneck: follows Performance > Reuse (every 2nd frame at most), with this set too.";
+    return std::string("Reuse bottleneck: not available with ") + KindLabel(kind) +
+           " (every frame runs the whole model).";
+}
+
 struct EngineStatus
 {
     std::string text;
@@ -454,23 +500,26 @@ inline EngineStatus StatusFor(const EngineInput& in)
     if (!in.manifestOk)
         return { "Base is running: the set's files are damaged. Copy the nr_kernels folder again", 2, true };
     if (!in.gpuRefusal.empty())
-        return { "Base is running: NVFP4 needs an RTX 50 GPU (this is " + in.gpuRefusal + ")", 2, false };
+        return { std::string("Base is running: ") + KindLabel(in.kind) + " needs " + KindGpuNeed(in.kind) +
+                     " (this is " + in.gpuRefusal + ")",
+                 2, false };
     if (in.checking)
         return { "Checking files: " + std::to_string(in.checkedFiles) + " of " + std::to_string(in.totalFiles), 0,
                  false };
     if (!in.damagedFile.empty())
         return { "Base is running: " + in.damagedFile + " is damaged. Copy the nr_kernels folder again", 2, true };
     if (in.dllFailed)
-        return { "Base is running: nr_engine_nvfp4.dll is missing or would not load. Copy the nr_kernels folder again",
+        return { "Base is running: " + in.dllName + " is missing or would not load. Copy the nr_kernels folder again",
                  2, true };
     // A create that failed is not tried again until the player asks (the status keeps the reason; an unreadable one
     // falls back to the generic words)
     if (in.failedEarlier)
-        return { in.createReason.empty() ? std::string("Base is running: NVFP4 did not start properly last time.")
-                                         : "Base is running: " + ReasonText(in.createReason),
+        return { in.createReason.empty()
+                     ? std::string("Base is running: ") + KindLabel(in.kind) + " did not start properly last time."
+                     : "Base is running: " + ReasonText(in.createReason, in.kind),
                  2, true };
     if (in.featureBuilt && !in.anyPassOnEngine)
-        return { "No pass runs Preset A: NVFP4 is not used", 2, false };
+        return { std::string("No pass runs Preset A: ") + KindLabel(in.kind) + " is not used", 2, false };
     if (!in.featureBuilt || !in.engineRunning)
         return { "Restarting Neural Rendering", 0, false };
     return { "Active: " + in.name + (in.gpuName.empty() ? std::string() : " on " + in.gpuName), 1, false };
