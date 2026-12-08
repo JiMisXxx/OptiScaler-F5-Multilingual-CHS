@@ -1217,7 +1217,7 @@ static void KernelPartsCard(Config* config, float menuResScale)
         ImGui::TextColored(amber, "%s", text.c_str());
     // "Kept the old value" after a refused compile is remembered on disk: Try again forgets it. A note that trying
     // again cannot change (no source for a part, not this GPU) comes without the button.
-    if (code == 3 && !nrOn && ImGui::SmallButton("Try again"))
+    if (code == 3 && !nrOn && ImGui::SmallButton(OptiI18n::Text("Try again")))
     {
         DlssNr::KernelRegs::TryAgain(chosen);
         DlssNr::KernelSet::NoteSwitch();
@@ -1225,7 +1225,7 @@ static void KernelPartsCard(Config* config, float menuResScale)
         DlssNr::RetryAfterFailure();
     }
     else if (code == 2)
-        ImGui::TextColored(ImVec4(0.35f, 0.88f, 0.38f, 1.0f), "Edited kernels are running.");
+        ImGui::TextColored(ImVec4(0.35f, 0.88f, 0.38f, 1.0f), "%s", OptiI18n::Text("Edited kernels are running."));
     // A set held back after a dead session is said, with Try again, in the Kernel set card above
     if (!g_partsWriteNote.empty())
         ImGui::TextColored(ImVec4(0.92f, 0.30f, 0.25f, 1.0f), "%s", g_partsWriteNote.c_str());
@@ -1328,14 +1328,14 @@ static void RenderKernelsPage(Config* config, float menuResScale)
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
-        HelpMarker(
+        HelpMarker(OptiI18n::Text(
             "Which kernels and weights Neural Rendering runs. Base: the DLL's own. A kernel set is a folder in "
             "OptiScaler\\nr_kernels, run in memory on the model DLL (nvngx_dlssnr.dll); the file on disk is never "
             "changed. It can only be changed while Neural Rendering is off and is used when it is turned on "
             "(a short hitch); every pass uses the same set. The model DLL is patched in memory, so do not use a kernel "
             "set in online games with anti-cheat. The NVFP4, INT8 and FP8 sets run wilsjo2's engine: they need the "
             "nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 in the OptiScaler folder. No file is opened until "
-            "you choose one.");
+            "you choose one."));
         // The reasons, one line for the sets that share it, below the combo and its help and wrapped (the dropdown is
         // closed most of the time)
         {
@@ -1404,7 +1404,7 @@ static void RenderKernelsPage(Config* config, float menuResScale)
         line(colour, status.text);
         if (status.retry)
         {
-            if (ImGui::SmallButton("Try again"))
+            if (ImGui::SmallButton(OptiI18n::Text("Try again")))
             {
                 DlssNr::KernelRegs::TryAgain(chosen); // a set held back after a dead session may run again
                 DlssNr::KernelSet::NoteSwitch();      // and the next look latches it
@@ -1482,8 +1482,9 @@ static void RenderKernelsPage(Config* config, float menuResScale)
                 const std::string why = DlssNr::WeightsOutcome::NotInUse(outcome)
                                             ? std::string(DlssNr::WeightsOutcome::ShortText(outcome))
                                             : std::string("no file for this kernel set");
-                line(amber, std::string(modelA ? "Model A" : "Model B") + " weights set not used with " +
-                                snap.builtWith + " (" + why + "): its own weights run");
+                const char* modelName = modelA ? DlssNr::Tr::Text("Model A") : DlssNr::Tr::Text("Model B");
+                line(amber, DlssNr::Tr::Fmt("%s weights set not used with %s (%s): its own weights run", modelName,
+                                            snap.builtWith.c_str(), why.c_str()));
             }
         }
         if (const char* warning = weightsHere ? ModelWeightsCardWarning(config) : nullptr; warning != nullptr)

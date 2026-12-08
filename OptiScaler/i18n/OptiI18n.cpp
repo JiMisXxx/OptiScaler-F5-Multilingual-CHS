@@ -1,5 +1,7 @@
 #include "OptiI18n.h"
 
+#include "../dlssnr/DlssNr_Tr.h"
+
 #include <windows.h>
 
 #include <cstring>
@@ -18,6 +20,14 @@ struct OptiI18nPair
 };
 
 #include "OptiI18nTable.inc"
+
+const char* TrText(const char* text) { return OptiI18n::Text(text); }
+
+// 启动时把显示层翻译挂到规则头文件，英文模式与测试不受影响
+struct TrHook
+{
+    TrHook() { DlssNr::Tr::Set(&TrText); }
+} g_trHook;
 
 OptiI18n::Language g_language = OptiI18n::Language::Chinese;
 bool g_inited = false;
