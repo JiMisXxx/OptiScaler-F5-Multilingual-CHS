@@ -1,14 +1,19 @@
-// nr_engine_nvfp4.dll: the NVFP4 Neural Rendering engine as a plugin.
+// nr_engine_*.dll: the NVFP4, INT8 and FP8 Neural Rendering engines as one plugin source.
 //
-// A third party's host (wilsjo/, GPL-3.0, copied unmodified, see wilsjo/SOURCE.txt) records one whole Model A pass on
-// the caller's command list through the driver's CUDA-on-D3D12 entry points, from 4-bit kernels and weights the player
-// supplies. This file gives it the shape of OptiScaler's Neural Rendering forwarder (dlssnr_call_create / _evaluate_v2
+// A third party's host (wilsjo/ and wilsjo_0103/, GPL-3.0, copied unmodified, see their SOURCE.txt) records one whole
+// Model A pass on the caller's command list through the driver's CUDA-on-D3D12 entry points, from 4-bit, INT8 or FP8
+// kernels and weights the player supplies. Two builds of this file: the NVFP4 + INT8 plugin (host v0.10.1) and the FP8
+// plugin (host v0.10.3.1, NR_ENGINE_FP8_BUILD). Which kind this copy of the DLL runs is told once, before anything
+// else, by nr_engine_set_kind (no call = NVFP4, what the first packs did); a plugin refuses a kind it is not built for.
+// Every set folder has its own copy of the DLL.
+// This file gives it the shape of OptiScaler's Neural Rendering forwarder (dlssnr_call_create / _evaluate_v2
 // / _release / _error), so the pipeline can call it the way it calls the forwarder, plus a few exports the engine needs
 // (nr_engine_*).
 //
 // What this file adds on top of the host:
 //   - the input mapping (sizes, motion units, styles) and the refusals the host would turn into a lost device,
-//   - the Reuse bottleneck (vit_reuse.h), decided per evaluation by the caller,
+//   - the Reuse bottleneck (vit_reuse.h), decided per evaluation by the caller; the 4-bit plan only (the INT8 and FP8
+//     plans do not hand their launches over by name, so every evaluation of those runs in full),
 //   - a try/catch around every export: nothing leaves this DLL as an exception.
 //
 // Lifetime: features are created with callerTracksGpuLifetime = true, so a feature's objects are freed by its release
@@ -33,11 +38,11 @@
 #include <stdexcept>
 #include <string>
 
-#include "wilsjo/NrFfnV2.h"
-#include "wilsjo/NrFourBitPlan.h"
-#include "wilsjo/NrHost.h"
-#include "wilsjo/NrNet4.h"
-#include "wilsjo/NrSwin4.h"
+#include "NrFfnV2.h"
+#include "NrFourBitPlan.h"
+#include "NrHost.h"
+#include "NrNet4.h"
+#include "NrSwin4.h"
 
 #include "vit_reuse.h"
 
@@ -58,8 +63,28 @@ namespace
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
 
-// Weight sets of the host: 0 = the trained Original set, 10 / 11 = the 4K 2xPass / 3xPass-in-one sets
+// Weight sets of the host: NVFP4 0 = the trained Original set, 10 / 11 = the 4K 2xPass / 3xPass-in-one sets; INT8 1..4
+// (Original, 2xPass, and the two alternate-training ones); FP8 5 / 6 (2xPass / 3xPass) and any other the pack lists.
+// The host checks the number against what its kind has.
 constexpr unsigned kMaxSet = 63;
+
+enum class Kind
+{
+    Nvfp4 = 0,
+    Int8 = 1,
+    Fp8 = 2
+};
+// What this build can run: the FP8 plugin runs the FP8 plan of its newer host only; the other one runs NVFP4 and INT8
+#ifdef NR_ENGINE_FP8_BUILD
+constexpr const char* kBuildKinds = "FP8";
+bool BuildServes(Kind k) { return k == Kind::Fp8; }
+#else
+constexpr const char* kBuildKinds = "NVFP4 and INT8";
+bool BuildServes(Kind k) { return k != Kind::Fp8; }
+#endif
+Kind g_kind = BuildServes(Kind::Nvfp4) ? Kind::Nvfp4 : Kind::Fp8;
+const char* Label() { return g_kind == Kind::Int8 ? "INT8" : g_kind == Kind::Fp8 ? "FP8" : "NVFP4"; }
+bool FourBit() { return g_kind == Kind::Nvfp4; }
 
 struct Feature
 {
@@ -74,7 +99,7 @@ std::set<Feature*> g_features;
 fs::path g_pack;
 unsigned g_set = 0;
 bool g_layersOn = false;
-std::string g_error, g_status = "NVFP4 engine: not started";
+std::string g_error, g_status = "engine: not started";
 void (*g_userLog)(const char*) = nullptr;
 thread_local int t_reuse = 0; // see nr_engine_set_reuse
 
@@ -86,7 +111,7 @@ void Log(const char* line)
         fprintf(stderr, "%s\n", line);
 }
 
-void SetStatus(const std::string& s) { g_status = s; }
+void SetStatus(const std::string& s) { g_status = std::string(Label()) + " engine: " + s; }
 
 // Turns the pack's layers on, once per process: the order and options are the host's own documented use. A second pack
 // folder would need a restart: the layers keep their kernels and weights for the life of the process.
@@ -204,6 +229,44 @@ NR_ENGINE_API int nr_engine_configure(const wchar_t* packDir, int weightSet)
     }
 }
 
+// Which engine this copy of the DLL is: 0 NVFP4, 1 INT8, 2 FP8. Once, before the first create; a different kind after
+// features exist is refused (the layers and the host state of the first kind are in the process), and so is a kind this
+// build does not run. Returns 1, or 0 with dlssnr_call_error saying why.
+NR_ENGINE_API int nr_engine_set_kind(int kind)
+{
+    try
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+
+        g_error.clear();
+
+        if (kind < 0 || kind > 2)
+        {
+            g_error = "unknown engine kind";
+            return 0;
+        }
+
+        if (!BuildServes((Kind) kind))
+        {
+            g_error = std::string("this plugin runs ") + kBuildKinds + " only";
+            return 0;
+        }
+
+        if ((Kind) kind != g_kind && (!g_features.empty() || g_layersOn))
+        {
+            g_error = "the engine kind cannot change after a feature was made";
+            return 0;
+        }
+
+        g_kind = (Kind) kind;
+        return 1;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
 // The driver's own nvapi_QueryInterface where the process hooks it (so the engine's launches are not seen by the hook's
 // layers). Before the first create. Null = the system's nvapi64.dll.
 NR_ENGINE_API void nr_engine_set_driver_query(void* query)
@@ -259,8 +322,31 @@ NR_ENGINE_API void* dlssnr_call_create(const wchar_t* snippetPath, const wchar_t
         if (g_pack.empty())
             throw std::runtime_error("no kernel pack folder (nr_engine_configure was not called)");
 
-        EnsureLayers(g_pack);
-        NrHost::Options options = NrHost::FourBitOptions(g_pack, false);
+        NrHost::Options options;
+
+        if (!BuildServes(g_kind))
+            throw std::runtime_error(std::string("this plugin runs ") + kBuildKinds + " only");
+
+        if (g_kind == Kind::Nvfp4)
+        {
+            EnsureLayers(g_pack);
+            options = NrHost::FourBitOptions(g_pack, false);
+        }
+        else if (g_kind == Kind::Int8)
+        {
+            NrHost::SetLog(Log);
+            options = NrHost::Int8Options(g_pack);
+        }
+        else
+        {
+#ifdef NR_ENGINE_FP8_BUILD
+            NrHost::SetLog(Log);
+            options = NrHost::Fp8Options(g_pack);
+#else
+            throw std::runtime_error("this plugin does not run FP8");
+#endif
+        }
+
         options.callerTracksGpuLifetime = true;
         auto feature = std::make_unique<Feature>();
         feature->host = NrHost::Host::Create(device, options, width, height, g_set);
@@ -270,13 +356,13 @@ NR_ENGINE_API void* dlssnr_call_create(const wchar_t* snippetPath, const wchar_t
         feature->set = g_set;
         Feature* raw = feature.release();
         g_features.insert(raw);
-        SetStatus("NVFP4 engine: " + raw->host->Status());
+        SetStatus(raw->host->Status());
         return raw;
     }
     catch (const std::exception& e)
     {
         g_error = Describe(e);
-        SetStatus("NVFP4 engine: " + g_error);
+        SetStatus(g_error);
         return nullptr;
     }
     catch (...)
@@ -381,8 +467,12 @@ NR_ENGINE_API int dlssnr_call_evaluate_v2(ID3D12GraphicsCommandList* cmd, void* 
         if (resetFrame)
             f.reuse.valid = false;
 
-        layersToEnd = true;
-        NrEngine::Reuse::Begin(&f.reuse, reuseMode == 1 && !resetFrame, reuseMode != 0);
+        // The INT8 and FP8 plans never reach the Reuse hook and have no 4-bit layers to close
+        const bool fourBit = FourBit();
+        layersToEnd = fourBit;
+
+        if (fourBit)
+            NrEngine::Reuse::Begin(&f.reuse, reuseMode == 1 && !resetFrame, reuseMode != 0);
 
         try
         {
@@ -390,22 +480,30 @@ NR_ENGINE_API int dlssnr_call_evaluate_v2(ID3D12GraphicsCommandList* cmd, void* 
         }
         catch (...)
         {
-            NrEngine::Reuse::End();
-            f.reuse.valid = false;
-            Layers::End(cmd);
+            if (fourBit)
+            {
+                NrEngine::Reuse::End();
+                f.reuse.valid = false;
+                Layers::End(cmd);
+            }
+
             layersToEnd = false;
             throw;
         }
 
-        NrEngine::Reuse::End();
-        Layers::End(cmd);
+        if (fourBit)
+        {
+            NrEngine::Reuse::End();
+            Layers::End(cmd);
+        }
+
         layersToEnd = false;
         return 1;
     }
     catch (const std::exception& e)
     {
         g_error = Describe(e);
-        SetStatus("NVFP4 engine: " + g_error);
+        SetStatus(g_error);
 
         if (layersToEnd)
             Layers::End(cmd);
@@ -510,6 +608,9 @@ NR_ENGINE_API const char* nr_engine_status()
 
     for (const Feature* f : g_features)
     {
+        if (!FourBit())
+            break;
+
         char tail[160];
         snprintf(tail, sizeof tail, " | Reuse bottleneck: saved %llu, restored %llu", f->reuse.saves,
                  f->reuse.restores);

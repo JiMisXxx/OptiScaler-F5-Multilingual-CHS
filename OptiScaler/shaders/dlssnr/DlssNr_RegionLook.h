@@ -153,7 +153,7 @@ enum class Why : uint32_t
     CompressEdges,  // Compress screen edges: the model's picture is a packed one, the held mask is not
     GameMask,       // the game supplied its own ControlMask: never replaced
     PassFailed,     // the texture or its pass could not be made
-    NvfpEngine,     // the NVFP4 engine runs the first pass: it takes no control mask
+    NvfpEngine,     // an engine set (NVFP4, INT8 or FP8) runs the first pass: it takes no control mask
 };
 
 struct Facts
@@ -168,7 +168,7 @@ struct Facts
     bool packed = false;
     bool gameMask = false; // the call carries a ControlMask the game made
     bool passFailed = false;
-    bool engineRunsPass0 = false; // the latched set is the NVFP4 engine, ready, and pass 1 is on Preset A
+    bool engineRunsPass0 = false; // the latched set is an engine set, ready, and pass 1 is on Preset A
 };
 
 inline Why Decide(const Facts& f)
@@ -232,7 +232,7 @@ inline const char* WhyText(Why why)
     case Why::PassFailed:
         return "off (the control texture could not be made)";
     case Why::NvfpEngine:
-        return "off (the NVFP4 engine runs the first pass and takes no control mask)";
+        return "off (the engine set (NVFP4, INT8 or FP8) runs the first pass and takes no control mask)";
     }
     return "off";
 }

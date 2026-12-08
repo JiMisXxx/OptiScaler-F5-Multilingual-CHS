@@ -5,8 +5,8 @@
 //    before a create that uses edited kernels),
 //  - a custom set's folder: reading and writing its recipe ("My <set>"),
 //  - the rows of the Parts card (what each part's kernels use, from the set's report and the compile cache),
-//  - the safe start (DlssNr_SafeStart.h): a custom set or the NVFP4 engine that did not get through its first 300
-//    frames last time is not applied.
+//  - the safe start (DlssNr_SafeStart.h): a custom set or an engine set (NVFP4, INT8, FP8) that did not get through its
+//    first 300 frames last time is not applied.
 //
 // Everything is edited only while Neural Rendering is off and used when it is turned on again; there is no apply
 // button. A change to the recipe is read by the forwarder at the next create.
@@ -501,11 +501,11 @@ inline void StartingRegs(const Table& table, int (&regs)[ksetregs::kParts], int 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Safe start (DlssNr_SafeStart.h). A custom set with edited kernels, and the NVFP4 engine, are "tried" from just before
-// the create that uses them until 300 frames of Neural Rendering later; the marker line is there in between. A game
-// that died in that time leaves it; after two such sessions in a row (or a device removed during the trial) the same
-// set with the same recipe is not applied at the next start (Base runs) until the player says Try again, or the
-// recipe changes.
+// Safe start (DlssNr_SafeStart.h). A custom set with edited kernels, and the engine sets (NVFP4, INT8, FP8), are
+// "tried" from just before the create that uses them until 300 frames of Neural Rendering later; the marker line is
+// there in between. A game that died in that time leaves it; after two such sessions in a row (or a device removed
+// during the trial) the same set with the same recipe is not applied at the next start (Base runs) until the player
+// says Try again, or the recipe changes.
 // ---------------------------------------------------------------------------------------------
 inline std::filesystem::path MarkerPath() { return KernelSet::Root() / L"cache" / L"trying.txt"; }
 

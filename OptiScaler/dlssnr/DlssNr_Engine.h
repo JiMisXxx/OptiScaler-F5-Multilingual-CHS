@@ -1,8 +1,10 @@
 #pragma once
 // Engine sets: the runtime side. When the latched kernel set is an engine set (its set.txt says
-// engine=nvfp4) this reads its manifest, checks every file against it once per session on a worker thread (Base runs
-// until that is done), loads the set's own plugin DLL and tells the router (DlssNr_EngineRouter.h) it may run. The
-// rules are in DlssNr_EngineRules.h; nothing here touches the render path.
+// engine=nvfp4, int8 or fp8) this reads its manifest, checks every file against it once per session on a worker thread
+// (Base runs until that is done), loads the set's own plugin DLL and tells the router (DlssNr_EngineRouter.h) it may
+// run. The set's files are in a folder named like its kind. Every set folder has its own copy of the plugin, and a
+// loaded plugin stays loaded: the router keeps which plugin made which feature. The rules are in DlssNr_EngineRules.h;
+// nothing here touches the render path.
 #include "DlssNr_EngineRouter.h"
 
 #include <Config.h>
@@ -33,13 +35,17 @@ struct State
     std::filesystem::path root; // OptiScaler\nr_kernels
     EngineRules::Manifest manifest;
     bool manifestOk = true;
+    bool manifestNewer = false; // the manifest asks for an engine or format this OptiScaler does not know
+    EngineRules::Kind kind = EngineRules::Kind::Nvfp4; // of the latched engine set
     std::string gpuName, gpuRefusal;
+    unsigned vendorId = 0; // of the adapter (0 = not known)
     std::atomic<bool> checking { false };
-    std::atomic<int> checked { 0 };
+    std::atomic<unsigned long long> checked { 0 }; // bytes read so far
     std::atomic<bool> cancel { false };
-    int total = 0;
+    unsigned long long total = 0; // bytes to read
     std::string damaged; // the first file that does not match
     bool dllFailed = false;
+    std::string dllReason; // why the plugin cannot run its kind, in words (empty = it would not load)
     bool verified = false; // files matched and the plugin is loaded
     std::thread worker;
     std::mutex life; // one OnLatch / Retry at a time: they stop and start the worker, which must not interleave
@@ -52,7 +58,26 @@ inline State& S()
     return *state;
 }
 
-inline void LogLine(const char* line) { LOG_INFO("NVFP4 engine: {}", line ? line : ""); }
+// The sets whose files matched their manifest this session: switching back to one reads nothing again unless a file or
+// the manifest changed (EngineRules::FolderStamp)
+inline EngineRules::VerifiedSets& Verified()
+{
+    static auto* sets = new EngineRules::VerifiedSets;
+    return *sets;
+}
+
+// The log prefix names the kind of the set that is latched (a plugin's own lines come from its thread of the render
+// path)
+inline std::atomic<int>& LatchedKind()
+{
+    static std::atomic<int> kind { (int) EngineRules::Kind::Nvfp4 };
+    return kind;
+}
+
+inline void LogLine(const char* line)
+{
+    LOG_INFO("{} engine: {}", EngineRules::KindLabel((EngineRules::Kind) LatchedKind().load()), line ? line : "");
+}
 
 inline void StopWorker(State& s)
 {
@@ -64,19 +89,27 @@ inline void StopWorker(State& s)
 
 // The whole check on a worker thread: files, then the plugin. Ends with the router told the engine is ready, or with
 // the reason in the state.
-inline void Verify(State* s, std::filesystem::path dir, EngineRules::Manifest manifest, std::wstring packDir)
+inline void Verify(State* s, std::filesystem::path dir, EngineRules::Manifest manifest, std::wstring packDir,
+                   std::string stamp)
 {
+    const EngineRules::Kind kind = manifest.kind;
+    const char* label = EngineRules::KindLabel(kind);
     s->checked = 0;
     s->checking = true;
     std::string damaged;
+    // A set whose files were all checked this session (same folder, manifest, sizes and write times) is not read again
+    const bool alreadyChecked = Verified().Has(stamp);
     for (const auto& entry : manifest.files)
     {
+        if (alreadyChecked)
+            break;
         if (s->cancel)
         {
             s->checking = false;
             return;
         }
-        if (!EngineRules::CheckFile(dir / std::filesystem::path(entry.path).make_preferred(), entry, s->cancel))
+        if (!EngineRules::CheckFile(dir / std::filesystem::path(entry.path).make_preferred(), entry, s->cancel,
+                                    &s->checked))
         {
             if (s->cancel)
             {
@@ -87,10 +120,12 @@ inline void Verify(State* s, std::filesystem::path dir, EngineRules::Manifest ma
                 entry.path.find_last_of('/') == std::string::npos ? 0 : entry.path.find_last_of('/') + 1);
             break;
         }
-        ++s->checked;
     }
+    if (damaged.empty() && !alreadyChecked)
+        Verified().Add(stamp);
 
     bool dllFailed = false;
+    std::string dllReason;
     HMODULE dll = nullptr;
     EngineRouter::Plugin plugin;
     if (damaged.empty())
@@ -108,6 +143,15 @@ inline void Verify(State* s, std::filesystem::path dir, EngineRules::Manifest ma
             plugin.releaseDevice = (void (*)(ID3D12Device*)) P("nr_engine_release_device");
             plugin.retireIdle = (unsigned long long (*)(ID3D12Device*, unsigned, unsigned)) P("nr_engine_retire_idle");
             plugin.freeRetired = (void (*)(ID3D12Device*, unsigned long long)) P("nr_engine_free_retired");
+            plugin.id = (uintptr_t) dll;
+            plugin.reuse = EngineRules::KindHasReuse(kind);
+            plugin.holdsWeights = EngineRules::KindHoldsWeights(kind);
+            // The plugin must be told which kind it runs, before anything else. One that is too old to know kinds
+            // (NVFP4 only), or that does not run this kind, is refused with its own words, so the wrong code never runs
+            dllReason =
+                EngineRules::CheckPluginKind(kind, (int (*)(int)) P("nr_engine_set_kind"), plugin.error, manifest.dll);
+            if (!dllReason.empty())
+                plugin.create = nullptr;
             if (auto setQuery = (void (*)(void*)) P("nr_engine_set_driver_query"))
             {
                 void* query = nullptr;
@@ -121,36 +165,40 @@ inline void Verify(State* s, std::filesystem::path dir, EngineRules::Manifest ma
                 setLog(&LogLine);
         }
         dllFailed = !plugin.Usable() || plugin.releaseDevice == nullptr;
-        if (dllFailed)
-            LOG_ERROR("NVFP4 engine: {} would not load (error {})", (dir / manifest.dll).string(), GetLastError());
+        if (dllFailed && dll == nullptr)
+            LOG_ERROR("{} engine: {} would not load (error {})", label, (dir / manifest.dll).string(), GetLastError());
+        else if (dllFailed)
+            LOG_ERROR("{} engine: {} cannot be used: {}", label, (dir / manifest.dll).string(),
+                      dllReason.empty() ? std::string("its exports are incomplete") : dllReason);
     }
 
     std::lock_guard<std::mutex> lock(s->mutex);
     s->damaged = damaged;
     s->dllFailed = dllFailed;
+    s->dllReason = dllReason;
     s->verified = damaged.empty() && !dllFailed;
     s->checking = false;
     if (s->verified)
     {
         Route().SetPlugin(plugin);
         Route().SetState(true, true, packDir);
-        LOG_INFO("NVFP4 engine: files checked ({} files), plugin loaded", manifest.files.size());
+        LOG_INFO("{} engine: files checked ({} files), plugin loaded", label, manifest.files.size());
     }
     else
     {
         if (!damaged.empty())
-            LOG_ERROR("NVFP4 engine: {} does not match the manifest; Base runs", damaged);
+            LOG_ERROR("{} engine: {} does not match the manifest; Base runs", label, damaged);
         Route().SetState(true, false, packDir);
     }
 }
 
 // The adapter's name, for the generation check (before the first latch)
-inline void SetAdapter(const std::string& name)
+inline void SetAdapter(const std::string& name, unsigned vendorId = 0)
 {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.gpuName = name;
-    s.gpuRefusal = EngineRules::GpuRefusal(name);
+    s.vendorId = vendorId;
 }
 
 // The driver's own nvapi_QueryInterface for the plugin (before the first latch)
@@ -179,8 +227,12 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
     s.name.clear();
     s.manifest = {};
     s.manifestOk = true;
+    s.manifestNewer = false;
+    s.kind = EngineRules::Kind::Nvfp4;
+    s.gpuRefusal.clear();
     s.damaged.clear();
     s.dllFailed = false;
+    s.dllReason.clear();
     s.verified = false;
     s.total = 0;
     s.checked = 0;
@@ -207,22 +259,28 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
     s.root = root;
     s.manifest = EngineRules::ParseManifest(text);
     s.manifestOk = s.manifest.valid;
+    s.manifestNewer = s.manifest.needsNewer;
     if (!s.manifestOk)
     {
-        LOG_ERROR("NVFP4 engine: set.txt of '{}' is not usable: {}", latched, s.manifest.error);
+        LOG_ERROR("Engine set: set.txt of '{}' is not usable: {}", latched, s.manifest.error);
         Route().SetState(true, false, L"");
         return;
     }
+    s.kind = s.manifest.kind;
+    LatchedKind() = (int) s.kind;
+    s.gpuRefusal = EngineRules::GpuRefusal(s.gpuName, s.kind, s.vendorId);
     if (!s.gpuRefusal.empty())
     {
-        LOG_WARN("NVFP4 engine: this GPU is {}; the set needs an RTX 50", s.gpuRefusal);
+        LOG_WARN("{} engine: this GPU is {}; the set needs {}", EngineRules::KindLabel(s.kind), s.gpuRefusal,
+                 EngineRules::KindGpuNeed(s.kind));
         Route().SetState(true, false, L"");
         return;
     }
-    s.total = (int) s.manifest.files.size();
-    Route().SetState(true, false, (dir / L"nvfp4").wstring());
+    s.total = s.manifest.TotalBytes();
+    const std::wstring pack = (dir / std::filesystem::path(EngineRules::KindName(s.kind))).wstring();
+    Route().SetState(true, false, pack);
     s.checking = true;
-    s.worker = std::thread(Verify, &s, dir, s.manifest, (dir / L"nvfp4").wstring());
+    s.worker = std::thread(Verify, &s, dir, s.manifest, pack, EngineRules::FolderStamp(dir, s.manifest, text));
 }
 
 // The player asked to try again after a refusal: forget the failure and check again
@@ -270,6 +328,15 @@ inline std::string KeyPart()
 
 // Whether the engine runs the passes on Preset A now (what the surfaces and the page are made for)
 inline bool EngineRunning() { return Route().WouldRun() && Route().EngineFeatures() > 0; }
+
+// The kind of the latched engine set (Nvfp4 when none is latched), and its name for the player ("NVFP4")
+inline EngineRules::Kind LatchedKindNow()
+{
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.kind;
+}
+inline const char* LatchedLabel() { return EngineRules::KindLabel(LatchedKindNow()); }
 
 inline EngineRules::Manifest CurrentManifest()
 {
@@ -319,13 +386,18 @@ inline EngineRules::EngineInput Input()
     EngineRules::EngineInput in;
     std::lock_guard<std::mutex> lock(s.mutex);
     in.name = s.name;
+    in.kind = s.kind;
+    if (!s.manifest.dll.empty())
+        in.dllName = s.manifest.dll;
     in.manifestOk = s.manifestOk;
+    in.manifestNewer = s.manifestNewer;
     in.gpuRefusal = s.gpuRefusal;
     in.checking = s.checking.load();
-    in.checkedFiles = s.checked.load();
-    in.totalFiles = s.total;
+    in.checkedBytes = s.checked.load();
+    in.totalBytes = s.total;
     in.damagedFile = s.damaged;
     in.dllFailed = s.dllFailed;
+    in.dllReason = s.dllReason;
     in.createReason = Route().FailureReason();
     in.failedEarlier = Route().FailedEarlier();
     in.engineRunning = EngineRunning();

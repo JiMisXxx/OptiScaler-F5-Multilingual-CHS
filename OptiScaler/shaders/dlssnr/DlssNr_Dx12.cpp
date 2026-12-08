@@ -382,7 +382,7 @@ struct NrState
 
     // The frame shrunk for the model, when it is working below full resolution.
     ID3D12Resource* colorSmall = nullptr;
-    // The motion the NVFP4 engine reads when the game's is a sub-rectangle of its texture: the rectangle copied out,
+    // The motion the engine set reads when the game's is a sub-rectangle of its texture: the rectangle copied out,
     // in its own texture at rest in NON_PIXEL_SHADER_RESOURCE (the engine takes a whole texture, from 0,0)
     ID3D12Resource* engineMotion = nullptr;
     unsigned int engineMotionW = 0;
@@ -879,8 +879,8 @@ void* __cdecl EngineRouteCreate(const wchar_t* snippet, const wchar_t* data, ID3
                                  skin, autoMask, uiCorrection);
     if (couldRun && !route.WouldRun())
     {
-        LOG_WARN("DLSS-NR: the NVFP4 engine could not make its feature ({}); the DLL's own kernels run",
-                 route.FailureReason());
+        LOG_WARN("DLSS-NR: the {} engine could not make its feature ({}); the DLL's own kernels run",
+                 DlssNr::Engine::LatchedLabel(), route.FailureReason());
         // The engine could not make its feature and the forwarder made a Base one in the same call: that one is already
         // the Base build, so the key it is recorded under is Base's (no second build), and whatever the engine left on
         // the device goes behind the fence
@@ -1298,24 +1298,33 @@ void EngineDeviceAddRef(ID3D12Device* device)
         device->AddRef();
 }
 
-// The engine's kernels and weights of a device, released once no engine feature lives on it and the GPU is done with
-// the lists that used them (parked behind the features, in the same retire list). One that came back in use meanwhile
-// goes back to the router, which hands it over again when its last feature is released.
-void __cdecl EngineDeviceRelease(void* device)
+// One plugin's kernels and weights of a device, released once no feature of that plugin lives on the device and the GPU
+// is done with the lists that used them (parked behind the features, in the same retire list). One that came back in
+// use meanwhile goes back to the router, which hands it over again when its last feature is released. It is always the
+// plugin that made the features, not the one latched now: a set switch leaves parked features of the old plugin.
+void ReleaseEngineDevice(const DlssNr::EngineRouter::OwnedDevice& owned)
 {
-    auto* dev = static_cast<ID3D12Device*>(device);
-    if (DlssNr::Engine::Route().FeaturesOnDevice(dev) != 0)
+    ID3D12Device* dev = owned.device;
+    if (DlssNr::Engine::Route().FeaturesOnDevice(dev, owned.plugin.id) != 0)
     {
-        if (!DlssNr::Engine::Route().GiveBackDevice(dev))
+        if (!DlssNr::Engine::Route().GiveBackDevice(owned))
             dev->Release(); // noted again meanwhile: that noting holds a reference
         return;
     }
-    if (auto release = DlssNr::Engine::Route().GetPlugin().releaseDevice)
-        release(dev);
+    if (owned.plugin.releaseDevice)
+        owned.plugin.releaseDevice(dev);
+    DlssNr::Engine::Route().DeviceReleased(owned); // the weights it held there are gone
     // What was set aside for this device went with it: the tickets are void, their references are dropped here
-    for (size_t n = DlssNr::Engine::Route().DropRetiredFor(dev); n > 0; --n)
+    for (size_t n = DlssNr::Engine::Route().DropRetiredFor(dev, owned.plugin.id); n > 0; --n)
         dev->Release();
     dev->Release();
+}
+
+void __cdecl EngineDeviceRelease(void* item)
+{
+    auto* owned = static_cast<DlssNr::EngineRouter::OwnedDevice*>(item);
+    ReleaseEngineDevice(*owned);
+    delete owned;
 }
 
 // Buffers the engine set aside for resolutions no feature needs any more: freed once the GPU is done with the lists
@@ -1324,13 +1333,14 @@ struct EngineRetiredBuffers
 {
     ID3D12Device* device = nullptr;
     unsigned long long ticket = 0;
+    DlssNr::EngineRouter::Plugin plugin; // the plugin that set them aside frees them
 };
 
 void __cdecl EngineRetiredRelease(void* item)
 {
     auto* retired = static_cast<EngineRetiredBuffers*>(item);
-    if (auto free = DlssNr::Engine::Route().GetPlugin().freeRetired)
-        free(retired->device, retired->ticket);
+    if (retired->plugin.freeRetired)
+        retired->plugin.freeRetired(retired->device, retired->ticket);
     retired->device->Release();
     delete retired;
 }
@@ -1343,14 +1353,14 @@ void ParkEngineDevices()
     {
         // the ticket's reference on the device goes to the parked release (EngineRetiredRelease drops it)
         NrRetired r;
-        r.feature = new EngineRetiredBuffers { retired.device, retired.ticket };
+        r.feature = new EngineRetiredBuffers { retired.device, retired.ticket, retired.plugin };
         r.featureRelease = &EngineRetiredRelease;
         ParkNr(r);
     }
-    for (ID3D12Device* device : DlssNr::Engine::Route().TakeDevices())
+    for (const auto& owned : DlssNr::Engine::Route().TakeDevices())
     {
         NrRetired r;
-        r.feature = device;
+        r.feature = new DlssNr::EngineRouter::OwnedDevice(owned);
         r.featureRelease = &EngineDeviceRelease;
         ParkNr(r);
     }
@@ -1427,8 +1437,8 @@ void ReleaseNrFeature(const NrRetired& r)
     // The last engine feature of a device is gone, and the GPU is done with it: the engine's objects of that device go
     // now (a device given back while a feature lived on it, a half-made create, a view that was parked on its own)
     if (r.feature != nullptr)
-        for (ID3D12Device* device : DlssNr::Engine::Route().TakeIdleDevices())
-            EngineDeviceRelease(device);
+        for (const auto& owned : DlssNr::Engine::Route().TakeIdleDevices())
+            ReleaseEngineDevice(owned);
 }
 
 void FreeNrRetiredNow(const NrRetired& r)
@@ -3112,10 +3122,11 @@ void LatchKernelSet(const Config& cfg)
     static bool adapterKnown = false;
     if (!adapterKnown && !DlssNr::KernelSet::Latched("").empty())
     {
-        const std::string gpuName = IdentifyGpu::getPrimaryGpu().name;
+        const auto gpu = IdentifyGpu::getPrimaryGpu();
+        const std::string gpuName = gpu.name;
         if (!gpuName.empty())
         {
-            DlssNr::Engine::SetAdapter(gpuName);
+            DlssNr::Engine::SetAdapter(gpuName, (unsigned) gpu.vendorId);
             adapterKnown = true;
         }
     }
@@ -5001,6 +5012,27 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
         SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
         SelectWeights(cfg, true);
+        // INT8 and FP8 keep each weights name on the GPU until the set's objects of the device are released (hundreds
+        // of MB): after a change of weights the new feature waits for the old ones to go, a few frames without the
+        // pass, instead of holding both. Bounded (Router::HoldCreate), and nothing here is a failure.
+        {
+            static bool holdLogged = false;
+            if (DlssNr::Engine::Route().HoldCreate(device, (int) PassPreset(cfg, 0)))
+            {
+                if (!holdLogged)
+                    LOG_INFO("DLSS-NR: waiting for the earlier {} weights to leave the GPU before the new ones load",
+                             DlssNr::Engine::LatchedLabel());
+                holdLogged = true;
+                device->Release();
+                return;
+            }
+            static unsigned gaveUpSeen = 0;
+            const unsigned gaveUp = DlssNr::Engine::Route().HoldsGivenUp();
+            if (gaveUp != gaveUpSeen)
+                LOG_WARN("DLSS-NR: the earlier weights did not leave the GPU in time; the new ones load beside them");
+            gaveUpSeen = gaveUp;
+            holdLogged = false;
+        }
         const auto tuning = TunedPass(cfg, 0);
         // Not at the same moment as a game's vkCreateDevice (native/DriverInitGate.h)
         native::DriverInitScope driverInit;
@@ -7550,9 +7582,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (reason != g_engineEvalReasonLogged || engineFailures % 3600 == 0)
         {
             g_engineEvalReasonLogged = reason;
-            LOG_WARN("DLSS-NR: the NVFP4 engine failed to evaluate ({}); the DLL's own kernels take over from the next "
+            LOG_WARN("DLSS-NR: the {} engine failed to evaluate ({}); the DLL's own kernels take over from the next "
                      "call (failures so far: {})",
-                     reason, engineFailures);
+                     DlssNr::Engine::LatchedLabel(), reason, engineFailures);
         }
     }
     else if (spatialFailed)
@@ -8971,13 +9003,13 @@ void Shutdown()
     // set-aside buffers first, they are tickets on those devices
     for (const auto& retired : DlssNr::Engine::Route().TakeRetired())
     {
-        if (auto free = DlssNr::Engine::Route().GetPlugin().freeRetired)
-            free(retired.device, retired.ticket);
+        if (retired.plugin.freeRetired)
+            retired.plugin.freeRetired(retired.device, retired.ticket);
         if (retired.device != nullptr)
             retired.device->Release(); // the ticket's reference
     }
-    for (ID3D12Device* device : DlssNr::Engine::Route().TakeDevices())
-        EngineDeviceRelease(device);
+    for (const auto& owned : DlssNr::Engine::Route().TakeDevices())
+        ReleaseEngineDevice(owned);
     if (g_nr.engineMotion != nullptr)
     {
         g_nr.engineMotion->Release();

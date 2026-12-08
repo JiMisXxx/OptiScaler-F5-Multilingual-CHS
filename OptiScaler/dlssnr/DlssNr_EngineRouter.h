@@ -1,18 +1,24 @@
 #pragma once
-// Engine sets: which of the two model backends a feature belongs to. The render path calls ONE create
-// / evaluate / release; these decide per call. A pass on Preset A of a latched, ready engine set goes to the engine
-// plugin (nr_engine_nvfp4.dll); every other pass, and a pass the engine could not create, goes to the forwarder as
-// before. A feature is released by the backend that made it. Plain code with function pointers for both backends, no
-// config and no D3D12 headers, so tests/nr_engine_router_smoke.cpp runs it with stubs.
+// Engine sets: which backend a feature belongs to. The render path calls ONE create / evaluate / release; these decide
+// per call. A pass on Preset A of a latched, ready engine set goes to that set's plugin DLL (NVFP4, INT8 or FP8); every
+// other pass, and a pass the engine could not create, goes to the forwarder as before. A feature is released by the
+// backend that made it: the router keeps, for each feature, the plugin that created it, because the latched set may
+// have changed since (features parked behind a fence outlive a switch) and every set folder has its own plugin DLL that
+// stays loaded. The same goes for the devices a plugin made objects on and for the buffers it set aside: they are told
+// apart by plugin. Plain code with function pointers for both backends, no config and no D3D12 headers, so
+// tests/nr_engine_router_smoke.cpp runs it with stubs.
 //
-// Reuse bottleneck for an engine feature follows [DlssNr] VitEvery: the plugin is told, before each evaluation, to
-// compute and keep the ViT result, to reuse the kept one, or to do neither (DlssNr_EngineRules.h ChooseReuse). A kept
-// result is only reused while the command list it was recorded on has not been discarded (reset without being
-// executed): the watcher below reports that, and without a watcher a kept result is never reused.
+// Reuse bottleneck for an engine feature follows [DlssNr] VitEvery where the plugin's kind can do it (Plugin::reuse):
+// the plugin is told, before each evaluation, to compute and keep the ViT result, to reuse the kept one, or to do
+// neither (DlssNr_EngineRules.h ChooseReuse). A kept result is only reused while the command list it was recorded on
+// has not been discarded (reset without being executed): the watcher below reports that, and without a watcher a kept
+// result is never reused. A plugin that cannot reuse is never asked: every evaluation runs in full.
 
 #include "DlssNr_EngineRules.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,6 +57,13 @@ struct Plugin
     int (*configure)(const wchar_t* packDir, int weightSet) = nullptr;
     void (*setReuse)(int mode) = nullptr;
     void (*releaseDevice)(ID3D12Device*) = nullptr;
+    // Which plugin this is: features, devices and tickets are matched by it (two sets can have their own copy of the
+    // DLL loaded at once). Any number that is the same for the same DLL and different for another one.
+    uintptr_t id = 0;
+    bool reuse = true; // the plugin can skip the ViT run (EngineRules::KindHasReuse of its kind)
+    // Every weights name the plugin used stays on the GPU until its device objects are released (INT8 and FP8: hundreds
+    // of MB each), so a create with other weights waits for them to go (HoldCreate)
+    bool holdsWeights = false;
     // Optional: sets aside the buffers of Model resolutions no feature uses any more (returns a ticket, 0 = nothing)
     // and frees what a ticket set aside once the GPU is done with every list recorded before it was handed out
     unsigned long long (*retireIdle)(ID3D12Device*, unsigned keep, unsigned recent) = nullptr;
@@ -88,7 +101,22 @@ struct Retired
 {
     ID3D12Device* device = nullptr;
     unsigned long long ticket = 0;
+    Plugin plugin; // the plugin that set the buffers aside: it frees them
 };
+
+// A device an engine feature was made on, with the plugin that made it (that plugin releases its objects of the device)
+struct OwnedDevice
+{
+    ID3D12Device* device = nullptr;
+    Plugin plugin;
+};
+
+// How long a create waits for the old weights to leave the GPU before it runs anyway (a feature of the plugin that the
+// game keeps alive would otherwise hold it for ever)
+constexpr std::chrono::milliseconds kHoldLimit { 3000 };
+// A hold nobody asked about for this long was interrupted (Neural Rendering turned off, the feature gone): the next
+// need starts a new wait instead of continuing the old start time.
+constexpr std::chrono::milliseconds kHoldGap { 2000 };
 
 // The router never holds its lock across a call into the engine or the forwarder: a create or an evaluation can take a
 // long time, and the menu reads these answers every frame.
@@ -190,8 +218,11 @@ class Router
             weights = _weights;
             // The device is noted BEFORE the create: a create that fails half way can leave objects of the engine on
             // it, and the caller releases them behind the fence (TakeDevices)
-            if (useEngine && device != nullptr && _devices.insert(device).second)
+            if (useEngine && device != nullptr && _devices.emplace(DeviceKey(plugin.id, device), plugin).second)
                 insertedDevice = true;
+            // The weights are noted before the create too: a create that fails half way may have uploaded them
+            if (useEngine && device != nullptr)
+                _deviceWeights[DeviceKey(plugin.id, device)].insert(weights);
         }
         if (useEngine)
         {
@@ -211,10 +242,11 @@ class Router
             {
                 Feature f;
                 f.device = device;
+                f.plugin = plugin;
                 _features[feature] = f;
                 _everRan = true;
                 ++_counters.engineCreates;
-                RetireLocked(device);
+                RetireLocked(device, plugin);
                 return feature;
             }
             NoteFailureLocked(failure);
@@ -222,7 +254,7 @@ class Router
             ++_counters.forwarderCreates;
             // A create that failed half way may have left buffers behind: whatever the plugin keeps for a size that
             // no live feature of this device uses is set aside (it is freed behind the fence, like after a resize)
-            RetireLocked(device);
+            RetireLocked(device, plugin);
         }
         else
         {
@@ -261,9 +293,11 @@ class Router
             {
                 Feature& f = it->second;
                 const auto state = f.save ? (EngineRules::SaveState) f.save->load() : EngineRules::SaveState::None;
-                mode = EngineRules::ChooseReuse(_hints.every, _hints.slot, reset != 0, _hints.forcedFull,
-                                                EngineRules::SaveUsable(state), f.skips);
-                plugin = _plugin;
+                // The plugin that made the feature runs it, whatever set is latched now
+                plugin = f.plugin;
+                if (plugin.reuse)
+                    mode = EngineRules::ChooseReuse(_hints.every, _hints.slot, reset != 0, _hints.forcedFull,
+                                                    EngineRules::SaveUsable(state), f.skips);
                 ++_counters.engineEvaluates;
             }
         }
@@ -273,12 +307,14 @@ class Router
                                       motionW, motionH, depthBX, depthBY, motionBX, motionBY, depthInverted, reset,
                                       intensity, style, structure, tone, skin, autoMask, mvX, mvY)
                        : 0;
-        plugin.setReuse((int) mode);
+        if (plugin.reuse)
+            plugin.setReuse((int) mode);
         const int result =
             plugin.evaluate(cmd, feature, caps, color, depth, motion, output, width, height, guideW, guideH, motionW,
                             motionH, depthBX, depthBY, motionBX, motionBY, depthInverted, reset, intensity, style,
                             structure, tone, skin, autoMask, mvX, mvY);
-        plugin.setReuse(0); // nothing leaks into the next call
+        if (plugin.reuse)
+            plugin.setReuse(0); // nothing leaks into the next call
         const std::string error = result != 1 ? ErrorOf(plugin.error) : std::string();
         std::lock_guard<std::mutex> lock(_m);
         _lastEngineCall = true;
@@ -287,9 +323,13 @@ class Router
         {
             _lastError = error;
             // This frame passes through; from now on Base runs (the next create goes to the forwarder). Neural
-            // Rendering itself stays on.
-            NoteFailureLocked(error);
-            _evalFailed = true;
+            // Rendering itself stays on. Only the plugin that is current now decides that: a parked feature of an
+            // earlier set failing says nothing about the set the player runs
+            if (plugin.id == _plugin.id)
+            {
+                NoteFailureLocked(error);
+                _evalFailed = true;
+            }
             if (it != _features.end())
             {
                 it->second.save.reset();
@@ -336,9 +376,9 @@ class Router
             if (mine)
             {
                 device = it->second.device;
+                plugin = it->second.plugin;
                 _features.erase(it);
                 ++_counters.engineReleases;
-                plugin = _plugin;
             }
             else
             {
@@ -354,7 +394,7 @@ class Router
         }
         plugin.release(feature);
         std::lock_guard<std::mutex> lock(_m);
-        RetireLocked(device); // the size this feature had may be unused now
+        RetireLocked(device, plugin); // the size this feature had may be unused now
     }
 
     bool Owns(void* feature)
@@ -362,45 +402,113 @@ class Router
         std::lock_guard<std::mutex> lock(_m);
         return _features.count(feature) != 0;
     }
-    // Engine features alive on a device: the engine's kernels and weights of that device are only released at zero
-    size_t FeaturesOnDevice(ID3D12Device* device)
+    // Features of one plugin alive on a device: that plugin's kernels and weights of the device are only released at
+    // zero
+    size_t FeaturesOnDevice(ID3D12Device* device, uintptr_t pluginId)
     {
         std::lock_guard<std::mutex> lock(_m);
-        return FeaturesOnLocked(device);
+        return FeaturesOnLocked(device, pluginId);
     }
-    // Features the engine made that are alive (a parked one counts until its release runs)
+    // Features the current plugin made that are alive (a parked one counts until its release runs). The menu asks "is
+    // the engine of the set the player runs doing something", so features of an earlier set's plugin do not count.
     size_t EngineFeatures()
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        size_t n = 0;
+        for (const auto& f : _features)
+            n += f.second.plugin.id == _plugin.id ? 1 : 0;
+        return n;
+    }
+    // Every feature of every plugin that is alive
+    size_t AllEngineFeatures()
     {
         std::lock_guard<std::mutex> lock(_m);
         return _features.size();
     }
-    // The devices an engine feature was made on, handed over once (each had one reference taken); the caller releases
-    // the engine's objects of each (nr_engine_release_device) when the GPU is done with the last list that used them
-    std::vector<ID3D12Device*> TakeDevices()
+    // Before a create: true while the create should wait. The create would run on a plugin that keeps every weights
+    // name it used on the GPU (Plugin::holdsWeights), this device holds other weights of it, and its objects of the
+    // device are not released yet (DeviceReleased). The caller skips the pass for the frame and asks again; after
+    // kHoldLimit it gets false so a feature the game keeps alive cannot hold the pass off for ever (counted in
+    // HoldsGivenUp).
+    bool HoldCreate(ID3D12Device* device, int preset,
+                    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+                    std::chrono::milliseconds limit = kHoldLimit)
     {
         std::lock_guard<std::mutex> lock(_m);
-        std::vector<ID3D12Device*> out(_devices.begin(), _devices.end());
+        const bool engine = EngineRules::PassUsesEngine(_latched, _ready, (unsigned) preset);
+        bool needed = false;
+        if (engine && _plugin.holdsWeights && device != nullptr)
+        {
+            const auto it = _deviceWeights.find(DeviceKey(_plugin.id, device));
+            needed = it != _deviceWeights.end() && !it->second.empty() && it->second.count(_weights) == 0;
+        }
+        if (!needed)
+        {
+            _holding = false;
+            return false;
+        }
+        if (_holding && now - _holdLast > kHoldGap)
+            _holding = false;
+        _holdLast = now;
+        if (!_holding)
+        {
+            _holding = true;
+            _holdSince = now;
+            _holdGaveUp = false;
+        }
+        if (now - _holdSince > limit)
+        {
+            if (!_holdGaveUp)
+            {
+                _holdGaveUp = true;
+                ++_holdsGivenUp;
+            }
+            return false;
+        }
+        return true;
+    }
+    unsigned HoldsGivenUp()
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        return _holdsGivenUp;
+    }
+    // A plugin released its objects of a device (nr_engine_release_device): the weights it held there are gone
+    void DeviceReleased(const OwnedDevice& owned)
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        _deviceWeights.erase(DeviceKey(owned.plugin.id, owned.device));
+    }
+    // The devices an engine feature was made on, one entry per plugin and device, handed over once (each had one
+    // reference taken); the caller has each plugin release its objects of the device (nr_engine_release_device) when
+    // the GPU is done with the last list that used them
+    std::vector<OwnedDevice> TakeDevices()
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        std::vector<OwnedDevice> out;
+        for (const auto& d : _devices)
+            out.push_back({ d.first.second, d.second });
         _devices.clear();
         return out;
     }
-    // The caller took a device (TakeDevices) but an engine feature lives on it: it is handed back, so the engine's
-    // objects of it are released when the last feature goes. True when the router now owns the caller's reference;
-    // false when the device was noted again meanwhile (that noting holds one) and the caller drops its own.
-    bool GiveBackDevice(ID3D12Device* device)
+    // The caller took a device (TakeDevices) but a feature of that plugin lives on it: it is handed back, so the
+    // plugin's objects of it are released when the last feature goes. True when the router now owns the caller's
+    // reference; false when the device was noted again meanwhile (that noting holds one) and the caller drops its own.
+    bool GiveBackDevice(const OwnedDevice& owned)
     {
         std::lock_guard<std::mutex> lock(_m);
-        return _devices.insert(device).second;
+        return _devices.emplace(DeviceKey(owned.plugin.id, owned.device), owned.plugin).second;
     }
-    // The noted devices no engine feature lives on any more, handed over once like TakeDevices (a reference each). The
-    // caller releases them as soon as the feature that was last is released, which is when the GPU is done with it.
-    std::vector<ID3D12Device*> TakeIdleDevices()
+    // The noted devices no feature of their plugin lives on any more, handed over once like TakeDevices (a reference
+    // each). The caller releases them as soon as the feature that was last is released, which is when the GPU is done
+    // with it.
+    std::vector<OwnedDevice> TakeIdleDevices()
     {
         std::lock_guard<std::mutex> lock(_m);
-        std::vector<ID3D12Device*> out;
+        std::vector<OwnedDevice> out;
         for (auto it = _devices.begin(); it != _devices.end();)
-            if (FeaturesOnLocked(*it) == 0)
+            if (FeaturesOnLocked(it->first.second, it->first.first) == 0)
             {
-                out.push_back(*it);
+                out.push_back({ it->first.second, it->second });
                 it = _devices.erase(it);
             }
             else
@@ -417,14 +525,14 @@ class Router
         out.swap(_retired);
         return out;
     }
-    // The retire tickets of one device, taken out of the list (the caller released the device's engine objects, so
-    // the tickets are void): the number is how many references on the device the caller drops
-    size_t DropRetiredFor(ID3D12Device* device)
+    // The retire tickets of one plugin on one device, taken out of the list (the caller released that plugin's objects
+    // of the device, so the tickets are void): the number is how many references on the device the caller drops
+    size_t DropRetiredFor(ID3D12Device* device, uintptr_t pluginId)
     {
         std::lock_guard<std::mutex> lock(_m);
         size_t n = 0;
         for (auto it = _retired.begin(); it != _retired.end();)
-            if (it->device == device)
+            if (it->device == device && it->plugin.id == pluginId)
             {
                 ++n;
                 it = _retired.erase(it);
@@ -483,6 +591,7 @@ class Router
     struct Feature
     {
         ID3D12Device* device = nullptr;
+        Plugin plugin;                          // the plugin that made it (release and evaluate go there)
         std::shared_ptr<std::atomic<int>> save; // where the kept ViT result stands (EngineRules::SaveState)
         unsigned int skips = 0;                 // evaluations in a row that reused it
     };
@@ -497,25 +606,30 @@ class Router
         _failedEarlier = true;
         _ready = false;
     }
-    size_t FeaturesOnLocked(ID3D12Device* device) const
+    static std::pair<uintptr_t, ID3D12Device*> DeviceKey(uintptr_t pluginId, ID3D12Device* device)
+    {
+        return { pluginId, device };
+    }
+    size_t FeaturesOnLocked(ID3D12Device* device, uintptr_t pluginId) const
     {
         size_t n = 0;
         for (const auto& f : _features)
-            n += f.second.device == device ? 1 : 0;
+            n += f.second.device == device && f.second.plugin.id == pluginId ? 1 : 0;
         return n;
     }
-    // Sets aside the buffers of resolutions no live feature of the device needs (see Plugin::retireIdle)
-    void RetireLocked(ID3D12Device* device)
+    // Sets aside the buffers of resolutions no live feature of that plugin on the device needs (see Plugin::retireIdle)
+    void RetireLocked(ID3D12Device* device, const Plugin& plugin)
     {
-        if (!_plugin.retireIdle || device == nullptr)
+        if (!plugin.retireIdle || device == nullptr)
             return;
-        const unsigned long long ticket = _plugin.retireIdle(device, (unsigned) FeaturesOnLocked(device) + 1u, 8u);
+        const unsigned long long ticket =
+            plugin.retireIdle(device, (unsigned) FeaturesOnLocked(device, plugin.id) + 1u, 8u);
         if (ticket == 0)
             return;
         // The device must outlive the ticket: a reference goes with it
         if (_addRef)
             _addRef(device);
-        _retired.push_back({ device, ticket });
+        _retired.push_back({ device, ticket, plugin });
     }
 
     std::mutex _m;
@@ -530,7 +644,11 @@ class Router
     int _weights = 0;
     EvalHints _hints;
     std::map<void*, Feature> _features;
-    std::set<ID3D12Device*> _devices;
+    std::map<std::pair<uintptr_t, ID3D12Device*>, Plugin> _devices;              // (plugin id, device) -> that plugin
+    std::map<std::pair<uintptr_t, ID3D12Device*>, std::set<int>> _deviceWeights; // weights each plugin keeps per device
+    bool _holding = false, _holdGaveUp = false;
+    std::chrono::steady_clock::time_point _holdSince {}, _holdLast {};
+    unsigned _holdsGivenUp = 0;
     std::vector<Retired> _retired;
     std::string _reason, _lastError;
     bool _failedEarlier = false, _lastEngineCall = false, _everRan = false, _evalFailed = false;

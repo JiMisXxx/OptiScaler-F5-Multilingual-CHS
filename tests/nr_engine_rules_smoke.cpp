@@ -5,6 +5,7 @@
 #include "../OptiScaler/dlssnr/DlssNr_EngineRules.h"
 #include "../OptiScaler/dlssnr/DlssNr_KernelSetRules.h"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -55,6 +56,84 @@ int main()
     CHECK(SafeRelativePath("a/./b").empty() && SafeRelativePath("/a").empty() && SafeRelativePath("a/").empty());
     CHECK(PlainName("NVFP4 (RTX 50)"));
     CHECK(PlainName("2xPass") && !PlainName("a/b") && !PlainName("") && !PlainName("end."));
+    CHECK(PlainName("INT8 (RTX 30+)") && PlainName("FP8 (RTX 30+)") && !PlainName("a+/b") && !PlainName("x:y"));
+    CHECK(m.kind == Kind::Nvfp4);
+
+    // Kinds: the manifest says which one, the pack folder and the words follow it
+    {
+        const auto kindManifest = [](const char* engine, const char* name, const char* dll)
+        {
+            return std::string("format=1\nname=") + name + "\nengine=" + engine + "\nengine_dll=" + dll +
+                   "\nweights.Original=1\nweights.2xPass=2\nfile.1=" + dll + "|1|0\n";
+        };
+        const Manifest i8 = ParseManifest(kindManifest("int8", "INT8 (RTX 30+)", "nr_engine_int8.dll"));
+        const Manifest f8 = ParseManifest(kindManifest("fp8", "FP8 (RTX 30+)", "nr_engine_fp8.dll"));
+        CHECK(i8.valid && i8.kind == Kind::Int8 && f8.valid && f8.kind == Kind::Fp8);
+        CHECK(WeightsNumber(i8, "2xPass") == 2 && WeightsNumber(i8, "") == 1);
+        CHECK(std::string(KindName(Kind::Nvfp4)) == "nvfp4" && std::string(KindName(Kind::Int8)) == "int8" &&
+              std::string(KindName(Kind::Fp8)) == "fp8");
+        CHECK(std::string(KindLabel(Kind::Int8)) == "INT8" && std::string(KindLabel(Kind::Fp8)) == "FP8");
+        Kind k = Kind::Nvfp4;
+        CHECK(KindFromName("fp8", k) && k == Kind::Fp8 && !KindFromName("FP8", k) && !KindFromName("", k));
+        CHECK(!ParseManifest(kindManifest("int4", "x", "a.dll")).valid);
+        // only the 4-bit plan can reuse the bottleneck
+        CHECK(KindHasReuse(Kind::Nvfp4) && !KindHasReuse(Kind::Int8) && !KindHasReuse(Kind::Fp8));
+        CHECK(ReuseLine(Kind::Nvfp4).find("follows Performance") != std::string::npos);
+        CHECK(ReuseLine(Kind::Int8) == "Reuse bottleneck: not available with INT8 (every frame runs the whole model).");
+        CHECK(ReuseLine(Kind::Fp8).find("FP8") != std::string::npos);
+
+        // GPU rule per kind: NVFP4 needs RTX 50; INT8 and FP8 run on RTX 30, 40 and 50; RTX 20 and GTX never
+        for (const Kind kind : { Kind::Int8, Kind::Fp8 })
+        {
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 5070 Ti", kind).empty());
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 4090", kind).empty());
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 3060", kind).empty());
+            CHECK(GpuRefusal("NVIDIA GeForce RTX 2080", kind) == "RTX 20");
+            CHECK(GpuRefusal("NVIDIA GeForce GTX 1080", kind) == "GTX");
+            CHECK(GpuRefusal("NVIDIA RTX 2000 Ada Generation", kind).empty()); // the number is the model, the card is RTX 40
+        }
+        CHECK(GpuRefusal("NVIDIA RTX 2000 Ada Generation") == "RTX 40");
+        CHECK(GpuRefusal("NVIDIA GeForce RTX 3060", Kind::Nvfp4) == "RTX 30");
+
+        // The words follow the kind
+        EngineInput e;
+        e.kind = Kind::Int8;
+        e.dllName = "nr_engine_int8.dll";
+        e.name = "INT8 (RTX 30+)";
+        e.gpuName = "RTX 3060";
+        e.featureBuilt = true;
+        e.engineRunning = true;
+        CHECK(StatusFor(e).text == "Active: INT8 (RTX 30+) on RTX 3060" && StatusFor(e).severity == 1);
+        EngineInput b = e;
+        b.gpuRefusal = "RTX 20";
+        CHECK(StatusFor(b).text == "Base is running: INT8 needs an RTX 30 or newer GPU (this is RTX 20)");
+        b = e;
+        b.kind = Kind::Fp8;
+        b.gpuRefusal = "GTX";
+        CHECK(StatusFor(b).text == "Base is running: FP8 needs an RTX 30 or newer GPU (this is GTX)");
+        b = e;
+        b.dllFailed = true;
+        CHECK(StatusFor(b).text ==
+              "Base is running: nr_engine_int8.dll is missing or would not load. Copy the nr_kernels folder again");
+        b = e;
+        b.failedEarlier = true;
+        CHECK(StatusFor(b).text == "Base is running: INT8 did not start properly last time.");
+        b.createReason = "not enough memory. Nothing was shown.";
+        CHECK(StatusFor(b).text == "Base is running: not enough free GPU memory for INT8");
+        b.createReason = "this GPU (architecture 0x140) is not an RTX 30, 40 or 50 series GPU";
+        CHECK(StatusFor(b).text == "Base is running: this GPU has no INT8 kernels");
+        b.createReason = "nvapi status -5 at create";
+        CHECK(StatusFor(b).text.find("refused an INT8 call") != std::string::npos);
+        b.createReason = "";
+        b.kind = Kind::Fp8;
+        CHECK(StatusFor(b).text == "Base is running: FP8 did not start properly last time.");
+        b = e;
+        b.anyPassOnEngine = false;
+        CHECK(StatusFor(b).text == "No pass runs Preset A: INT8 is not used");
+        CHECK(ReasonText("", Kind::Fp8) == "FP8 could not start");
+        // none of the words of another kind leak in
+        CHECK(StatusFor(e).text.find("NVFP4") == std::string::npos && StatusFor(e).text.find("RTX 50") == std::string::npos);
+    }
 
     // Weights names
     bool known = false;
@@ -120,9 +199,9 @@ int main()
     CHECK(StatusFor(bad).text == "Base is running: NVFP4 needs an RTX 50 GPU (this is RTX 40)" && !StatusFor(bad).retry);
     bad = in;
     bad.checking = true;
-    bad.checkedFiles = 3;
-    bad.totalFiles = 9;
-    CHECK(StatusFor(bad).text == "Checking files: 3 of 9" && StatusFor(bad).severity == 0);
+    bad.checkedBytes = 120ull << 20;
+    bad.totalBytes = (1210ull << 20) + 1; // a partial MB counts as a whole one
+    CHECK(StatusFor(bad).text == "Checking files: 120 of 1211 MB" && StatusFor(bad).severity == 0);
     bad = in;
     bad.damagedFile = "weights_2x.bin";
     CHECK(StatusFor(bad).text == "Base is running: weights_2x.bin is damaged. Copy the nr_kernels folder again");
@@ -169,6 +248,152 @@ int main()
         page.reachesModel = true;
         page.latched = "";
         CHECK(K::StatusFor(page).text.find("Turn Neural Rendering off and on") != std::string::npos);
+    }
+
+    // F2 / F3: which weights run. A set without an Original entry (the FP8 pack) shows and runs its first entry
+    {
+        const std::string fp8 =
+            "format=1\nname=FP8 (RTX 30+)\nengine=fp8\nengine_dll=nr_engine_fp8.dll\nweights.2xPass=5\nweights.3xPass=6\n"
+            "file.1=nr_engine_fp8.dll|1|0\n";
+        const Manifest f8 = ParseManifest(fp8);
+        CHECK(f8.valid);
+        CHECK(WeightsNumber(f8, "") == 5 && ResolveWeights(f8, "").name == "2xPass" && ResolveWeights(f8, "").isDefault);
+        CHECK(!ResolveWeights(f8, "").original);
+        CHECK(WeightsDefaultLabel(f8) == "2xPass (this set's default)");
+        CHECK(WeightsShown(f8, "") == "2xPass (this set's default)");
+        CHECK(WeightsShown(f8, "3xpass") == "3xPass" && WeightsNumber(f8, "3xpass") == 6);
+        CHECK(WeightsShown(f8, "Original") == "Original (not offered by this set)");
+        CHECK(WeightsNumber(f8, "Original", &known) == 5 && !known); // not offered: the default runs
+        // the saved name is not in the set: one line, which weights run instead
+        auto lines = WeightsLines(f8, "Original", 1);
+        CHECK(lines.size() == 1 && lines[0] == "The saved weights \"Original\" are not in this set: 2xPass runs instead.");
+        // several passes follow what runs, not the saved text
+        lines = WeightsLines(f8, "", 2);
+        CHECK(lines.size() == 1 && lines[0] == "2xPass already runs several passes in one: set Passes to 1.");
+        CHECK(WeightsLines(f8, "", 1).empty());
+        lines = WeightsLines(f8, "Original", 2); // not in the set, the default 2xPass runs: both lines
+        CHECK(lines.size() == 2);
+        // a set that lists Original: empty = Original, "2xPass Alt" and "3xPass" are several-pass names too
+        const Manifest i8 = ParseManifest("format=1\nname=INT8 (RTX 30+)\nengine=int8\nengine_dll=a.dll\nweights.2xPass=2\n"
+                                          "weights.Original=1\nweights.2xPass Alt=4\nfile.1=a.dll|1|0\n");
+        CHECK(i8.valid && ResolveWeights(i8, "").name == "Original" && WeightsNumber(i8, "") == 1); // Original wins over order
+        CHECK(WeightsDefaultLabel(i8) == "Original (the set's own)");
+        CHECK(WeightsLines(i8, "", 3).empty());
+        CHECK(WeightsLines(i8, "2xpass alt", 2).size() == 1 && WeightsLines(i8, "2xpass alt", 1).empty());
+        CHECK(MultiPassOf("2xPass") == 2 && MultiPassOf("3XPASS") == 3 && MultiPassOf("2xPass Alt") == 2);
+        CHECK(MultiPassOf("Original") == 0 && MultiPassOf("2x") == 0 && MultiPassOf("4xPass") == 0 && MultiPassOf("") == 0);
+        CHECK(WeightsShown(i8, "V7 trained") == "V7 trained (not offered by this set)");
+    }
+
+    // F4: GPU names. RTX 2050 is Ampere; Quadro RTX / TITAN RTX are Turing; another vendor is refused before the files
+    {
+        CHECK(GpuRefusal("NVIDIA GeForce RTX 2050", Kind::Int8).empty() && GpuRefusal("NVIDIA GeForce RTX 2050", Kind::Fp8).empty());
+        CHECK(GpuRefusal("NVIDIA GeForce RTX 2050", Kind::Nvfp4) == "RTX 30");
+        CHECK(GpuRefusal("NVIDIA GeForce RTX 2060", Kind::Int8) == "RTX 20" && GpuRefusal("NVIDIA GeForce RTX 2070 SUPER", Kind::Fp8) == "RTX 20");
+        CHECK(GpuRefusal("Quadro RTX 4000", Kind::Int8) == "RTX 20" && GpuRefusal("NVIDIA Quadro RTX 5000", Kind::Fp8) == "RTX 20");
+        CHECK(GpuRefusal("NVIDIA TITAN RTX", Kind::Int8) == "RTX 20");
+        CHECK(GpuRefusal("NVIDIA RTX A4000", Kind::Int8).empty() && GpuRefusal("NVIDIA RTX 2000 Ada Generation", Kind::Fp8).empty());
+        CHECK(GpuRefusal("AMD Radeon RX 7900", Kind::Int8, 0x1002) == "a non-NVIDIA GPU");
+        CHECK(GpuRefusal("Intel(R) Arc(TM) B580", Kind::Nvfp4, 0x8086) == "a non-NVIDIA GPU");
+        CHECK(GpuRefusal("NVIDIA GeForce RTX 3060", Kind::Int8, 0x10DE).empty());
+        CHECK(GpuRefusal("Something", Kind::Int8, 0).empty()); // vendor unknown: by name only
+        EngineInput e;
+        e.kind = Kind::Int8;
+        e.gpuRefusal = "a non-NVIDIA GPU";
+        CHECK(StatusFor(e).text == "Base is running: INT8 needs an RTX 30 or newer GPU (this is a non-NVIDIA GPU)");
+    }
+
+    // F8: an engine this OptiScaler does not know is "needs a newer OptiScaler", not "damaged"
+    {
+        const Manifest unk = ParseManifest("format=1\nname=x\nengine=int4\nengine_dll=a.dll\nweights.A=0\nfile.1=a.dll|1|0\n");
+        CHECK(!unk.valid && unk.needsNewer);
+        CHECK(ParseManifest("format=2\nengine=nvfp4\n").needsNewer);
+        CHECK(!ParseManifest("format=1\nname=x\nengine=nvfp4\nengine_dll=..\\a.dll\nweights.A=0\nfile.1=a.dll|1|0\n").needsNewer);
+        CHECK(!ParseManifest("not a manifest").needsNewer);
+        EngineInput e;
+        e.manifestOk = false;
+        e.manifestNewer = true;
+        CHECK(StatusFor(e).text == "Base is running: this set needs a newer OptiScaler" && !StatusFor(e).retry);
+        e.manifestNewer = false;
+        CHECK(StatusFor(e).text.find("damaged") != std::string::npos && StatusFor(e).retry);
+    }
+
+    // F6: the plugin is asked for its kind and the answer is read (stub plugins)
+    {
+        static int asked = -1;
+        static int answer = 1;
+        static const char* said = "";
+        const auto setKind = [](int kind) -> int { asked = kind; return answer; };
+        const auto error = []() -> const char* { return said; };
+        answer = 1;
+        CHECK(CheckPluginKind(Kind::Int8, +setKind, +error, "nr_engine_int8.dll").empty() && asked == 1);
+        answer = 0;
+        said = "this plugin runs FP8 only";
+        CHECK(CheckPluginKind(Kind::Int8, +setKind, +error, "nr_engine_int8.dll") ==
+              "nr_engine_int8.dll: this plugin runs FP8 only");
+        said = "";
+        CHECK(CheckPluginKind(Kind::Fp8, +setKind, +error, "nr_engine_fp8.dll") == "nr_engine_fp8.dll cannot run FP8");
+        CHECK(CheckPluginKind(Kind::Fp8, +setKind, nullptr, "nr_engine_fp8.dll") == "nr_engine_fp8.dll cannot run FP8");
+        // no such export: an old NVFP4 plugin is fine for NVFP4 only, with its own words for the others
+        CHECK(CheckPluginKind(Kind::Nvfp4, nullptr, nullptr, "nr_engine_nvfp4.dll").empty());
+        CHECK(CheckPluginKind(Kind::Int8, nullptr, nullptr, "nr_engine_int8.dll") ==
+              "nr_engine_int8.dll is too old for INT8. Copy the nr_kernels folder again");
+        EngineInput e;
+        e.kind = Kind::Int8;
+        e.dllFailed = true;
+        e.dllName = "nr_engine_int8.dll";
+        e.dllReason = "nr_engine_int8.dll is too old for INT8. Copy the nr_kernels folder again";
+        CHECK(StatusFor(e).text == "Base is running: nr_engine_int8.dll is too old for INT8. Copy the nr_kernels folder again");
+        e.dllReason.clear();
+        CHECK(StatusFor(e).text.find("is missing or would not load") != std::string::npos);
+    }
+
+    // F7: a set checked this session is not read again unless a file or the manifest changed
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "nr_engine_rules_verified";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir / "sub", ec);
+        const auto put = [&](const char* name, const std::string& text)
+        {
+            std::ofstream out(dir / name, std::ios::binary);
+            out << text;
+        };
+        put("a.bin", "12345");
+        put("sub/b.bin", "abcdefgh");
+        Manifest m;
+        m.files.push_back({ "a.bin", 5, 0 });
+        m.files.push_back({ "sub/b.bin", 8, 0 });
+        const std::string text = "manifest text";
+        const std::string stamp = FolderStamp(dir, m, text);
+        CHECK(!stamp.empty() && stamp == FolderStamp(dir, m, text));
+        VerifiedSets memory;
+        CHECK(!memory.Has(stamp));
+        memory.Add(stamp);
+        CHECK(memory.Has(stamp) && memory.Has(FolderStamp(dir, m, text)));
+        CHECK(FolderStamp(dir, m, "manifest text 2") != stamp);   // the manifest changed
+        CHECK(!memory.Has(FolderStamp(dir, m, "manifest text 2")));
+        put("a.bin", "123456");                                   // size changed
+        CHECK(FolderStamp(dir, m, text).empty());
+        put("a.bin", "12345");
+        fs::last_write_time(dir / "a.bin", fs::last_write_time(dir / "a.bin") + std::chrono::hours(1)); // same size, written again
+        CHECK(FolderStamp(dir, m, text) != stamp && !memory.Has(FolderStamp(dir, m, text)));
+        fs::remove(dir / "sub/b.bin", ec);
+        CHECK(FolderStamp(dir, m, text).empty());                 // a file is gone: no stamp, so the set is read
+        CHECK(!memory.Has(""));                                   // an empty stamp is never "known"
+        memory.Clear();
+        CHECK(!memory.Has(stamp));
+        fs::remove_all(dir, ec);
+        // the sliced CRC agrees with the bytewise one on odd lengths
+        std::vector<uint8_t> blob(1000);
+        for (size_t i = 0; i < blob.size(); ++i)
+            blob[i] = (uint8_t) (i * 31 + 7);
+        uint32_t whole = Crc32Update(0xFFFFFFFFu, blob.data(), blob.size());
+        uint32_t split = 0xFFFFFFFFu;
+        for (size_t at = 0; at < blob.size(); at += 13)
+            split = Crc32Update(split, blob.data() + at, std::min<size_t>(13, blob.size() - at));
+        CHECK(whole == split);
     }
 
     // File check: the CRC32 of the standard test string, a matching file passes, one flipped byte is "damaged"

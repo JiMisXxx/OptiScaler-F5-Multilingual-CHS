@@ -1105,6 +1105,22 @@ static void KernelPartsCard(Config* config, float menuResScale)
         ImGui::TextDisabled("%s", table.sameNote.c_str());
 }
 
+// The presets of the passes that run (the driver proxy runs one pass; passes beyond 3 use pass 1's), and whether the
+// engine set runs a given pass: it takes Preset A passes only, so a pass on Preset B or Default is the DLL's own
+static std::vector<unsigned> RunningPassPresets(Config* config)
+{
+    const unsigned passes =
+        config->DlssNrUseProxy.value_or_default() ? 1u : std::max(1u, config->DlssNrPasses.value_or_default());
+    std::vector<unsigned> presets;
+    for (unsigned pass = 0; pass < std::min(passes, 3u); ++pass)
+        presets.push_back(DlssNr::Profiles::PassPreset(*config, pass));
+    return presets;
+}
+static bool EngineRunsPass(Config* config, unsigned pass)
+{
+    return DlssNr::Engine::Route().WouldRun() && DlssNr::Profiles::PassPreset(*config, pass) == 1u;
+}
+
 // The Kernels page: the kernel set, and what the forwarder did with it. The set can only be changed while Neural
 // Rendering is off (it is latched at the player's switch). The Parts card below lists the network's parts.
 static void RenderKernelsPage(Config* config, float menuResScale)
@@ -1225,26 +1241,31 @@ static void RenderKernelsPage(Config* config, float menuResScale)
             const std::string current = option.value_or_default();
             const std::string listedName =
                 manifest.valid ? DlssNr::EngineRules::WeightsListed(manifest, current) : std::string();
-            const std::string shownWeights = current.empty()      ? std::string("Original (the set's own)")
-                                             : listedName.empty() ? current + " (not offered by this set)"
-                                                                  : listedName;
+            // One rule (EngineRules::ResolveWeights) says what runs: the first entry is the set's default, which is
+            // Original only when the set lists one
+            const std::string shownWeights = manifest.valid    ? DlssNr::EngineRules::WeightsShown(manifest, current)
+                                             : current.empty() ? std::string("The set's own")
+                                                               : current + " (not offered by this set)";
             if (ImGui::BeginCombo("Preset A weights", shownWeights.c_str()))
             {
-                if (ImGui::Selectable("Original (the set's own)", current.empty()))
+                const std::string defaultLabel =
+                    manifest.valid ? DlssNr::EngineRules::WeightsDefaultLabel(manifest) : std::string("The set's own");
+                if (ImGui::Selectable(defaultLabel.c_str(), current.empty()))
                     option = std::string();
                 for (const auto& w : manifest.weights)
                     if (ImGui::Selectable(w.first.c_str(), w.first == listedName))
                         option = w.first;
                 ImGui::EndCombo();
             }
-            HelpMarker("This set offers its own weights; a name it does not list runs the set's original weights.");
+            HelpMarker("This set offers its own weights; a name it does not list runs the set's default weights, "
+                       "the first entry of the list.");
             line(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
-                 "Reuse bottleneck: follows Performance > Reuse (every 2nd frame at most), with this set too.");
-            // 2xPass / 3xPass hold two / three passes in one: more passes on top repeat the work
-            if ((DlssNr::KernelSetRules::EqualsNoCase(current, "2xPass") ||
-                 DlssNr::KernelSetRules::EqualsNoCase(current, "3xPass")) &&
-                passCount > 1)
-                line(amber, current + " already runs several passes in one: set Passes to 1.");
+                 DlssNr::EngineRules::ReuseLine(manifest.valid ? manifest.kind : DlssNr::Engine::LatchedKindNow()));
+            // What runs, not what is saved: a name the set does not list, and 2xPass / 3xPass (which hold two / three
+            // passes in one, so more passes on top repeat the work)
+            if (manifest.valid)
+                for (const auto& text : DlssNr::EngineRules::WeightsLines(manifest, current, passCount))
+                    line(amber, text);
         }
 
         // The model weights, shared by every pass. A weights set works on a kernel set when it holds a file for
@@ -4324,21 +4345,44 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         // (used by some modified DLSS-NR DLLs). Only the one for the kernels actually running is used.
         // Once a frame has shown which set runs, only its checkbox is drawn (the other stays in the ini).
         const char* kernelSet = DlssNrNative::VitKernelSet();
-        // An NVFP4 engine pass reuses the bottleneck through its own plugin, on the same [DlssNr] VitEvery setting
+        // An NVFP4 engine pass reuses the bottleneck through its own plugin, on the same [DlssNr] VitEvery setting; an
+        // INT8 or FP8 engine pass cannot (DlssNr_EngineRules.h KindHasReuse), the setting still serves the DLL's passes
         const bool engineRuns = DlssNr::Engine::EngineRunning();
-        const bool kernelsSeen = engineRuns || DlssNrNative::VitKernelsSeen();
-        const bool plainKernels = !engineRuns && DlssNrNative::VitPlainKernels();
+        const auto engineKind = DlssNr::Engine::LatchedKindNow();
+        const bool engineReuses = engineRuns && DlssNr::EngineRules::KindHasReuse(engineKind);
+        // A pass on Preset B or Default keeps the DLL's own kernels beside the engine's Preset A passes: its Reuse
+        // setting is the one of those kernels (fp8 or plain FP16)
+        const auto runPresets = RunningPassPresets(config);
+        const bool dllPasses = !engineRuns || std::any_of(runPresets.begin(), runPresets.end(),
+                                                          [](unsigned preset) { return preset != 1u; });
+        const bool everyPassOnEngine = engineRuns && !dllPasses;
+        const bool kernelsSeen =
+            engineRuns ? (!dllPasses || DlssNrNative::VitKernelsSeen()) : DlssNrNative::VitKernelsSeen();
+        const bool plainKernels = dllPasses && DlssNrNative::VitPlainKernels();
+        // The fp8 setting serves the NVFP4 engine and the DLL's fp8 passes; INT8 / FP8 with every pass on the engine
+        // leaves it with nothing to do
+        const bool showFp8Box = !kernelsSeen || !plainKernels || engineReuses;
         bool vitReuse = config->DlssNrVitEvery.value_or_default() > 1;
         bool vitReusePlain = config->DlssNrVitEveryPlain.value_or_default() > 1;
-        if (!kernelsSeen || !plainKernels)
+        if (showFp8Box)
         {
+            ImGui::BeginDisabled(everyPassOnEngine && !engineReuses);
             if (ImGui::Checkbox(engineRuns    ? "Reuse bottleneck##engine"
                                 : kernelsSeen ? "Reuse bottleneck"
                                               : "Reuse bottleneck: FP8 kernels",
                                 &vitReuse))
                 config->DlssNrVitEvery = vitReuse ? 2u : 1u;
-            HelpMarker("Reuses the model's slowest-changing stage every other frame. Saves about a tenth of NR's GPU "
-                       "time; fast motion can look slightly softer. On by default.");
+            HelpMarker(engineRuns && !engineReuses
+                           ? "Reuses the model's slowest-changing stage every other frame. It does not apply to the "
+                             "INT8 and FP8 sets: their Preset A passes run in full every frame. Passes on the DLL's "
+                             "own kernels follow it. On by default."
+                           : "Reuses the model's slowest-changing stage every other frame. Saves about a tenth of NR's "
+                             "GPU time; fast motion can look slightly softer. On by default.");
+            ImGui::EndDisabled();
+            if (everyPassOnEngine && !engineReuses)
+                ImGui::TextDisabled("Not available: every pass runs on the %s engine, which computes the whole model "
+                                    "every frame.",
+                                    DlssNr::EngineRules::KindLabel(engineKind));
         }
         if (!kernelsSeen || plainKernels)
         {
@@ -4348,7 +4392,10 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
             HelpMarker("Reuses the model's slowest-changing stage every other frame, for the plain FP16 kernels (used "
                        "by some modified DLSS-NR DLLs). On by default.");
         }
-        ImGui::TextDisabled("Kernel set in use: %s", engineRuns ? "NVFP4 engine (Preset A)" : kernelSet);
+        ImGui::TextDisabled(
+            "Kernel set in use: %s",
+            engineRuns ? (std::string(DlssNr::EngineRules::KindLabel(engineKind)) + " engine (Preset A)").c_str()
+                       : kernelSet);
         if (precisionChoice > 0 && DlssNr::IsRunningVk())
         {
             // The hybrid rewrites the model's kernels through NvAPI's D3D12 entry points; on Vulkan the model runs
@@ -4381,9 +4428,13 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
         else if (engineRuns)
         {
             const auto counters = DlssNr::Engine::Route().GetCounters();
-            ImGui::TextDisabled("Bottleneck reuse (NVFP4): %s, %u reused, %u computed",
-                                vitReuse ? "every other frame" : "off", counters.reuses,
-                                counters.saves + counters.plain);
+            if (engineReuses)
+                ImGui::TextDisabled("Bottleneck reuse (%s): %s, %u reused, %u computed",
+                                    DlssNr::EngineRules::KindLabel(engineKind), vitReuse ? "every other frame" : "off",
+                                    counters.reuses, counters.saves + counters.plain);
+            else
+                ImGui::TextDisabled("Bottleneck reuse (%s): not available, every frame runs in full",
+                                    DlssNr::EngineRules::KindLabel(engineKind));
         }
         else if (DlssNrNative::VitPlainKernels() ? vitReusePlain : vitReuse)
             ImGui::TextUnformatted(("Bottleneck reuse: " + DlssNrNative::VitStatus()).c_str());
@@ -6095,10 +6146,11 @@ static void RenderPassesPage(Config* config, float menuResScale)
         const bool inUse = !vulkanApi && seen && why == DlssNrSkinMask::Why::None;
         // The reason a model mask is not in use is said once: as the warning when the model's mask was asked for,
         // else as the plain "Mask in use" line
-        const bool engineOn = DlssNr::Engine::Route().WouldRun();
+        const bool engineOn = EngineRunsPass(config, 0);
         if (engineOn)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                               "Model mask unavailable: the NVFP4 engine set runs Preset A (colour test is used)");
+                               "Model mask unavailable: the %s engine set runs Preset A (colour test is used)",
+                               DlssNr::Engine::LatchedLabel());
         else if (source == (int) DlssNrSkinMask::kModel && seen && !inUse)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Model mask unavailable: %s",
                                vulkanApi ? "Direct3D 12 only" : DlssNrSkinMask::WhyText(why));
@@ -6138,11 +6190,12 @@ static void RenderPassesPage(Config* config, float menuResScale)
     if (NrCard card("Tone and structure per region", menuResScale, false); card.IsOpen())
     {
         const bool tapOn = ModelTap::Enabled();
-        const bool engineOn = DlssNr::Engine::Route().WouldRun();
+        const bool engineOn = EngineRunsPass(config, 0);
         const bool unavailable = vulkanApi || !tapOn || engineOn;
         ImGui::TextUnformatted("Skin and the rest get their own values.");
         if (engineOn)
-            ImGui::TextColored(kWarnAmber, "Not available while the NVFP4 engine set runs Preset A.");
+            ImGui::TextColored(kWarnAmber, "Not available while the %s engine set runs Preset A.",
+                               DlssNr::Engine::LatchedLabel());
         else if (vulkanApi)
             ImGui::TextColored(kWarnAmber, "Direct3D 12 only: not available on this API");
         else if (!tapOn)

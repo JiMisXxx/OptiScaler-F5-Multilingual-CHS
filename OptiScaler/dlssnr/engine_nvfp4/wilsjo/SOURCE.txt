@@ -13,6 +13,10 @@ Where each file lives in that repository
   OptiScaler/dlssnr/NrPassBorrowTables.h   (kept under dlssnr/ here because NrFfnV2.cpp includes <dlssnr/NrPassBorrowTables.h>)
   LICENSE
 
+The three files that differ in v0.10.3.1 (NrHost.cpp, NrHost.h, NrHostPlan.h) live in ../wilsjo_0103/ (own SOURCE.txt):
+the FP8 plugin is built from those and from the other eleven files here (their blob ids are the same in both versions).
+The NVFP4 and INT8 plugin is built from the files of this folder only.
+
 Not copied (not needed for this engine): the other files of that folder, the CUDA kernel sources, the kernels (cubins) and
 the weights. They are the player's files and are never part of this repository.
 
