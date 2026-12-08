@@ -1,9 +1,11 @@
 // nr_engine_*.dll: the NVFP4, INT8 and FP8 Neural Rendering engines as one plugin source.
 //
-// A third party's host (wilsjo/, GPL-3.0, copied unmodified, see wilsjo/SOURCE.txt) records one whole Model A pass on
-// the caller's command list through the driver's CUDA-on-D3D12 entry points, from 4-bit, INT8 or FP8 kernels and
-// weights the player supplies. Which of the three this copy of the DLL runs is told once, before anything else, by
-// nr_engine_set_kind (no call = NVFP4, what the first packs did); every set folder has its own copy of the DLL.
+// A third party's host (wilsjo/ and wilsjo_0103/, GPL-3.0, copied unmodified, see their SOURCE.txt) records one whole
+// Model A pass on the caller's command list through the driver's CUDA-on-D3D12 entry points, from 4-bit, INT8 or FP8
+// kernels and weights the player supplies. Two builds of this file: the NVFP4 + INT8 plugin (host v0.10.1) and the FP8
+// plugin (host v0.10.3.1, NR_ENGINE_FP8_BUILD). Which kind this copy of the DLL runs is told once, before anything
+// else, by nr_engine_set_kind (no call = NVFP4, what the first packs did); a plugin refuses a kind it is not built for.
+// Every set folder has its own copy of the DLL.
 // This file gives it the shape of OptiScaler's Neural Rendering forwarder (dlssnr_call_create / _evaluate_v2
 // / _release / _error), so the pipeline can call it the way it calls the forwarder, plus a few exports the engine needs
 // (nr_engine_*).
@@ -36,11 +38,11 @@
 #include <stdexcept>
 #include <string>
 
-#include "wilsjo/NrFfnV2.h"
-#include "wilsjo/NrFourBitPlan.h"
-#include "wilsjo/NrHost.h"
-#include "wilsjo/NrNet4.h"
-#include "wilsjo/NrSwin4.h"
+#include "NrFfnV2.h"
+#include "NrFourBitPlan.h"
+#include "NrHost.h"
+#include "NrNet4.h"
+#include "NrSwin4.h"
 
 #include "vit_reuse.h"
 
@@ -72,7 +74,15 @@ enum class Kind
     Int8 = 1,
     Fp8 = 2
 };
-Kind g_kind = Kind::Nvfp4;
+// What this build can run: the FP8 plugin runs the FP8 plan of its newer host only; the other one runs NVFP4 and INT8
+#ifdef NR_ENGINE_FP8_BUILD
+constexpr const char* kBuildKinds = "FP8";
+bool BuildServes(Kind k) { return k == Kind::Fp8; }
+#else
+constexpr const char* kBuildKinds = "NVFP4 and INT8";
+bool BuildServes(Kind k) { return k != Kind::Fp8; }
+#endif
+Kind g_kind = BuildServes(Kind::Nvfp4) ? Kind::Nvfp4 : Kind::Fp8;
 const char* Label() { return g_kind == Kind::Int8 ? "INT8" : g_kind == Kind::Fp8 ? "FP8" : "NVFP4"; }
 bool FourBit() { return g_kind == Kind::Nvfp4; }
 
@@ -220,16 +230,25 @@ NR_ENGINE_API int nr_engine_configure(const wchar_t* packDir, int weightSet)
 }
 
 // Which engine this copy of the DLL is: 0 NVFP4, 1 INT8, 2 FP8. Once, before the first create; a different kind after
-// features exist is refused (the layers and the host state of the first kind are in the process). Returns 1 or 0.
+// features exist is refused (the layers and the host state of the first kind are in the process), and so is a kind this
+// build does not run. Returns 1, or 0 with dlssnr_call_error saying why.
 NR_ENGINE_API int nr_engine_set_kind(int kind)
 {
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
 
+        g_error.clear();
+
         if (kind < 0 || kind > 2)
         {
             g_error = "unknown engine kind";
+            return 0;
+        }
+
+        if (!BuildServes((Kind) kind))
+        {
+            g_error = std::string("this plugin runs ") + kBuildKinds + " only";
             return 0;
         }
 
@@ -305,6 +324,9 @@ NR_ENGINE_API void* dlssnr_call_create(const wchar_t* snippetPath, const wchar_t
 
         NrHost::Options options;
 
+        if (!BuildServes(g_kind))
+            throw std::runtime_error(std::string("this plugin runs ") + kBuildKinds + " only");
+
         if (g_kind == Kind::Nvfp4)
         {
             EnsureLayers(g_pack);
@@ -317,8 +339,12 @@ NR_ENGINE_API void* dlssnr_call_create(const wchar_t* snippetPath, const wchar_t
         }
         else
         {
+#ifdef NR_ENGINE_FP8_BUILD
             NrHost::SetLog(Log);
             options = NrHost::Fp8Options(g_pack);
+#else
+            throw std::runtime_error("this plugin does not run FP8");
+#endif
         }
 
         options.callerTracksGpuLifetime = true;
