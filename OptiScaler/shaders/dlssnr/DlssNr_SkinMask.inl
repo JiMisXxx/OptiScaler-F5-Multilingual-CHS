@@ -35,18 +35,30 @@ struct SkinMaskFrame
     bool reset = false;
 };
 
+// The reader's state as the player has to act on it (box now, value at start, reader running); published for the menu
+DlssNrSkinMask::ReaderState SkinMaskReaderNow()
+{
+    const auto state = DlssNrSkinMask::ReaderStateOf(Config::Instance()->DlssNrModelSkinMask.value_or_default(),
+                                                     ModelTap::StartedOn(), ModelTap::Enabled());
+    DlssNrSkinMask::gStatusReader = (uint32_t) state;
+    return state;
+}
+
 void SkinMaskLogWhy(DlssNrSkinMask::Why why, unsigned int source)
 {
     DlssNrSkinMask::gStatusWhy = (uint32_t) why;
     DlssNrSkinMask::gStatusSeen = true;
+    const auto reader = SkinMaskReaderNow();
+    // The reason and the reader's state: a fault after start changes the words without changing the reason
     static std::atomic<int> lastWhy { -1 };
+    const int key = (int) why * 8 + (why == DlssNrSkinMask::Why::TapOff ? (int) reader : 0);
     const int before = lastWhy.load(std::memory_order_relaxed);
-    if ((int) why == before)
+    if (key == before)
         return;
     const bool quiet = source == DlssNrSkinMask::kAuto && why == DlssNrSkinMask::Why::TapOff && before < 0;
-    lastWhy.store((int) why, std::memory_order_relaxed);
+    lastWhy.store(key, std::memory_order_relaxed);
     if (!quiet)
-        LOG_INFO("DLSS-NR skin mask source: {}", DlssNrSkinMask::WhyText(why));
+        LOG_INFO("DLSS-NR skin mask source: {}", DlssNrSkinMask::WhyText(why, reader));
 }
 
 // A route that does not run the mask pass says so: the status and the log name the colour test instead of keeping the
@@ -431,6 +443,17 @@ ID3D12Resource* SkinMaskPrepare(const SkinMaskFrame& f)
     Barrier(f.cmd, mask, g_nr.skinMaskState[g_nr.skinMaskCurrent], kSkinRest);
     g_nr.skinMaskState[g_nr.skinMaskCurrent] = kSkinRest;
     return mask;
+}
+
+// The mask the per-region look reads: the same held mask, with the look's own age limit (kMaxHeldAgeForLook), and what
+// was found, for the menu and the log (the look says what it really used, not what the mask source would do elsewhere)
+ID3D12Resource* SkinMaskForLook(unsigned int source, DlssNrSkinMask::LookMask& use)
+{
+    using namespace DlssNrSkinMask;
+    ID3D12Resource* const mask = g_nr.skinMask[g_nr.skinMaskCurrent];
+    const bool atRest = mask != nullptr && g_nr.skinMaskState[g_nr.skinMaskCurrent] == kSkinRest;
+    use = LookMaskUse(source, g_nr.skinMaskAge, atRest);
+    return use == LookMask::Used ? mask : nullptr;
 }
 
 // The mask the input styles read: the one the call before made, when the source asks for the model's
