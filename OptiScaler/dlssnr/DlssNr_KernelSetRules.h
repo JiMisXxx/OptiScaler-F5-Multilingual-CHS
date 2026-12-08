@@ -10,6 +10,7 @@
 #include "DlssNr_EngineRules.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <string>
 #include <string_view>
@@ -35,8 +36,15 @@ inline bool ValidName(std::string_view name)
            name.front() != ' ' && name.back() != ' ' && name.back() != '.';
 }
 
-// The ini value says Base: empty or "auto"
-inline bool IsBase(std::string_view value) { return value.empty() || EqualsNoCase(value, "auto"); }
+// "Base" in the ini means Base too, unless the player has an ordinary set folder of that name (set by whoever looks at
+// the folders: the Base pack of the DLL's own kernels is not an ordinary set)
+inline std::atomic<bool> g_baseNameMeansBase { true };
+
+// The ini value says Base: empty, "auto", or "Base" (see above)
+inline bool IsBase(std::string_view value)
+{
+    return value.empty() || EqualsNoCase(value, "auto") || (EqualsNoCase(value, "Base") && g_baseNameMeansBase.load());
+}
 
 // The folder the forwarder is asked for: empty for Base, and for a value that is not a plain folder name
 inline std::string Effective(const std::string& configured)
@@ -50,17 +58,38 @@ struct Folder
 {
     std::string name;
     bool hasManifest = false; // set.txt is in it
+    bool hostPack = false;    // set.txt says host_kernels=1: the Parts table of Base, not a set to choose
 };
 
-// The sets the dropdown lists: valid folder names that hold a manifest, sorted
+// The sets the dropdown lists: valid folder names that hold a manifest, sorted. Base is the empty choice, so its pack
+// (host_kernels) is not listed; "My Base", the copy an edit writes, is.
 inline std::vector<std::string> List(const std::vector<Folder>& folders)
 {
     std::vector<std::string> names;
     for (const auto& f : folders)
-        if (f.hasManifest && ValidName(f.name))
+        if (f.hasManifest && !f.hostPack && ValidName(f.name))
             names.push_back(f.name);
     std::sort(names.begin(), names.end());
     return names;
+}
+
+// The folder called Base is the pack of the DLL's own kernels when its set.txt says host_kernels=1, and also when it
+// cannot be read: a damaged pack never shows up as a second "Base" in the list. An ordinary set of that name is listed.
+inline bool IsHostPack(std::string_view name, bool parsed, bool hostKernels)
+{
+    return EqualsNoCase(name, "Base") && (!parsed || hostKernels);
+}
+
+inline bool HasHostPack(const std::vector<Folder>& folders)
+{
+    return std::any_of(folders.begin(), folders.end(),
+                       [](const Folder& f) { return f.hasManifest && f.hostPack && ValidName(f.name); });
+}
+
+// What PageVisible counts as a set: the listed ones, and the Base pack (its table is on the page)
+inline size_t PageSetCount(const std::vector<Folder>& folders)
+{
+    return List(folders).size() + (HasHostPack(folders) ? 1 : 0);
 }
 
 // The listed folder a chosen name means (folders are compared the way Windows does), or empty
@@ -229,12 +258,26 @@ struct StatusInput
     int sm = 0;                      // the GPU architecture the forwarder checked (0 = not yet)
     std::string gpu;                 // the adapter's name, for "Active: V8b on <gpu>"
     std::string builtWith;           // the kernel set the last create was asked for (empty = Base)
+    bool hostKernels = false;        // the latched set runs the DLL's own kernels ("My Base")
     bool featureBuilt = false;       // a create has run since the game started
     bool createFailed = false;       // the last create returned no feature
     bool engineSet = false;          // the latched set is an engine set (its own plugin, DlssNr_EngineRules.h)
     EngineRules::EngineInput engine; // what the engine set reports, used when engineSet
     bool heldBack = false;           // a dead session did not get through this set's safe start: Base runs
+    bool hostForwarderOld = false;   // the forwarder cannot run "My Base" (no host_kernels export)
 };
+
+// What the Parts card says about the forwarder's last answer (dlssnr_kernels_regs_status): 1 building, 2 the edited
+// kernels run, 3 / 4 the old value was kept. 2, 3 and 4 only for the set the last create was built with (not for Base
+// after "My Base" ran), and 2 only while Neural Rendering is on.
+inline bool RegsStatusShown(int code, const std::string& shownSet, const std::string& builtWith, bool nrOn)
+{
+    if (code == 1)
+        return true;
+    if (code < 2 || code > 4 || shownSet.empty() || !EqualsNoCase(shownSet, builtWith))
+        return false;
+    return code != 2 || nrOn;
+}
 
 // The set can only be changed while Neural Rendering is off
 inline bool Locked(bool nrOn) { return nrOn; }
@@ -251,6 +294,12 @@ inline Status StatusFor(const StatusInput& in)
         return { "Base is running: the forwarder (nvngx.dll_dlssnr.dll) is too old for kernel sets. Copy the one from "
                  "this build.",
                  Severity::Warning };
+    if (in.hostForwarderOld && in.hostKernels && !want.empty())
+        return {
+            "Base is running: the forwarder (nvngx.dll_dlssnr.dll) is too old to edit Base. Copy the one from this "
+            "build.",
+            Severity::Warning
+        };
     if (!in.reachesModel && !want.empty())
         return { "Kernel sets work in DirectX 12 games only; Base is running", Severity::Warning };
     // A set a dead session did not get through (DlssNr_SafeStart.h): only Try again (or another recipe) lets it run
@@ -282,7 +331,7 @@ inline Status StatusFor(const StatusInput& in)
     if (in.state == 1)
     {
         Status s { "Active: " + latched + (in.gpu.empty() ? std::string() : " on " + in.gpu), Severity::Good };
-        if (IsRtx50(in.sm))
+        if (IsRtx50(in.sm) && !in.hostKernels)
             s.note = "This set is slower than Base on RTX 50";
         return s;
     }

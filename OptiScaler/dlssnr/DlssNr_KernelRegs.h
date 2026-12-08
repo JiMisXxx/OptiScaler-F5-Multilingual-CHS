@@ -38,6 +38,7 @@ inline StatusFn g_statusFn = nullptr;
 inline EpochFn g_epochFn = nullptr;
 inline WaitingFn g_waitingFn = nullptr;
 inline ForgetFn g_forgetFn = nullptr;
+inline WaitingFn g_hostSetsFn = nullptr; // dlssnr_kernels_host_sets: the forwarder can run "My Base"
 
 // Called by the forwarder, on the create path, just before a create that runs a custom set's edited kernels: `folder`
 // is that set's folder name. Defined with the safe start below.
@@ -49,12 +50,16 @@ inline void Load(HMODULE forwarder)
     g_epochFn = (EpochFn) GetProcAddress(forwarder, "dlssnr_kernels_epoch");
     g_waitingFn = (WaitingFn) GetProcAddress(forwarder, "dlssnr_kernels_regs_waiting");
     g_forgetFn = (ForgetFn) GetProcAddress(forwarder, "dlssnr_kernels_regs_forget_failures");
+    g_hostSetsFn = (WaitingFn) GetProcAddress(forwarder, "dlssnr_kernels_host_sets");
     if (auto setHook = (SetArmHookFn) GetProcAddress(forwarder, "dlssnr_kernels_set_arm_hook"))
         setHook(&ArmHook);
 }
 
 // The last create ran the set the custom one is based on because its own kernels were still being compiled
 inline bool Waiting() { return g_waitingFn && g_waitingFn() != 0; }
+
+// An older forwarder cannot run a set on the model DLL's own kernels: no Base table, and "My Base" says why
+inline bool HostSetsSupported() { return g_hostSetsFn && g_hostSetsFn() != 0; }
 
 // The player flipped the switch: failures of earlier compiles are forgotten, so a later create tries them again
 inline void ForgetFailures()
@@ -64,7 +69,7 @@ inline void ForgetFailures()
 }
 
 // 0 nothing to say, 1 building (text), 2 the edited kernels were applied by the last create, 3 the old value was kept
-// (text)
+// (text; trying again can change it), 4 the old value was kept (text; trying again cannot change it)
 inline int Status(std::string& text)
 {
     text.clear();
@@ -164,6 +169,7 @@ struct Row
     const char* label = "";
     std::string format;       // "FP16", "INT8" or empty
     bool editable = false;    // there is source for this part's kernels
+    std::string lockWhy;      // a part of Base that has no controls on this GPU: why, in one line
     bool closeSource = false; // the source rebuilds close, not exact kernels: the picture can differ slightly
     int regs = 0;             // the recipe's value, 0 = the set's own
     int src = 0;        // 75 / 86 / 120: the limits of that architecture's kernels are asked for (reg.<part>=as86)
@@ -181,7 +187,10 @@ struct Table
     int sm = 0;
     int regs[ksetregs::kParts] = {};
     int src[ksetregs::kParts] = {};
+    bool host = false;       // the set runs the DLL's own kernels (Base and "My Base")
+    bool hasKernels = false; // the report lists kernels of a part for this GPU
     int choice = 0; // what the Registers combo shows: 0 = this GPU's own, 75 / 86 / 120 = as that GPU, -1 = custom
+    bool modelMismatch = false; // the pack of the DLL's own kernels was made for another model DLL: no controls
     std::string keepNote; // "Swin 256 keeps this GPU's value: no source for it." (empty for none)
     std::vector<Row> rows;
     std::string note;     // why nothing can be edited, if so
@@ -273,7 +282,10 @@ inline bool CompiledInfos(const std::wstring& root, const std::string& key, std:
 // Sets whose kernels are the same on one architecture (V7, V7b and V7c differ only on sm_86): "On this GPU V7, V7b and
 // V7c are the same kernels." Found by comparing the report lines of every set folder for that architecture, not by
 // name; read at most every 30 s (a handful of small files), empty when the set is alone or the GPU is sm_86.
-inline const char* ArchLabel(int sm) { return sm == 75 ? "RTX 20" : sm == 86 ? "RTX 30" : sm == 120 ? "RTX 50" : ""; }
+inline const char* ArchLabel(int sm)
+{
+    return sm == 75 ? "RTX 20" : sm == 86 ? "RTX 30" : sm == 89 ? "RTX 40" : sm == 120 ? "RTX 50" : "";
+}
 
 inline std::string SameKernelsNote(const std::string& setName, int sm, const std::string& where = "this GPU")
 {
@@ -331,6 +343,32 @@ inline std::string SameKernelsNote(const std::string& setName, int sm, const std
     return text;
 }
 
+// A custom set whose parent runs the model DLL's own kernels ("My Base"), or that pack itself: its kernels are Base's
+// (its weights, Reuse and the status words follow Base, not the plain FP16 sets)
+inline bool RunsHostKernels(const std::string& setName)
+{
+    // Read at most every two seconds (the status line asks every frame)
+    static std::mutex m;
+    static std::string forName;
+    static bool answer = false;
+    static ULONGLONG at = 0;
+    const ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(m);
+    if (forName == setName && now - at < 2000)
+        return answer;
+    forName = setName;
+    at = now;
+    answer = false;
+    ksetregs::Recipe recipe;
+    if (!setName.empty() && ReadRecipe(setName, recipe))
+    {
+        ksetregs::Recipe parent;
+        answer =
+            recipe.hostKernels || (!recipe.basedOn.empty() && ReadRecipe(recipe.basedOn, parent) && parent.hostKernels);
+    }
+    return answer;
+}
+
 // Builds the table for a set folder. Reads the parent's report.txt / set.txt and the compile cache (a few small files
 // and at most the cubins of the edited modules): the caller keeps the result for a while.
 inline Table BuildTable(const std::string& setName, int sm)
@@ -358,6 +396,20 @@ inline Table BuildTable(const std::string& setName, int sm)
         t.note = "This set has no kernel list: its values cannot be shown or edited.";
         return t;
     }
+    const bool host = ksetregs::ParseRecipe(parentText).hostKernels;
+    t.host = host;
+    // The numbers of a pack are for the model DLL it was made from
+    if (host)
+    {
+        const auto model = KernelSet::ModelDllId();
+        const ksetregs::BaseId modelId { model.known, model.size, model.stamp, model.checksum };
+        if (!ksetregs::BaseMatches(ksetregs::ParseBaseId(parentText), modelId))
+        {
+            t.modelMismatch = true;
+            t.note = "These numbers are for another model DLL.";
+            return t;
+        }
+    }
     const std::wstring root = KernelSet::Root().wstring();
     const bool compilerThere = GetFileAttributesW(nrkregs::CompilerPath(root).c_str()) != INVALID_FILE_ATTRIBUTES;
     const std::string compilerId = nrkregs::CompilerId(root);
@@ -375,11 +427,11 @@ inline Table BuildTable(const std::string& setName, int sm)
 
     // What the compiled kernels of the edited modules say, put over the set's own lines
     std::vector<ksetregs::KernelInfo> shown = infos;
-    const auto jobs =
-        ksetregs::PlanJobs(infos, recipe.regs, recipe.src, sm, compilerId, [&](int m)
-                           { return refs.dir.empty()        ? 0u
-                                    : refs.For(m, sm).Has() ? refs.For(m, sm).crc
-                                                            : 0u; });
+    const auto jobs = ksetregs::PlanJobs(
+        infos, recipe.regs, recipe.src, sm, compilerId,
+        [&](int m) { return refs.dir.empty()        ? 0u
+                            : refs.For(m, sm).Has() ? refs.For(m, sm).crc
+                                                    : 0u; }, nullptr, host);
     bool compiledPart[ksetregs::kParts] = {};
     for (const auto& job : jobs)
     {
@@ -412,10 +464,13 @@ inline Table BuildTable(const std::string& setName, int sm)
         const int module = ksetregs::kPartDefs[p].module;
         r.editable = compilerThere && ksetregs::EditableArch(sm) && !refs.dir.empty() && refs.For(module, sm).Has();
         r.closeSource = r.editable && refs.close[module];
-        const auto own = ksetregs::SummarisePart(infos, p, sm);
-        const auto now = ksetregs::SummarisePart(shown, p, sm);
+        const auto own = ksetregs::SummarisePart(infos, p, sm, host);
+        const auto now = ksetregs::SummarisePart(shown, p, sm, host);
         // The limits asked as another GPU's: that architecture's own numbers for the part's kernels
-        const auto asked = r.src ? ksetregs::SummarisePart(infos, p, r.src) : ksetregs::PartRow {};
+        const auto asked = r.src ? ksetregs::SummarisePart(infos, p, r.src, host) : ksetregs::PartRow {};
+        t.hasKernels = t.hasKernels || own.any;
+        if (host && own.any && !r.editable && compilerThere && ksetregs::EditableArch(sm))
+            r.lockWhy = ksetregs::HostLockReason(sm, module, false);
         const auto& limits = r.src && asked.any ? asked : own;
         if (!limits.any)
             r.own = "-";
@@ -451,7 +506,9 @@ inline Table BuildTable(const std::string& setName, int sm)
         t.sameNote = SameKernelsNote(t.parent, sm); // for shipped sets only
     if (!ksetregs::EditableArch(sm))
         t.note = sm == 0 ? "The GPU's architecture is not known yet: the values are shown but cannot be edited."
-                         : "Only RTX 20, RTX 30 and RTX 50 GPUs can be edited: the values are shown but not editable.";
+                         : "Only RTX 20, 30, 40 and 50 GPUs can be edited: the values are shown but not editable.";
+    else if (!t.hasKernels)
+        t.note = ksetregs::NoKernelsNote(host, sm);
     else if (!compilerThere)
         t.note =
             "The compiler (nr_kernels\\compiler\\ptxas.exe) is missing: the values are shown but cannot be edited.";

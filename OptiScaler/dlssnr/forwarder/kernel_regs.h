@@ -45,13 +45,15 @@ constexpr PartDef kPartDefs[kParts] = {
     { "vit", "ViT", 5 },
 };
 
-// An entry named *_fp8* is the RTX 50 kernel: never edited, never part of a row
+// An entry named *_fp8* is the kernel RTX 40 and RTX 50 run
 inline bool IsFp8Entry(std::string_view n) { return n.find("_fp8") != std::string_view::npos; }
 
-// The part a kernel belongs to, or -1 (fp8 kernels, helpers, the small decoder module)
-inline int PartOfEntry(int module, std::string_view name)
+// The part a kernel belongs to, or -1 (helpers, the small decoder module). A shipped set of plain FP16 kernels maps the
+// plain entries and leaves its fp8 ones alone. A set that runs the model DLL's own kernels (host_kernels=1: "My Base")
+// has only fp8 entries on RTX 40 and RTX 50, and those are what its parts are.
+inline int PartOfEntry(int module, std::string_view name, bool hostKernels = false)
 {
-    if (IsFp8Entry(name))
+    if (IsFp8Entry(name) != hostKernels)
         return -1;
     auto has = [&](const char* s) { return name.find(s) != std::string_view::npos; };
     switch (module)
@@ -125,7 +127,9 @@ struct Recipe
     std::string name;
     std::string basedOn;   // empty = a shipped set
     int regs[kParts] = {}; // 0 = the set's own
-    int src[kParts] = {};  // 0 = none; 75, 86 or 120: the limits another architecture's kernels have (reg.<part>=as86)
+    int src[kParts] = {};  // 0 = none; 75, 86, 89 or 120: the limits another architecture's kernels have
+                           // (reg.<part>=as86)
+    bool hostKernels = false; // host_kernels=1: no module files of its own, the kernels are the model DLL's
     std::string error;
     bool HasEdits() const
     {
@@ -175,6 +179,8 @@ inline Recipe ParseRecipe(std::string_view text)
             format = val == "1";
         else if (key == "name")
             r.name = std::string(val);
+        else if (key == "host_kernels")
+            r.hostKernels = val == "1";
         else if (key == "based_on")
         {
             if (!PlainName(val))
@@ -194,7 +200,7 @@ inline Recipe ParseRecipe(std::string_view text)
                 r.error = "unknown part in " + std::string(key);
                 return r;
             }
-            if (num == "as75" || num == "as86" || num == "as120")
+            if (num == "as75" || num == "as86" || num == "as89" || num == "as120")
             {
                 r.src[part] = atoi(num.c_str() + 2);
                 r.regs[part] = 0;
@@ -218,6 +224,11 @@ inline Recipe ParseRecipe(std::string_view text)
     if (r.basedOn.empty() && r.HasEdits())
     {
         r.error = "register lines need based_on";
+        return r;
+    }
+    if (r.hostKernels && !r.basedOn.empty())
+    {
+        r.error = "host_kernels belongs to a shipped set";
         return r;
     }
     if (!r.basedOn.empty() && (r.name.empty() || r.basedOn == r.name))
@@ -671,17 +682,17 @@ struct PartRow
 
 // Kernels the model never launches (unused twins) do not run, so they stay out of the row when the report says which
 // ones launch (threads > 0); a report without launch sizes shows every kernel of the part and no Blocks.
-inline PartRow SummarisePart(const std::vector<KernelInfo>& infos, int part, int arch)
+inline PartRow SummarisePart(const std::vector<KernelInfo>& infos, int part, int arch, bool hostKernels = false)
 {
     PartRow row;
     bool launchKnown = false;
     for (const auto& k : infos)
-        if (k.arch == arch && PartOfEntry(k.module, k.entry) == part && k.threads > 0)
+        if (k.arch == arch && PartOfEntry(k.module, k.entry, hostKernels) == part && k.threads > 0)
             launchKnown = true;
     bool blocksKnown = launchKnown;
     for (const auto& k : infos)
     {
-        if (k.arch != arch || PartOfEntry(k.module, k.entry) != part)
+        if (k.arch != arch || PartOfEntry(k.module, k.entry, hostKernels) != part)
             continue;
         if (k.cap == 0 && k.regs == 0)
             continue; // helper kernels without a body of interest
@@ -710,23 +721,158 @@ inline PartRow SummarisePart(const std::vector<KernelInfo>& infos, int part, int
 // ---------------------------------------------------------------------------------------------
 // The PTX a shipped set can be recompiled from (set.txt):
 //   ptx_dir=..\ptx_v8
-//   ptx.<module>.<arch>=<file>|<size>|<CRC32>        arch 75 or 86; a Blackwell GPU (120) recompiles the 86 file
+//   ptx.<module>.<arch>=<file>|<size>|<CRC32>        arch 75, 86, 89 or 120. A Blackwell GPU (120) with no 120 file
+//                                                    recompiles the 86 file (retargeted); a 120 or 89 file is used as
+//                                                    it is
 // ---------------------------------------------------------------------------------------------
-// The architectures kernels can be recompiled for: RTX 20, RTX 30, and RTX 50 (from the sm_86 source)
-constexpr bool EditableArch(int arch) { return arch == 75 || arch == 86 || arch == 120; }
+// The architectures kernels can be recompiled for: RTX 20, RTX 30, RTX 40, and RTX 50 (from the sm_86 source, or from
+// a source of its own)
+constexpr bool EditableArch(int arch) { return arch == 75 || arch == 86 || arch == 89 || arch == 120; }
+
+// Why a part of a host_kernels set has no source on this GPU, in one line for the page ("" when it has one)
+inline const char* HostLockReason(int sm, int module, bool hasSource)
+{
+    if (hasSource)
+        return "";
+    if (sm == 120 && module == 0)
+        return "Locked on RTX 50: rebuilt copies of these kernels once gave wrong colours in a game.";
+    return "No source for these kernels on this GPU.";
+}
+
+// The words for a recipe that asks for a part this set has no source for (the other parts of the recipe still apply)
+inline std::string NoSourceNote(const std::vector<int>& parts)
+{
+    std::string names;
+    for (size_t i = 0; i < parts.size(); i++)
+        names += (i == 0 ? "" : i + 1 == parts.size() ? " and " : ", ") + std::string(kPartDefs[parts[i]].label);
+    if (parts.size() == 1)
+        return "Kept the old value: " + names + " cannot be edited in this set (no source for its kernels)";
+    return "Kept the old value: " + names + " cannot be edited in this set (no source for their kernels)";
+}
+
+// Why a set has no table of this GPU's kernels: its report lists none for this architecture
+inline std::string NoKernelsNote(bool hostKernels, int sm)
+{
+    if (hostKernels)
+        return "Base's kernels can be edited on RTX 40 and RTX 50 only.";
+    const char* gpu = sm == 75 ? "RTX 20" : sm == 86 ? "RTX 30" : sm == 89 ? "RTX 40" : sm == 120 ? "RTX 50" : nullptr;
+    return gpu ? std::string("This set has no kernels for ") + gpu + ": its values cannot be edited."
+               : std::string("This set has no kernels for this GPU: its values cannot be edited.");
+}
+
+// The model DLL a pack of its kernels was made from (base_* lines of set.txt) and the one that is in use
+struct BaseId
+{
+    bool known = false;
+    unsigned long long size = 0, stamp = 0, checksum = 0;
+};
+
+inline BaseId ParseBaseId(std::string_view text)
+{
+    BaseId id;
+    int seen = 0;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t end = text.find('\n', at);
+        if (end == std::string_view::npos)
+            end = text.size();
+        std::string line(text.substr(at, end - at));
+        at = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+            line.pop_back();
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = line.substr(0, eq);
+        const unsigned long long val = strtoull(line.c_str() + eq + 1, nullptr, 10);
+        if (key == "base_size_of_image")
+            id.size = val, seen |= 1;
+        else if (key == "base_time_date_stamp")
+            id.stamp = val, seen |= 2;
+        else if (key == "base_checksum")
+            id.checksum = val, seen |= 4;
+    }
+    id.known = seen == 7;
+    return id;
+}
+
+// A pack made for another model DLL (both known and different); an unknown side is not a mismatch here, the forwarder
+// refuses at the create
+inline bool BaseMatches(const BaseId& pack, const BaseId& model)
+{
+    if (!pack.known || !model.known)
+        return true;
+    return pack.size == model.size && pack.stamp == model.stamp && pack.checksum == model.checksum;
+}
+
+// container.<module>=<CRC32 hex> lines of a host_kernels set: the model DLL's own containers, checked before any of
+// them is spliced. True when all seven are there.
+inline bool ParseContainerCrcs(std::string_view text, unsigned (&crc)[7])
+{
+    int seen = 0;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t end = text.find('\n', at);
+        if (end == std::string_view::npos)
+            end = text.size();
+        std::string line(text.substr(at, end - at));
+        at = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+            line.pop_back();
+        if (line.rfind("container.", 0) != 0)
+            continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || eq != 11)
+            continue;
+        const int k = line[10] - '0';
+        if (k < 0 || k > 6)
+            continue;
+        crc[k] = (unsigned) strtoul(line.c_str() + eq + 1, nullptr, 16);
+        seen |= 1 << k;
+    }
+    return seen == 0x7f;
+}
+
+// What patching a set into the model DLL writes: for a host_kernels set no renaming calls and only the replaced
+// modules, each with its `lea` and its size qword; for a plain set both renaming calls and every module
+struct PatchSite
+{
+    int module;
+    bool lea; // true: the 7-byte lea that points at the container, false: its size in the size table
+};
+
+struct PatchSites
+{
+    int renameCalls = 0;
+    std::vector<PatchSite> sites; // all leas first (module order), then all sizes
+};
+
+inline PatchSites PlanPatchSites(bool hostKernels, const bool (&replaced)[7])
+{
+    PatchSites plan;
+    plan.renameCalls = hostKernels ? 0 : 2;
+    for (const bool lea : { true, false })
+        for (int k = 0; k < 7; k++)
+            if (replaced[k])
+                plan.sites.push_back({ k, lea });
+    return plan;
+}
 
 struct PtxRef
 {
     std::string file;
     unsigned long long size = 0;
     unsigned crc = 0;
+    bool native = false; // written for this very architecture: compiled as it is, not retargeted from sm_86
     bool Has() const { return !file.empty() && crc != 0; }
 };
 
 struct PtxRefs
 {
     std::string dir;    // folder name beside the sets (plain name)
-    PtxRef ref[7][2];   // [module][0 = sm_75, 1 = sm_86]
+    PtxRef ref[7][4];   // [module][0 = sm_75, 1 = sm_86, 2 = sm_89, 3 = sm_120]
     bool close[7] = {}; // ptx_close.<module>=1: rebuilt from close source, the picture can differ slightly from the set
     // The file a module is recompiled from for an architecture; none for one that cannot be edited (EditableArch)
     const PtxRef& For(int module, int arch) const
@@ -736,7 +882,11 @@ struct PtxRefs
             return none;
         if (arch == 75)
             return ref[module][0];
-        return arch == 86 || arch == 120 ? ref[module][1] : none;
+        if (arch == 89)
+            return ref[module][2];
+        if (arch == 120)
+            return ref[module][3].Has() ? ref[module][3] : ref[module][1];
+        return arch == 86 ? ref[module][1] : none;
     }
 };
 
@@ -777,7 +927,7 @@ inline bool ParsePtxRefs(std::string_view text, PtxRefs& out)
                 return false;
             const long module = strtol(key.substr(4, dot - 4).c_str(), nullptr, 10);
             const long arch = strtol(key.c_str() + dot + 1, nullptr, 10);
-            if (module < 0 || module > 6 || (arch != 75 && arch != 86))
+            if (module < 0 || module > 6 || (arch != 75 && arch != 86 && arch != 89 && arch != 120))
                 return false;
             const size_t b1 = val.find('|'), b2 = b1 == std::string::npos ? b1 : val.find('|', b1 + 1);
             if (b2 == std::string::npos)
@@ -788,7 +938,8 @@ inline bool ParsePtxRefs(std::string_view text, PtxRefs& out)
             r.crc = (unsigned) strtoul(val.c_str() + b2 + 1, nullptr, 16);
             if (!PlainName(r.file) || r.size == 0 || r.size > 96ull * 1024 * 1024)
                 return false;
-            out.ref[module][arch == 75 ? 0 : 1] = r;
+            r.native = arch == 89 || arch == 120;
+            out.ref[module][arch == 75 ? 0 : arch == 86 ? 1 : arch == 89 ? 2 : 3] = r;
         }
     }
     return true;
@@ -844,7 +995,7 @@ inline int CapOnArch(const std::vector<KernelInfo>& infos, int module, const std
 template <class PtxCrcFn>
 std::vector<ModuleJob> PlanJobs(const std::vector<KernelInfo>& infos, const int (&regs)[kParts],
                                 const int (&src)[kParts], int arch, const std::string& compilerId, PtxCrcFn ptxCrcOf,
-                                std::vector<int>* noPtxParts = nullptr)
+                                std::vector<int>* noPtxParts = nullptr, bool hostKernels = false)
 {
     std::vector<ModuleJob> jobs;
     for (int module = 0; module < 7; module++)
@@ -857,7 +1008,7 @@ std::vector<ModuleJob> PlanJobs(const std::vector<KernelInfo>& infos, const int 
         {
             if (k.module != module || k.arch != arch || k.cap == 0)
                 continue;
-            const int part = PartOfEntry(module, k.entry);
+            const int part = PartOfEntry(module, k.entry, hostKernels);
             int cap = k.cap;
             int wanted = part >= 0 ? regs[part] : 0;
             if (part >= 0 && wanted == 0 && src[part] != 0 && src[part] != arch)
@@ -890,10 +1041,10 @@ std::vector<ModuleJob> PlanJobs(const std::vector<KernelInfo>& infos, const int 
 template <class PtxCrcFn>
 std::vector<ModuleJob> PlanJobs(const std::vector<KernelInfo>& infos, const int (&regs)[kParts], int arch,
                                 const std::string& compilerId, PtxCrcFn ptxCrcOf,
-                                std::vector<int>* noPtxParts = nullptr)
+                                std::vector<int>* noPtxParts = nullptr, bool hostKernels = false)
 {
     static const int none[kParts] = {};
-    return PlanJobs(infos, regs, none, arch, compilerId, ptxCrcOf, noPtxParts);
+    return PlanJobs(infos, regs, none, arch, compilerId, ptxCrcOf, noPtxParts, hostKernels);
 }
 
 // ---------------------------------------------------------------------------------------------

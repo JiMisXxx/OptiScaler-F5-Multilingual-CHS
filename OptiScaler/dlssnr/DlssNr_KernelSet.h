@@ -11,6 +11,8 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <string>
 
@@ -80,6 +82,32 @@ inline Exports CurrentExports()
     return g_exports;
 }
 
+// "Base" in the ini means Base unless the player has an ordinary set folder called Base: the pack of the DLL's own
+// kernels (host_kernels=1 in its set.txt) is not one. Looked at again at most every two seconds, only when the setting
+// says Base.
+inline void NoteBaseFolder(const std::string& configured)
+{
+    static ULONGLONG at = 0;
+    if (!KernelSetRules::EqualsNoCase(configured, "Base"))
+        return;
+    const ULONGLONG now = GetTickCount64();
+    if (at != 0 && now - at < 2000)
+        return;
+    at = now;
+    bool ordinary = false;
+    std::error_code ec;
+    const auto path = Root() / L"Base" / L"set.txt";
+    if (std::filesystem::is_regular_file(path, ec))
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (text.size() > 64 * 1024)
+            text.resize(64 * 1024);
+        ordinary = text.find("host_kernels=1") == std::string::npos && text.find("format=1") != std::string::npos;
+    }
+    KernelSetRules::g_baseNameMeansBase = !ordinary;
+}
+
 // The player flipped the Neural Rendering switch (the menu's checkbox, its toggle key, a preset). The next look at the
 // setting latches it, even when on and off came within one frame.
 inline void NoteSwitch() { g_switchEpoch.fetch_add(1, std::memory_order_relaxed); }
@@ -97,6 +125,7 @@ inline bool LatchDue(bool nrOn)
 // the hash of the set's set.txt as read now (a second edit of the same set is another set).
 inline LatchResult Latch(bool nrOn, const std::string& configured, const std::string& recipeHash = std::string())
 {
+    NoteBaseFolder(configured);
     std::lock_guard<std::mutex> lock(g_mutex);
     return KernelSetRules::LatchStep(g_latch, nrOn, g_switchEpoch.load(std::memory_order_relaxed), configured,
                                      recipeHash);
@@ -191,4 +220,13 @@ inline void NoteUnsupportedApi(const char* api, const std::string& latched)
 
 // Loads the forwarder's exports for the menu when the model has not been started yet (defined in DlssNr_Dx12.cpp)
 bool ProbeForwarder();
+
+// The model DLL in use, from its PE header (size of image, time stamp, checksum), read once; known = false when the
+// file is not there or cannot be read (defined in DlssNr_Dx12.cpp)
+struct ModelId
+{
+    bool known = false;
+    unsigned long long size = 0, stamp = 0, checksum = 0;
+};
+ModelId ModelDllId();
 } // namespace DlssNr::KernelSet

@@ -315,10 +315,96 @@ int main()
         CHECK(!ParsePtxRefs("ptx_dir=..\\..\\x\n", r));
         CHECK(!ParsePtxRefs("ptx.0.75=..\\m.ptx|1|AB\n", r)); // path as a file name
         CHECK(!ParsePtxRefs("ptx.9.75=m.ptx|1|AB\n", r));     // module out of range
-        CHECK(!ParsePtxRefs("ptx.0.89=m.ptx|1|AB\n", r));     // architecture with no PTX
+        CHECK(!ParsePtxRefs("ptx.0.90=m.ptx|1|AB\n", r));     // architecture with no PTX
         CHECK(!ParsePtxRefs("ptx.0.75=m.ptx|0|AB\n", r));
         CHECK(!ParsePtxRefs("ptx.0.75=m.ptx|99999999999|AB\n", r));
         CHECK(!ParsePtxRefs("ptx.0.75=m.ptx\n", r));
+    }
+
+    // a set with sources of its own for RTX 40 and RTX 50 (host_kernels): 89 and 120 files are used as they are, a 120
+    // with none still falls back on the 86 file
+    {
+        PtxRefs r;
+        CHECK(ParsePtxRefs("format=1\nptx_dir=..\\ptx\nptx.3.89=b3_89.ptx|2000|0000ABCD\nptx.3.120=b3_120.ptx|3000|0000BCDE\n"
+                           "ptx.1.86=b1_86.ptx|100|00000001\n",
+                           r));
+        CHECK(r.For(3, 89).Has() && r.For(3, 89).native && r.For(3, 89).file == "b3_89.ptx");
+        CHECK(r.For(3, 120).Has() && r.For(3, 120).native && r.For(3, 120).file == "b3_120.ptx");
+        CHECK(!r.For(3, 86).Has() && !r.For(3, 75).Has());
+        CHECK(r.For(1, 120).Has() && !r.For(1, 120).native && r.For(1, 120).file == "b1_86.ptx"); // retargeted as before
+        CHECK(!r.For(1, 89).Has() && !r.For(0, 120).Has() && !r.For(0, 89).Has()); // a part with no source is locked
+        CHECK(EditableArch(89) && EditableArch(120) && !EditableArch(100) && !EditableArch(0));
+    }
+
+    // host_kernels: the manifest word, and which entries belong to a part
+    {
+        const Recipe base = ParseRecipe("format=1\nname=Base\nhost_kernels=1\n");
+        CHECK(base.ok && base.hostKernels && base.basedOn.empty());
+        CHECK(!ParseRecipe("format=1\nname=V8\n").hostKernels);
+        CHECK(!ParseRecipe("format=1\nname=My Base\nbased_on=Base\nhost_kernels=1\n").ok); // only a shipped pack says it
+        const Recipe mine = ParseRecipe("format=1\nname=My Base\nbased_on=Base\nreg.swin_256=128\n");
+        CHECK(mine.ok && !mine.hostKernels && mine.regs[4] == 128);
+        // a plain set maps plain entries; a host_kernels set the fp8 ones, and neither takes the other's
+        CHECK(PartOfEntry(3, "cc_tinlayout_fused_swin_8h_256_8_ds_fp8") == -1);
+        CHECK(PartOfEntry(3, "cc_tinlayout_fused_swin_8h_256_8_ds_fp8", true) == 4);
+        CHECK(PartOfEntry(3, "cc_tinlayout_fused_swin_8h_256_8_ds", true) == -1);
+        CHECK(PartOfEntry(3, "cc_tinlayout_fused_swin_8h_256_8_ds", false) == 4);
+        CHECK(PartOfEntry(0, "cc_tinlayout_fused_pre_block_swin_1h_32_1_ds_fp8", true) == 0);
+        CHECK(PartOfEntry(0, "cc_tinlayout_fused_post_block_swin_1h_32_fp8_control_mask_full_rect", true) == 0);
+        CHECK(PartOfEntry(0, "cc_tinlayout_fused_swin_1h_32_1_upsample_tilesync_fp8", true) == 1);
+        CHECK(PartOfEntry(4, "cc_split_swin_16h_qkv_512_fp8", true) == 5);
+        CHECK(PartOfEntry(5, "cc_vit_1d_qkv_chained_fp8", true) == 6);
+        CHECK(PartOfEntry(6, "cc_dec_input_upsample_1024_512_fp8", true) == -1);
+        CHECK(PartOfEntry(6, "cc_cb_clear", true) == -1);
+    }
+
+    // the words of a locked part
+    {
+        CHECK(std::string(HostLockReason(120, 0, true)).empty() && std::string(HostLockReason(89, 3, true)).empty());
+        CHECK(std::string(HostLockReason(120, 0, false)).rfind("Locked on RTX 50", 0) == 0);
+        CHECK(std::string(HostLockReason(89, 0, false)) == "No source for these kernels on this GPU.");
+        CHECK(std::string(HostLockReason(120, 3, false)) == "No source for these kernels on this GPU.");
+    }
+
+    // the plan of a host_kernels set: the fp8 kernels of the edited part; the compile cache keys of V7 / V8 are unchanged
+    {
+        std::vector<KernelInfo> infos = {
+            { 3, 120, "cc_tinlayout_fused_swin_8h_256_8_ds", 168, 164, 0, 0 },
+            { 3, 120, "cc_tinlayout_fused_swin_8h_256_8_wait", 168, 164, 0, 0 },
+            { 3, 120, "cc_tinlayout_fused_swin_8h_256_8_ds_fp8", 168, 164, 0, 0 },
+            { 0, 86, "cc_tinlayout_fused_swin_1h_32_1_chained", 168, 164, 0, 0 },
+        };
+        int regs[kParts] = {};
+        auto ptx = [](int) -> unsigned { return 0x1234ABCDu; };
+        regs[4] = 128;
+        // a plain-kernel set (V7 / V8): the same cache key as before host_kernels existed
+        auto jobs = PlanJobs(infos, regs, 120, "cid", ptx);
+        CHECK(jobs.size() == 1 && jobs[0].module == 3 && jobs[0].key == "a31fe67b2516b434" && jobs[0].caps.size() == 3);
+        CHECK(jobs[0].caps.at("cc_tinlayout_fused_swin_8h_256_8_ds") == 128 &&
+              jobs[0].caps.at("cc_tinlayout_fused_swin_8h_256_8_ds_fp8") == 168);
+        int r2[kParts] = {};
+        r2[1] = 96;
+        jobs = PlanJobs(infos, r2, 86, "cid", ptx);
+        CHECK(jobs.size() == 1 && jobs[0].module == 0 && jobs[0].key == "e57c7019c635a319");
+        // the same report as a host_kernels set: the fp8 entry is the part's, the plain ones are left at their limit
+        jobs = PlanJobs(infos, regs, 120, "cid", ptx, nullptr, true);
+        CHECK(jobs.size() == 1 && jobs[0].module == 3 && jobs[0].caps.size() == 3);
+        CHECK(jobs[0].caps.at("cc_tinlayout_fused_swin_8h_256_8_ds_fp8") == 128 &&
+              jobs[0].caps.at("cc_tinlayout_fused_swin_8h_256_8_ds") == 168 &&
+              jobs[0].caps.at("cc_tinlayout_fused_swin_8h_256_8_wait") == 168);
+        CHECK(jobs[0].key != "a31fe67b2516b434"); // other caps, another file
+        // a part with no source gets no job and is named
+        std::vector<int> missing;
+        jobs = PlanJobs(infos, regs, 120, "cid", [](int) { return 0u; }, &missing, true);
+        CHECK(jobs.empty() && missing == std::vector<int> { 4 });
+        // the row of a part counts the fp8 kernels for a host_kernels set only
+        std::vector<KernelInfo> rows = {
+            { 3, 120, "cc_tinlayout_fused_swin_8h_256_8_ds_fp8", 128, 126, 8, 16384, 256 },
+            { 3, 120, "cc_tinlayout_fused_swin_8h_256_8_ds", 255, 255, 0, 0, 256 },
+        };
+        const PartRow host = SummarisePart(rows, 4, 120, true), plain = SummarisePart(rows, 4, 120);
+        CHECK(host.any && host.capMax == 128 && host.regsMax == 126 && host.stackMax == 8);
+        CHECK(plain.any && plain.capMax == 255);
     }
 
     // compile plan: only modules with a real change, own caps kept for the other kernels, no PTX = no job
@@ -497,6 +583,8 @@ int main()
         const auto r = ParseRecipe("format=1\nname=My V8c\nbased_on=V8c\nreg.swin_256=as86\nreg.vit=as75\nreg.swin_64=as120\n");
         CHECK(r.ok && r.src[4] == 86 && r.src[6] == 75 && r.src[2] == 120);
         CHECK(r.regs[4] == 0 && r.HasEdits());
+        const auto ada = ParseRecipe("format=1\nname=My Base\nbased_on=Base\nreg.vit=as89\n");
+        CHECK(ada.ok && ada.src[6] == 89 && ada.regs[6] == 0);
         CHECK(!ParseRecipe("format=1\nname=a\nbased_on=V8c\nreg.vit=as99\n").ok);
         CHECK(!ParseRecipe("format=1\nname=a\nbased_on=V8c\nreg.vit=AS86\n").ok);
         // a number after a source replaces it, and the other way round
@@ -568,7 +656,7 @@ int main()
         CHECK(refs.close[3] && !refs.close[2] && !refs.close[0]);
     }
     CHECK(EditableArch(75) && EditableArch(86) && EditableArch(120));
-    CHECK(!EditableArch(89) && !EditableArch(0) && !EditableArch(61));
+    CHECK(EditableArch(89) && !EditableArch(0) && !EditableArch(61));
 
     // Two starts with one good module (A) and one that never compiles (B)
     {
@@ -592,6 +680,73 @@ int main()
         CHECK(!ParseFailure("not a record", why));
         CHECK(!ParseFailure(std::string("kfail1\n") + std::string(700, 'x'), why));
         CHECK(PackFailure("a\r\nb").find('\r') == std::string::npos);
+    }
+
+    // G1: edits on a part without a source keep the others; the note names the parts
+    {
+        std::vector<KernelInfo> infos;
+        infos.push_back({ 0, 120, "cc_tinlayout_fused_swin_1h_32_1_fp8", 168, 168, 0, 0, 0 });
+        infos.push_back({ 3, 120, "cc_tinlayout_fused_swin_8h_256_1_fp8", 128, 128, 0, 0, 0 });
+        int regs[kParts] = {};
+        for (int p = 0; p < kParts; p++)
+            if (kPartDefs[p].module == 0 || kPartDefs[p].module == 3)
+                regs[p] = 96;
+        std::vector<int> noPtx;
+        const auto jobs = PlanJobs(infos, regs, 120, "c", [](int m) { return m == 3 ? 0x1234u : 0u; }, &noPtx, true);
+        CHECK(jobs.size() == 1 && jobs[0].module == 3);
+        CHECK(!noPtx.empty());
+        for (int p : noPtx)
+            CHECK(kPartDefs[p].module == 0);
+        const std::string one = NoSourceNote({ 0 });
+        CHECK(one.find("Kept the old value: ") == 0 && one.find("cannot be edited in this set") != std::string::npos);
+        CHECK(NoSourceNote({ 0, 1 }).find(" and ") != std::string::npos);
+    }
+    // G5: why a set has nothing to show on this GPU
+    CHECK(NoKernelsNote(true, 86) == "Base's kernels can be edited on RTX 40 and RTX 50 only.");
+    CHECK(NoKernelsNote(false, 89).find("RTX 40") != std::string::npos);
+    CHECK(NoKernelsNote(false, 0).find("this GPU") != std::string::npos);
+    // G4: which model DLL a pack was made for
+    {
+        const std::string pack = "format=1\nname=Base\nbase_size_of_image=100\nbase_time_date_stamp=7\nbase_checksum=0\n";
+        const BaseId id = ParseBaseId(pack);
+        CHECK(id.known && id.size == 100 && id.stamp == 7 && id.checksum == 0);
+        CHECK(!ParseBaseId("format=1\nname=Base\n").known);
+        BaseId model;
+        CHECK(BaseMatches(id, model)); // the model is not known: the forwarder decides at the create
+        model = { true, 100, 7, 0 };
+        CHECK(BaseMatches(id, model));
+        model.stamp = 8;
+        CHECK(!BaseMatches(id, model));
+    }
+    // G8: the DLL's containers are checked by CRC32 before any is spliced
+    {
+        std::string text = "format=1\n";
+        unsigned crc[7] = {};
+        CHECK(!ParseContainerCrcs(text, crc));
+        for (int k = 0; k < 6; k++)
+            text += "container." + std::to_string(k) + "=0000000" + std::to_string(k + 1) + "\n";
+        CHECK(!ParseContainerCrcs(text, crc)); // one missing = unusable
+        text += "container.6=DEADBEEF\r\n";
+        CHECK(ParseContainerCrcs(text, crc) && crc[0] == 1 && crc[5] == 6 && crc[6] == 0xDEADBEEFu);
+    }
+    // G8: the patch list of a set that runs the DLL's own kernels
+    {
+        bool replaced[7] = {};
+        const PatchSites none = PlanPatchSites(true, replaced);
+        CHECK(none.renameCalls == 0 && none.sites.empty());
+        replaced[3] = replaced[5] = true;
+        const PatchSites two = PlanPatchSites(true, replaced);
+        CHECK(two.renameCalls == 0 && two.sites.size() == 4);
+        int leas = 0, sizes = 0;
+        for (const auto& s : two.sites)
+        {
+            CHECK(s.module == 3 || s.module == 5);
+            (s.lea ? leas : sizes)++;
+        }
+        CHECK(leas == 2 && sizes == 2); // a lea and a size for each replaced module
+        bool all[7] = { true, true, true, true, true, true, true };
+        const PatchSites plain = PlanPatchSites(false, all);
+        CHECK(plain.renameCalls == 2 && plain.sites.size() == 14);
     }
 
     if (failures)

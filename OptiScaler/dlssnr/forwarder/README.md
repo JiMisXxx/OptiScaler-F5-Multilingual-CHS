@@ -72,6 +72,15 @@ the CUDA driver by adapter LUID); otherwise the base runs. The forwarder's own V
 OptiScaler host logs once and shows the same words on the Kernels page for native Vulkan and for DirectX 11 without
 DirectX 12 (kernel sets work in DirectX 12 games only).
 
+A set whose set.txt says `host_kernels=1` (the "Base" pack, for RTX 40 and RTX 50) has no module files and no weights:
+its containers are the loaded model DLL's own, its weights stay the DLL's, and the fp8 renaming calls are not skipped.
+A recipe on top of it (`based_on=Base`, `reg.<part>=<registers>`) replaces only the modules it edits; the kernels it
+edits are the `_fp8` ones. Its `ptx.<module>.89` / `.120` lines name sources written for that architecture, compiled as
+they are (a 120 line is not retargeted from sm_86). A module with no line for the GPU's architecture cannot be edited.
+A part with no line is kept as it is and said so; the other parts of the recipe still apply. `container.<module>=<CRC32>`
+lines (all seven) are checked against the loaded model DLL before anything is spliced: a mismatch is "another model DLL
+build" and Base runs. The forwarder exports `dlssnr_kernels_host_sets` so a page can tell an older forwarder.
+
 Memory: a set's weights are kept once per file content (CRC32 + size), so sets of one weights family share one copy. An
 allocation that fails (a set too large for the commit limit) is a refusal with "not enough memory", never an exception
 through the model's own call. A test build with `KSET_FAULT_INJECTION` defined can make the put-back fail

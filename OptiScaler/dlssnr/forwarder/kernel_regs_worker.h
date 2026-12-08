@@ -209,7 +209,8 @@ inline bool Compile(const Task& t, std::string& report, std::vector<uint8_t>& cu
     ptxBytes.clear();
     ptxBytes.shrink_to_fit();
     text = ksetregs::ApplyCaps(text, t.job.caps);
-    if (t.job.arch == 120)
+    // sm_120 compiled from the set's sm_86 file is retargeted; a file written for sm_120 is compiled as it is
+    if (t.job.arch == 120 && !t.ptx.native)
         text = ksetregs::RetargetTo120(std::move(text));
 
     const std::wstring cache = CacheDir(t.root);
