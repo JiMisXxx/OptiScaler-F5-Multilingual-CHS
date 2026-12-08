@@ -14,7 +14,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
+#include <algorithm>
 #include <atomic>
+#include <cwctype>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <set>
@@ -27,6 +30,8 @@
 #include <cstring>
 #include <new>
 
+#include "kernel_weights_pick.h"
+#include "kernel_regs_worker.h"
 #include "../DlssNr_WeightsUnpack.h"
 
 // Model weights selector. The model reads its weights when a feature is
@@ -40,6 +45,15 @@
 // never changed.
 // The patch is on the loaded module: in a game that loads the same nvngx_dlssnr.dll for its own Neural Rendering,
 // features the game creates after a set is chosen get the set too.
+#ifdef KSET_FAULT_INJECTION
+// Test builds only: the bench sets KSET_FAIL between steps to make one chosen step fail
+static bool KsetFail(const char* what)
+{
+    char v[32] = {};
+    return GetEnvironmentVariableA("KSET_FAIL", v, sizeof(v)) && strcmp(v, what) == 0;
+}
+#endif
+
 namespace nrweights
 {
 
@@ -59,6 +73,27 @@ unsigned g_reads = 0;
 std::atomic<int> g_outcome[2] {};
 // Preset B sets already reported as unusable on a DLL without a Preset B model, once per module and folder
 std::set<std::pair<HMODULE, std::wstring>> g_noModelLogged;
+
+// Live kernel sets (see nrkset below). While a set is applied around a create, the weights it comes with are served
+// instead of the model's own, and SizeofResource is answered with their size (the plain records are larger).
+struct KernelWeights
+{
+    std::string name;
+    const unsigned char* modelA = nullptr; // Model A
+    DWORD modelASize = 0;
+    const unsigned char* modelB = nullptr; // Model B
+    DWORD modelBSize = 0;
+    unsigned crcA = 0; // the manifest CRC32 of each (checked when the set was read): names a chosen set's file
+    unsigned crcB = 0;
+};
+const KernelWeights* g_kernel = nullptr; // set while a kernel set is applied
+int g_kernelServed[2] = { 0, 0 }; // per model under the applied set: 0 not read, 1 the set's own weights, 2 a chosen
+                                  // weights set, 3 own because the chosen set has no usable file
+bool g_kernelChosen = false;      // the host chose a kernel set
+bool g_createWindow = false;      // a create with a kernel set chosen is running (applied or not)
+std::unordered_map<HRSRC, DWORD> g_servedSize; // the model's resource handle -> size of our copy
+std::unordered_set<HMODULE> g_sizeofHooked;
+std::unordered_set<HMODULE> g_sizeofTried; // a failed patch is logged once
 
 using PFN_FindResourceA = HRSRC(WINAPI*)(HMODULE, LPCSTR, LPCSTR);
 using PFN_LockResource = LPVOID(WINAPI*)(HGLOBAL);
@@ -175,6 +210,10 @@ const std::vector<unsigned char>* readFile(const std::wstring& path, DWORD expec
     std::vector<unsigned char> data;
     try
     {
+#ifdef KSET_FAULT_INJECTION
+        if (KsetFail("readalloc"))
+            throw std::bad_alloc();
+#endif
         data.resize((size_t) size.QuadPart);
     }
     catch (const std::bad_alloc&)
@@ -303,10 +342,29 @@ void failedRead(HMODULE module, LPCSTR name, OutcomeKind kind, const char* what)
     try
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_served.erase(LoadResource(module, FindResourceA(module, name, MAKEINTRESOURCEA(10))));
+        const HRSRC own = FindResourceA(module, name, MAKEINTRESOURCEA(10));
+        HGLOBAL handle = LoadResource(module, own);
+        g_served.erase(handle);
+        g_servedSize.erase(own);
+        // Under an applied kernel set the "own" weights are the set's, not the DLL's: the kernels run are the set's
+        // and only its weights match them
+        bool kernelOwn = false;
+        if (g_kernel != nullptr && !IS_INTRESOURCE(name))
+        {
+            const bool isA = strcmp(name, "WEIGHTS_HT") == 0 || strcmp(name, "WEIGHTS_PL") == 0;
+            const bool isB = strcmp(name, "WEIGHTS_CC_SMALL_FP8") == 0;
+            if (isA || isB)
+            {
+                g_served[handle] = isA ? g_kernel->modelA : g_kernel->modelB;
+                g_servedSize[own] = isA ? g_kernel->modelASize : g_kernel->modelBSize;
+                g_kernelServed[isA ? 0 : 1] = 3;
+                kernelOwn = true;
+            }
+        }
         if (!IS_INTRESOURCE(name))
             g_outcome[modelIndex(name)] = (int) kind;
-        log(std::string("weights, read ") + (IS_INTRESOURCE(name) ? "?" : name) + ": stock (" + what + ")");
+        log(std::string("weights, read ") + (IS_INTRESOURCE(name) ? "?" : name) +
+            (kernelOwn ? ": the kernel set's own weights (" : ": stock (") + what + ")");
     }
     catch (...)
     {
@@ -340,6 +398,7 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
     std::lock_guard<std::mutex> lock(g_mutex);
     HGLOBAL handle = LoadResource(module, resource); // the same handle the model's own LoadResource gets
     g_served.erase(handle);
+    g_servedSize.erase(resource);
     // The resource name exactly (a set's files are <name>.<CRC32>.bin or .diff, which is what OptiScaler lists them by)
     // WEIGHTS_PL is Model A under that name in some modified DLSS-NR DLLs
     const bool isA = strcmp(name, "WEIGHTS_HT") == 0 || strcmp(name, "WEIGHTS_PL") == 0;
@@ -361,6 +420,67 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
                 "in " +
                 narrow(g_dirB) + " is not used)");
     }
+    if (g_kernel !=
+        nullptr) // a kernel set is applied around this create: its own weights, or a chosen set's file for them
+    {
+        g_reads++;
+        const unsigned char* own = isA ? g_kernel->modelA : g_kernel->modelB;
+        const DWORD ownSize = isA ? g_kernel->modelASize : g_kernel->modelBSize;
+        const unsigned ownCrc = isA ? g_kernel->crcA : g_kernel->crcB;
+        const std::string head = std::string(isA ? "Model A" : "Model B") + " weights, read " + std::string(name) +
+                                 " #" + std::to_string(g_reads) + ": ";
+        int& served = g_kernelServed[isA ? 0 : 1];
+        served = 1;
+        g_served[handle] = own;
+        g_servedSize[resource] = ownSize;
+        if (setDir.empty())
+        {
+            log(head + "kernel set " + g_kernel->name + " (" + std::to_string(ownSize) + " bytes)");
+            return resource;
+        }
+        // The layout is the kernel set's: its files carry the CRC of the kernel set's own weights, not the base DLL's.
+        // A full file first, then a difference file made against those weights.
+        const std::string file = ksetpick::FileName(name, ownCrc);
+        const std::wstring path = setDir + L"\\" + std::wstring(file.begin(), file.end());
+        Attempt bin;
+        const auto* data = readFile(path, ownSize, bin);
+        const auto outcome = ksetpick::Decide(bin.result != Read::Missing, bin.result == Read::Failed,
+                                              bin.result == Read::Ok ? (long long) ownSize : bin.onDisk, ownSize);
+        if (outcome == ksetpick::Outcome::Chosen && data != nullptr)
+        {
+            g_served[handle] = data->data();
+            served = 2;
+            g_outcome[isA ? 0 : 1] = (int) OutcomeKind::Served;
+            log(head + "kernel set " + g_kernel->name + " with " + narrow(path));
+            return resource;
+        }
+        char diffName[96];
+        snprintf(diffName, sizeof(diffName), "%s.%08X.diff", name, ownCrc);
+        const std::wstring diffPath = setDir + L"\\" + std::wstring(diffName, diffName + strlen(diffName));
+        Attempt diff;
+        if (const auto* rebuilt = readDiff(diffPath, own, ownSize, ownCrc, diff); rebuilt != nullptr)
+        {
+            g_served[handle] = rebuilt->data();
+            served = 2;
+            g_outcome[isA ? 0 : 1] = (int) OutcomeKind::Served;
+            log(head + "kernel set " + g_kernel->name + " with " + narrow(diffPath) +
+                (diff.cached ? " (already rebuilt)"
+                             : " (rebuilt from the kernel set's own weights, " + std::to_string(diff.ms) + " ms)"));
+            return resource;
+        }
+        served = 3;
+        const bool diffTried = diff.result != Read::Missing;
+        g_outcome[isA ? 0 : 1] = (int) (diffTried ? diff.kind : bin.kind);
+        log(head + "kernel set " + g_kernel->name + "'s own weights: " +
+            (diffTried                                 ? narrow(diffPath) + " " + diff.why
+             : outcome == ksetpick::Outcome::NoFile    ? "no " + narrow(path) + " and no " + narrow(diffPath)
+             : outcome == ksetpick::Outcome::WrongSize ? narrow(path) + " is " + std::to_string(bin.onDisk) +
+                                                             " bytes, the kernel set's is " + std::to_string(ownSize)
+                                                       : narrow(path) + " could not be read"));
+        return resource;
+    }
+    if (g_kernelChosen && !g_createWindow)
+        log("read " + std::string(name) + " outside a create with a kernel set chosen: not the set's weights");
     if (setDir.empty()) // the DLL's own weights: nothing to say, most players never pick a set
         return resource;
     const auto setOutcome = [&](OutcomeKind kind) { g_outcome[isA ? 0 : 1] = (int) kind; };
@@ -455,6 +575,17 @@ LPVOID WINAPI hkLockResource(HGLOBAL handle)
     return LockResource(handle);
 }
 
+DWORD WINAPI hkSizeofResource(HMODULE module, HRSRC resource)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto found = g_servedSize.find(resource);
+        if (found != g_servedSize.end())
+            return found->second;
+    }
+    return SizeofResource(module, resource);
+}
+
 bool patchImport(HMODULE module, const char* importName, void* detour)
 {
     auto* base = (unsigned char*) module;
@@ -502,8 +633,26 @@ void watch(HMODULE module)
         return;
     const bool find = patchImport(module, "FindResourceA", (void*) &hkFindResourceA);
     const bool lockRes = patchImport(module, "LockResource", (void*) &hkLockResource);
+    // SizeofResource is only answered for a kernel set's own weights: it is patched when a set is first applied
+    // (ensureSizeofHook), so a player without a set has one import patched less and no log line about it
     log(find && lockRes ? "weights selector ready on the model DLL"
                         : "weights selector NOT available: the model DLL does not import FindResourceA/LockResource");
+}
+
+// The SizeofResource patch of a kernel set (see watch). True when the model DLL has it.
+bool ensureSizeofHook(HMODULE module)
+{
+    // The log text is kept under the same lock (log() appends to a shared buffer)
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_sizeofHooked.count(module) != 0)
+        return true;
+    const bool firstTry = g_sizeofTried.insert(module).second;
+    const bool hooked = patchImport(module, "SizeofResource", (void*) &hkSizeofResource);
+    if (hooked)
+        g_sizeofHooked.insert(module);
+    else if (firstTry)
+        log("kernel-set weights NOT available: the model DLL does not import SizeofResource");
+    return hooked;
 }
 
 // A folder as the host gives it, without a trailing separator
@@ -516,6 +665,1120 @@ std::wstring trimDir(const wchar_t* dir)
 }
 
 } // namespace nrweights
+
+// ---------------------------------------------------------------------------------------------
+// Live kernel sets.
+//
+// The plain FP16 DLL this forwarder loads can run another build's GPU kernels and weights, chosen while the
+// process runs. The DLL on disk is never changed. A set (made by the set packing tool) is the 7 big
+// kernel containers of that build plus its weights. Around a feature that WE create, and only then, three things
+// in the loaded base DLL are changed and put back as soon as the create returns, so features the game creates
+// itself are never affected:
+//   - the two fp8 renaming passes in the descriptor builder are skipped (the plain build runs plain kernel names),
+//   - the 7 `lea r8,[container]` that hand the containers to the module registration point at the set's copies,
+//   - the 7 container sizes the registration is given are the set's.
+// The registration keeps the pointers it was given, so the set's copies stay alive for the process. Weights: the
+// plain records are larger than the stock resources, so the weights hook also answers SizeofResource.
+// Nothing is changed unless the loaded module is exactly the known base and every byte to be changed holds the
+// expected value; any failure leaves the process on Base and is logged.
+// ---------------------------------------------------------------------------------------------
+namespace nrkset
+{
+
+constexpr int kModules = 7;
+struct Site
+{
+    DWORD lea;               // RVA of `lea r8,[rip+disp32]`
+    DWORD target;            // RVA of the base's own container
+    unsigned long long size; // its size as the registration is given it
+};
+constexpr Site kSites[kModules] = { { 0x605f3, 0x0fe2f000, 0x272c20 }, { 0x6060b, 0x100a1c20, 0x184418 },
+                                    { 0x60626, 0x10226040, 0x14e518 }, { 0x60641, 0x10374560, 0x162f80 },
+                                    { 0x6065c, 0x104d74e0, 0x125440 }, { 0x60677, 0x105fc920, 0x15a018 },
+                                    { 0x60692, 0x10756940, 0x0218d8 } };
+constexpr DWORD kRenameCall = 0x60370; // call of the fp8 renaming pass, Model A config
+constexpr DWORD kSmallCall = 0x603aa;  // the same for Model B
+constexpr DWORD kFp8Pass = 0x572f0;
+constexpr DWORD kSizeTable = 0x470540; // 7 qwords
+constexpr DWORD kBaseSizeOfImage = 276271104;
+constexpr DWORD kBaseTimeStamp = 1790318716;
+constexpr DWORD kBaseCheckSum = 0;
+
+// What one create changed and what it must be put back to
+struct Patch
+{
+    unsigned char* at = nullptr;
+    std::vector<unsigned char> was, now;
+};
+
+struct Set
+{
+    std::string name;
+    unsigned char* region = nullptr;  // this set's own memory: its containers, in reach of the module's code
+    size_t offset[kModules] {};       // of each container in `region` (an edited set holds only the modules it changed)
+    unsigned char* addr[kModules] {}; // where each container is: in `region`, or in the parent set's own
+    size_t size[kModules] {};
+    std::vector<int> sms;                                         // GPU architectures every module has code for
+    const std::vector<unsigned char>*wA = nullptr, *wB = nullptr; // in g_weightFiles
+    nrweights::KernelWeights kw;
+};
+
+// Under nrweights::g_mutex
+std::wstring g_dir;
+int g_state =
+    0; // last create: 0 = Base (no set chosen), 1 = set applied, -1 = set refused (Base ran), -2 = left patched
+std::string g_reason;                          // why the last create ran Base, empty otherwise (dlssnr_kernels_reason)
+std::map<std::wstring, std::string> g_refused; // a set folder that failed to load, and why; select() forgets it
+
+// A folder compared the way Windows does
+std::wstring lowered(std::wstring s)
+{
+    for (wchar_t& c : s)
+        c = (wchar_t) towlower(c);
+    return s;
+}
+
+// Under nrweights::g_mutex too
+int g_lastSm = 0;        // the architecture of the last GPU a set was asked about (0 = not asked yet)
+std::string g_apiLogged; // the unsupported API already logged for the chosen set
+
+// Under g_snippetMutex (create path only)
+// Weights are kept once per file content (CRC32 + size, both from a manifest that was checked), so two sets of one
+// weights family share one copy however their folders are spelled.
+std::map<std::pair<unsigned, unsigned long long>, std::vector<unsigned char>> g_weightFiles;
+std::map<std::wstring, Set> g_loaded; // key: lower-cased folder
+// Edits that could not be put back. While any are left no create runs (the model DLL is not the base any more), and
+// every create starts by trying again.
+std::vector<Patch> g_unrestored;
+
+// Slicing-by-8 CRC32: the packs are hundreds of MB and are checked once per process
+unsigned crcFast(const unsigned char* p, size_t n)
+{
+    static unsigned t[8][256];
+    static std::once_flag once;
+    std::call_once(once,
+                   []
+                   {
+                       for (unsigned i = 0; i < 256; i++)
+                       {
+                           unsigned c = i;
+                           for (int k = 0; k < 8; k++)
+                               c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                           t[0][i] = c;
+                       }
+                       for (unsigned i = 0; i < 256; i++)
+                           for (int s = 1; s < 8; s++)
+                               t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xFF];
+                   });
+    unsigned c = 0xFFFFFFFFu;
+    while (n >= 8)
+    {
+        unsigned a, b;
+        memcpy(&a, p, 4);
+        memcpy(&b, p + 4, 4);
+        a ^= c;
+        c = t[7][a & 0xFF] ^ t[6][(a >> 8) & 0xFF] ^ t[5][(a >> 16) & 0xFF] ^ t[4][a >> 24] ^ t[3][b & 0xFF] ^
+            t[2][(b >> 8) & 0xFF] ^ t[1][(b >> 16) & 0xFF] ^ t[0][b >> 24];
+        p += 8;
+        n -= 8;
+    }
+    while (n--)
+        c = t[0][(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+bool plainName(const std::string& s)
+{
+    return !s.empty() && s.find_first_of("\\/:") == std::string::npos && s.find("..") == std::string::npos;
+}
+
+std::string fileOf(const std::wstring& path)
+{
+    const size_t at = path.find_last_of(L"\\/");
+    return nrweights::narrow(at == std::wstring::npos ? path : path.substr(at + 1));
+}
+
+struct FileHandle
+{
+    HANDLE h;
+    ~FileHandle()
+    {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+    }
+};
+
+// A whole file that must have exactly this size and CRC32. The reason names the file, not the folder.
+bool readChecked(const std::wstring& path, unsigned long long size, unsigned crc, std::vector<unsigned char>& out,
+                 std::string& why)
+{
+    FileHandle file { CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr) };
+    if (file.h == INVALID_HANDLE_VALUE)
+    {
+        why = fileOf(path) + " is missing";
+        return false;
+    }
+    LARGE_INTEGER onDisk {};
+    if (!GetFileSizeEx(file.h, &onDisk) || (unsigned long long) onDisk.QuadPart != size || size == 0 ||
+        size > 0x7fffffffull)
+    {
+        why = fileOf(path) + " has the wrong size";
+        return false;
+    }
+    out.resize((size_t) size);
+    DWORD got = 0;
+    if (!ReadFile(file.h, out.data(), (DWORD) size, &got, nullptr) || got != size)
+    {
+        why = fileOf(path) + " could not be read";
+        return false;
+    }
+    if (crcFast(out.data(), out.size()) != crc)
+    {
+        why = fileOf(path) + " is damaged (CRC32 does not match its manifest)";
+        return false;
+    }
+    return true;
+}
+
+// One weights file, read once per content
+const std::vector<unsigned char>* weightFile(const std::wstring& path, unsigned long long size, unsigned crc,
+                                             std::string& why)
+{
+    const auto key = std::make_pair(crc, size);
+    auto found = g_weightFiles.find(key);
+    if (found != g_weightFiles.end())
+        return &found->second;
+    std::vector<unsigned char> data;
+    if (!readChecked(path, size, crc, data, why))
+        return nullptr;
+    return &(g_weightFiles[key] = std::move(data));
+}
+
+std::vector<std::string> split(const std::string& s, char c)
+{
+    std::vector<std::string> v;
+    size_t a = 0;
+    for (;;)
+    {
+        const size_t b = s.find(c, a);
+        v.push_back(s.substr(a, b == std::string::npos ? std::string::npos : b - a));
+        if (b == std::string::npos)
+            return v;
+        a = b + 1;
+    }
+}
+
+// Free memory within 2 GB of the module (every `lea` reaches +-2 GB): above the image first, then below it. Regions are
+// walked from a start address forward, because VirtualQuery reports the page it was asked about, not where its region
+// begins.
+unsigned char* allocNear(const unsigned char* module, size_t imageSize, size_t total)
+{
+    SYSTEM_INFO si {};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity;
+    const uintptr_t lo = (uintptr_t) module, hi = lo + imageSize;
+    constexpr uintptr_t kReach = 0x7ff00000;
+    auto up = [&](uintptr_t x) { return (x + gran - 1) / gran * gran; };
+    for (uintptr_t a = up(hi); a + total < lo + kReach;)
+    {
+        MEMORY_BASIC_INFORMATION mbi {};
+        if (!VirtualQuery((void*) a, &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t end = (uintptr_t) mbi.BaseAddress + mbi.RegionSize;
+        if (mbi.State == MEM_FREE && a + total <= end)
+            if (void* p = VirtualAlloc((void*) a, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                return (unsigned char*) p;
+        a = up(end);
+    }
+    // Below: the free blocks between the lowest reachable address and the image, the one nearest the image first
+    struct Block
+    {
+        uintptr_t start, end;
+    };
+    std::vector<Block> below;
+    const uintptr_t floorAt = lo > kReach ? lo - kReach : (uintptr_t) si.lpMinimumApplicationAddress;
+    for (uintptr_t a = (std::max<uintptr_t>) (floorAt, (uintptr_t) si.lpMinimumApplicationAddress); a < lo;)
+    {
+        MEMORY_BASIC_INFORMATION mbi {};
+        if (!VirtualQuery((void*) a, &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t start = (uintptr_t) mbi.BaseAddress;
+        const uintptr_t end = start + mbi.RegionSize;
+        if (end <= a)
+            break;
+        if (mbi.State == MEM_FREE)
+            below.push_back({ (std::max) (start, floorAt), (std::min) (end, lo) });
+        a = end;
+    }
+    for (size_t i = below.size(); i-- > 0;)
+    {
+        const uintptr_t first = up(below[i].start);
+        if (below[i].end < total || below[i].end - total < first)
+            continue;
+        const uintptr_t at = (below[i].end - total) / gran * gran;
+        if (at >= first)
+            if (void* p = VirtualAlloc((void*) at, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                return (unsigned char*) p;
+    }
+    return nullptr;
+}
+
+// The CUDA compute capability of the adapter the D3D12 device is on, as 10 * major + minor (89 = Ada). Asked
+// through the driver's own API with the adapter's LUID, which is the way to tell a hybrid laptop's GPUs apart.
+int gpuSm(ID3D12Device* device, std::string& why)
+{
+    static std::map<unsigned long long, int> cache;
+    LUID luid = device ? device->GetAdapterLuid() : LUID {};
+    const unsigned long long key = ((unsigned long long) luid.HighPart << 32) | luid.LowPart;
+    auto found = cache.find(key);
+    if (found != cache.end())
+        return found->second;
+    HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using PFN_Init = int(WINAPI*)(unsigned);
+    using PFN_Count = int(WINAPI*)(int*);
+    using PFN_Get = int(WINAPI*)(int*, int);
+    using PFN_Luid = int(WINAPI*)(char*, unsigned*, int);
+    using PFN_Attr = int(WINAPI*)(int*, int, int);
+    auto init = cuda ? (PFN_Init) GetProcAddress(cuda, "cuInit") : nullptr;
+    auto count = cuda ? (PFN_Count) GetProcAddress(cuda, "cuDeviceGetCount") : nullptr;
+    auto get = cuda ? (PFN_Get) GetProcAddress(cuda, "cuDeviceGet") : nullptr;
+    auto getLuid = cuda ? (PFN_Luid) GetProcAddress(cuda, "cuDeviceGetLuid") : nullptr;
+    auto attr = cuda ? (PFN_Attr) GetProcAddress(cuda, "cuDeviceGetAttribute") : nullptr;
+    int n = 0;
+    if (!init || !count || !get || !getLuid || !attr || init(0) != 0 || count(&n) != 0 || n <= 0)
+    {
+        why = "the CUDA driver cannot tell this GPU's architecture";
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+    {
+        int dev = 0;
+        char l[8] {};
+        unsigned mask = 0;
+        if (get(&dev, i) != 0 || getLuid(l, &mask, dev) != 0 || memcmp(l, &luid, 8) != 0)
+            continue;
+        int major = 0, minor = 0;
+        if (attr(&major, 75, dev) != 0 || attr(&minor, 76, dev) != 0)
+            break;
+        return cache[key] = major * 10 + minor;
+    }
+    why = "this adapter is not a CUDA device";
+    return 0;
+}
+
+// Reads a set folder: manifest, the 7 containers (copied next to the module) and the family's weights.
+// The folder that holds the sets (nr_kernels), from the path of one set folder
+std::wstring setRoot(const std::wstring& dir)
+{
+    const size_t at = dir.find_last_of(L"\\/");
+    return at == std::wstring::npos ? std::wstring() : dir.substr(0, at);
+}
+
+const Set* load(const unsigned char* module, const std::wstring& dir, std::string& why, int depth = 0)
+{
+    const std::wstring key = lowered(dir);
+    auto have = g_loaded.find(key);
+    if (have != g_loaded.end())
+        return &have->second;
+
+    const std::wstring manifestPath = dir + L"\\set.txt";
+    HANDLE f = CreateFileW(manifestPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+    {
+        why = "no set.txt in " + nrweights::narrow(dir);
+        return nullptr;
+    }
+    std::string text(64 * 1024, '\0');
+    DWORD got = 0;
+    ReadFile(f, text.data(), (DWORD) text.size(), &got, nullptr);
+    CloseHandle(f);
+    text.resize(got);
+
+    // A custom set (register edits, see kernel_regs.h) runs the set it is based on until its own kernels are built;
+    // resolveEdits() puts them on top once they are
+    if (const ksetregs::Recipe recipe = ksetregs::ParseRecipe(text); recipe.ok && !recipe.basedOn.empty())
+    {
+        if (depth > 0)
+        {
+            why = "the set it is based on is itself a custom set";
+            return nullptr;
+        }
+        return load(module, setRoot(dir) + L"\\" + std::wstring(recipe.basedOn.begin(), recipe.basedOn.end()), why, 1);
+    }
+
+    struct Mod
+    {
+        std::string file;
+        unsigned long long size = 0;
+        unsigned crc = 0;
+        std::vector<int> sms;
+    };
+    Mod mods[kModules];
+    struct W
+    {
+        std::string file;
+        unsigned long long size = 0;
+        unsigned crc = 0;
+    } wHt, wSmall;
+    std::string name, weightsDir;
+    bool format = false, base = true;
+    int seen = 0;
+    for (const std::string& line : split(text, '\n'))
+    {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string key = line.substr(0, eq), val = line.substr(eq + 1);
+        while (!val.empty() && (val.back() == '\r' || val.back() == ' '))
+            val.pop_back();
+        const auto parts = split(val, '|');
+        if (key == "format")
+            format = val == "1";
+        else if (key == "name")
+            name = val;
+        else if (key == "base_size_of_image")
+            base = base && strtoull(val.c_str(), nullptr, 10) == kBaseSizeOfImage;
+        else if (key == "base_time_date_stamp")
+            base = base && strtoull(val.c_str(), nullptr, 10) == kBaseTimeStamp;
+        else if (key == "base_checksum")
+            base = base && strtoull(val.c_str(), nullptr, 10) == kBaseCheckSum;
+        else if (key == "weights_dir")
+            weightsDir = val;
+        else if (key.rfind("module.", 0) == 0 && parts.size() == 4)
+        {
+            const int k = atoi(key.c_str() + 7);
+            if (k < 0 || k >= kModules)
+                continue;
+            mods[k].file = parts[0];
+            mods[k].size = strtoull(parts[1].c_str(), nullptr, 10);
+            mods[k].crc = (unsigned) strtoul(parts[2].c_str(), nullptr, 16);
+            for (const std::string& s : split(parts[3], ','))
+                mods[k].sms.push_back(atoi(s.c_str()));
+            seen++;
+        }
+        else if ((key == "weights.WEIGHTS_HT" || key == "weights.WEIGHTS_CC_SMALL_FP8") && parts.size() == 3)
+        {
+            W& w = key == "weights.WEIGHTS_HT" ? wHt : wSmall;
+            w.file = parts[0];
+            w.size = strtoull(parts[1].c_str(), nullptr, 10);
+            w.crc = (unsigned) strtoul(parts[2].c_str(), nullptr, 16);
+        }
+    }
+    if (!base)
+    {
+        why = "this set was made for another model DLL build";
+        return nullptr;
+    }
+    if (!format || seen != kModules || name.empty() || wHt.file.empty() || wSmall.file.empty() || wHt.size == 0 ||
+        wSmall.size == 0)
+    {
+        why = "set.txt is not a usable manifest";
+        return nullptr;
+    }
+    if (weightsDir.rfind("..\\", 0) != 0 || !plainName(weightsDir.substr(3)) || !plainName(wHt.file) ||
+        !plainName(wSmall.file))
+    {
+        why = "set.txt names a path outside the pack";
+        return nullptr;
+    }
+
+    Set set;
+    set.name = name;
+    size_t total = 0;
+    for (int k = 0; k < kModules; k++)
+    {
+        if (!plainName(mods[k].file) || mods[k].size < 0x20 || mods[k].size > 64ull * 1024 * 1024)
+        {
+            why = "set.txt: module " + std::to_string(k) + " entry is not usable";
+            return nullptr;
+        }
+        total = (total + 0x1f) & ~(size_t) 0x1f;
+        set.offset[k] = total;
+        set.size[k] = (size_t) mods[k].size;
+        total += set.size[k];
+    }
+    std::vector<std::vector<unsigned char>> data(kModules);
+    for (int k = 0; k < kModules; k++)
+        if (!readChecked(dir + L"\\" + std::wstring(mods[k].file.begin(), mods[k].file.end()), mods[k].size,
+                         mods[k].crc, data[k], why))
+            return nullptr;
+    for (int k = 0; k < kModules; k++) // a fat binary starts with its magic and says how long it is
+    {
+        unsigned magic = 0;
+        unsigned long long len = 0;
+        memcpy(&magic, data[k].data(), 4);
+        memcpy(&len, data[k].data() + 8, 8);
+        if (magic != 0xBA55ED50u || len > data[k].size() || len + 0x10 != data[k].size())
+        {
+            why = "module " + std::to_string(k) + " is not a kernel container";
+            return nullptr;
+        }
+    }
+    // The architectures a set can run on are read from the containers' own entries, not from the manifest
+    for (int k = 0; k < kModules; k++)
+    {
+        std::vector<int> have;
+        for (size_t q = 0x10; q + 0x40 <= data[k].size();)
+        {
+            unsigned short kind = 0;
+            DWORD headerSize = 0, arch = 0;
+            unsigned long long payload = 0;
+            memcpy(&kind, &data[k][q], 2);
+            memcpy(&headerSize, &data[k][q + 4], 4);
+            memcpy(&payload, &data[k][q + 8], 8);
+            memcpy(&arch, &data[k][q + 0x1c], 4);
+            if (headerSize < 0x20 || headerSize > data[k].size() - q || payload > data[k].size() - q - headerSize)
+                break;
+            if (kind == 2)
+                have.push_back((int) arch);
+            q += headerSize + payload;
+        }
+        if (k == 0)
+            set.sms = have;
+        else
+        {
+            std::vector<int> both;
+            for (int sm : set.sms)
+                if (std::find(have.begin(), have.end(), sm) != have.end())
+                    both.push_back(sm);
+            set.sms = both;
+        }
+    }
+
+    const std::wstring wdir = dir + L"\\" + std::wstring(weightsDir.begin(), weightsDir.end());
+    set.wA = weightFile(wdir + L"\\" + std::wstring(wHt.file.begin(), wHt.file.end()), wHt.size, wHt.crc, why);
+    if (!set.wA)
+        return nullptr;
+    set.wB =
+        weightFile(wdir + L"\\" + std::wstring(wSmall.file.begin(), wSmall.file.end()), wSmall.size, wSmall.crc, why);
+    if (!set.wB)
+        return nullptr;
+
+    const auto* nt = (const IMAGE_NT_HEADERS*) (module + ((const IMAGE_DOS_HEADER*) module)->e_lfanew);
+    set.region = allocNear(module, nt->OptionalHeader.SizeOfImage, total);
+    if (!set.region)
+    {
+        why = "no free memory within 2 GB of the model DLL";
+        return nullptr;
+    }
+    for (int k = 0; k < kModules; k++)
+    {
+        set.addr[k] = set.region + set.offset[k];
+        memcpy(set.addr[k], data[k].data(), set.size[k]);
+    }
+    set.kw.name = name;
+    set.kw.modelA = set.wA->data();
+    set.kw.modelASize = (DWORD) set.wA->size();
+    set.kw.crcA = wHt.crc;
+    set.kw.modelB = set.wB->data();
+    set.kw.modelBSize = (DWORD) set.wB->size();
+    set.kw.crcB = wSmall.crc;
+    return &(g_loaded[key] = std::move(set));
+}
+
+// Register edits (kernel_regs.h). `parent` is what load() gave for the custom set: the set it is based on. Returns
+// a copy with every edited module that is already compiled (cache) put in; a module still being compiled keeps the
+// parent's kernels for now (the compile is queued on the worker thread, the page says what is going on, and the host
+// builds again when the batch is done). With nothing compiled and nothing refused it returns `parent`. Never compiles
+// here.
+std::map<std::string, Set> g_edited; // by custom folder + the cache keys of its modules, under g_snippetMutex
+std::string g_regsNote;              // why the last create kept the old kernels (not a compile failure), under g_mutex
+bool g_regsInUse = false;            // the last create ran a custom set's own edited kernels, under g_mutex
+std::atomic<bool> g_regsWaiting { false }; // ... or ran some of the parent's kernels while a compile is still going
+void(__cdecl* g_armHook)(const char*) = nullptr; // the host's safe start (DlssNr_KernelRegs.h), under g_mutex
+
+bool readSmall(const std::wstring& path, size_t maxBytes, std::string& out)
+{
+    std::vector<unsigned char> bytes;
+    if (!nrkregs::ReadFileChecked(path, maxBytes, bytes))
+        return false;
+    out.assign((const char*) bytes.data(), bytes.size());
+    return true;
+}
+
+void noteRegs(const std::string& line)
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    nrweights::log(line);
+}
+
+// "Swin 64 and ViT": the parts a module's job changes (module 0 holds two rows)
+std::string partsOf(const ksetregs::ModuleJob& job)
+{
+    std::string text;
+    for (size_t i = 0; i < job.editedParts.size(); i++)
+        text += (i ? (i + 1 == job.editedParts.size() ? " and " : ", ") : "") +
+                std::string(ksetregs::kPartDefs[job.editedParts[i]].label);
+    return text;
+}
+
+// An edited set's memory is never freed while the game runs: the model DLL may still read the kernels of a feature
+// built with it after the create returned (it keeps pointers into the containers it was patched with), and the cost of
+// keeping them is one set of changed modules per distinct recipe tried in a session.
+
+const Set* resolveEdits(const unsigned char* module, const std::wstring& dir, const Set* parent, int sm,
+                        std::string& note)
+{
+    std::string text;
+    if (!readSmall(dir + L"\\set.txt", ksetregs::kMaxRecipeBytes, text))
+        return parent;
+    const ksetregs::Recipe recipe = ksetregs::ParseRecipe(text);
+    if (!recipe.ok || recipe.basedOn.empty() || !recipe.HasEdits())
+    {
+        nrkregs::DropQueuedExcept({});
+        return parent;
+    }
+    const std::wstring root = setRoot(dir);
+    const std::wstring parentDir = root + L"\\" + std::wstring(recipe.basedOn.begin(), recipe.basedOn.end());
+
+    std::string parentText, reportText;
+    std::vector<ksetregs::KernelInfo> infos;
+    ksetregs::PtxRefs refs;
+    if (!readSmall(parentDir + L"\\set.txt", ksetregs::kMaxRecipeBytes, parentText) ||
+        !readSmall(parentDir + L"\\report.txt", ksetregs::kMaxReportBytes, reportText) ||
+        !ksetregs::ParseReport(reportText, infos) || !ksetregs::ParsePtxRefs(parentText, refs))
+    {
+        note = "Kept the old value: " + recipe.basedOn + " has no kernel list to edit";
+        return parent;
+    }
+    if (!ksetregs::EditableArch(sm))
+    {
+        note = "Kept the old value: kernels cannot be edited on this GPU (sm_" + std::to_string(sm) + ")";
+        return parent;
+    }
+    const std::string compiler = nrkregs::CompilerId(root);
+    std::vector<int> noPtx;
+    const auto jobs = ksetregs::PlanJobs(
+        infos, recipe.regs, recipe.src, sm, compiler,
+        [&](int m) { return refs.dir.empty()        ? 0u
+                            : refs.For(m, sm).Has() ? refs.For(m, sm).crc
+                                                    : 0u; }, &noPtx);
+    if (!noPtx.empty())
+    {
+        note = std::string("Kept the old value: ") + ksetregs::kPartDefs[noPtx.front()].label +
+               " cannot be edited in this set (no source for its kernels)";
+        return parent;
+    }
+    {
+        std::set<std::string> needed;
+        for (const auto& job : jobs)
+            needed.insert(job.key);
+        nrkregs::DropQueuedExcept(needed); // compiles of an older recipe nobody waits for any more
+    }
+    if (jobs.empty())
+        return parent; // every part already has the value asked for
+
+    std::string editKey = nrweights::narrow(lowered(dir));
+    std::vector<std::vector<unsigned char>> cubins(jobs.size());
+    std::vector<nrkregs::Task> toBuild;
+    std::string failedText;
+    // What each module is: in the cache (applies now), failed (this session or an earlier one: left out, the others
+    // still apply) or still to build / being built (never holds the others back)
+    std::vector<ksetregs::JobStatus> status(jobs.size(), ksetregs::JobStatus::Unknown);
+    std::vector<std::string> whyFailed(jobs.size()), labels(jobs.size());
+    for (size_t i = 0; i < jobs.size(); i++)
+    {
+        const auto& job = jobs[i];
+        std::string report;
+        if (nrkregs::CacheRead(root, job.key, report, cubins[i]))
+        {
+            status[i] = ksetregs::JobStatus::Cached;
+            continue;
+        }
+        labels[i] = partsOf(job);
+        const int asked = recipe.regs[job.editedParts.front()];
+        labels[i] += asked ? " did not compile at " + std::to_string(asked) + " registers"
+                           : std::string(" did not compile with the limits asked");
+        std::string why;
+        auto state = nrkregs::StateOf(job.key, &why);
+        if (state == nrkregs::JobState::Done)
+        {
+            // It compiled but its file is gone (deleted, or never written): forget the answer and build it again
+            nrkregs::Forget(job.key);
+            state = nrkregs::JobState::Unknown;
+        }
+        // Failed in an earlier session: not tried again until Try again or another recipe (the key differs)
+        if (state == nrkregs::JobState::Unknown && nrkregs::FailureRead(root, job.key, why))
+            state = nrkregs::JobState::Failed;
+        if (state == nrkregs::JobState::Failed)
+        {
+            status[i] = ksetregs::JobStatus::FailedBefore;
+            whyFailed[i] = why;
+        }
+        else if (state == nrkregs::JobState::Pending)
+            status[i] = ksetregs::JobStatus::Pending;
+    }
+    const ksetregs::ApplyPlan plan = ksetregs::PlanApply(status);
+    for (size_t i : plan.failed)
+        failedText += (failedText.empty() ? "" : "; ") + labels[i] + " (" + whyFailed[i] + ")";
+    for (size_t i : plan.build)
+    {
+        const auto& job = jobs[i];
+        nrkregs::Task task;
+        task.root = root;
+        task.ptx = refs.For(job.module, sm);
+        task.ptxPath = root + L"\\" + std::wstring(refs.dir.begin(), refs.dir.end()) + L"\\" +
+                       std::wstring(task.ptx.file.begin(), task.ptx.file.end());
+        task.job = job;
+        task.label = labels[i];
+        toBuild.push_back(std::move(task));
+    }
+    const std::vector<size_t>& use = plan.use; // the jobs whose compiled kernels are in the cache
+    if (!toBuild.empty())
+    {
+        std::string names;
+        for (const auto& task : toBuild)
+            names +=
+                (names.empty() ? "" : ", ") + partsOf(task.job) + " (module " + std::to_string(task.job.module) + ")";
+        if (nrkregs::EnqueueBatch(std::move(toBuild)) > 0)
+            noteRegs("kernel set " + recipe.name + ": building " + names + " in the background, " + recipe.basedOn +
+                     " runs until it is done");
+    }
+    // Modules still compiling: what is in the cache applies now, and the host builds again when the batch is done
+    if (plan.pending)
+        g_regsWaiting = true;
+    if (!failedText.empty())
+        note = "Kept the old value: " + failedText;
+    if (use.empty())
+        return parent;
+
+    for (size_t i : use)
+        editKey += "|" + jobs[i].key;
+    auto have = g_edited.find(editKey);
+    if (have != g_edited.end())
+        return &have->second;
+    // Every module is in the cache: the changed containers are the parent's with the compiled cubins put in; the others
+    // stay where the parent has them
+    std::vector<std::vector<unsigned char>> mods(kModules);
+    for (size_t i : use)
+    {
+        const int k = jobs[i].module;
+        mods[k].assign(parent->addr[k], parent->addr[k] + parent->size[k]);
+        std::vector<unsigned char> out;
+        std::string why;
+        if (!ksetregs::ReplaceElfEntry(mods[k].data(), mods[k].size(), sm, cubins[i].data(), cubins[i].size(), out,
+                                       why))
+        {
+            note = "Kept the old value: the compiled kernels could not be put into the set (" + why + ")";
+            noteRegs("kernel set " + recipe.name + ": " + why);
+            return parent;
+        }
+        mods[k] = std::move(out);
+        cubins[i].clear();
+        cubins[i].shrink_to_fit();
+    }
+    Set edited = *parent;
+    edited.name = recipe.name;
+    edited.kw.name = recipe.name;
+    edited.region = nullptr;
+    size_t total = 0;
+    for (int k = 0; k < kModules; k++)
+    {
+        if (mods[k].empty())
+            continue;
+        total = (total + 0x1f) & ~(size_t) 0x1f;
+        edited.offset[k] = total;
+        edited.size[k] = mods[k].size();
+        total += mods[k].size();
+    }
+    const auto* nt = (const IMAGE_NT_HEADERS*) (module + ((const IMAGE_DOS_HEADER*) module)->e_lfanew);
+    edited.region = allocNear(module, nt->OptionalHeader.SizeOfImage, total);
+    if (!edited.region)
+    {
+        note = "Kept the old value: no free memory near the model DLL";
+        return parent;
+    }
+    for (int k = 0; k < kModules; k++)
+        if (!mods[k].empty())
+        {
+            edited.addr[k] = edited.region + edited.offset[k];
+            memcpy(edited.addr[k], mods[k].data(), mods[k].size());
+        }
+    noteRegs("kernel set " + recipe.name + ": the edited kernels are in (sm_" + std::to_string(sm) + ")");
+    return &(g_edited[editKey] = std::move(edited));
+}
+
+// A kernel set is not applied on the other APIs yet: say so (once per chosen set), and run Base
+void refuseApi(const char* api)
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    if (g_dir.empty())
+        return;
+    g_state = -1;
+    g_reason = std::string(api) + " is not supported yet";
+    if (g_apiLogged == api)
+        return;
+    g_apiLogged = api;
+    nrweights::log(std::string("kernel set ") + nrweights::narrow(g_dir) + ": not applied on " + api +
+                   " yet, running Base");
+}
+
+// `restoring`: this write puts the base's own bytes back (a test build can make it fail)
+bool writeBytes(unsigned char* at, const std::vector<unsigned char>& bytes, bool restoring = false)
+{
+#ifdef KSET_FAULT_INJECTION
+    if (restoring)
+    {
+        if (KsetFail("restore"))
+            return false;
+    }
+#endif
+    (void) restoring;
+    DWORD old = 0, ignored = 0;
+    if (!VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    memcpy(at, bytes.data(), bytes.size());
+    if (!VirtualProtect(at, bytes.size(), old, &ignored))
+    {
+        std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+        nrweights::log("kernel set: could not put the page protection back after a write (error " +
+                       std::to_string(GetLastError()) + ")");
+    }
+    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+    return true;
+}
+
+// Tries again to put back what an earlier create could not; what still cannot be written stays listed
+void retryRestore()
+{
+    for (size_t i = g_unrestored.size(); i-- > 0;)
+    {
+        const Patch& p = g_unrestored[i];
+        if (writeBytes(p.at, p.was, true) && memcmp(p.at, p.was.data(), p.was.size()) == 0)
+            g_unrestored.erase(g_unrestored.begin() + (ptrdiff_t) i);
+    }
+}
+
+bool readable(const void* p, size_t n)
+{
+    MEMORY_BASIC_INFORMATION mbi {};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return false;
+    return (const unsigned char*) p + n <= (const unsigned char*) mbi.BaseAddress + mbi.RegionSize;
+}
+
+std::vector<unsigned char> le(unsigned long long v, int n)
+{
+    std::vector<unsigned char> b(n);
+    memcpy(b.data(), &v, n);
+    return b;
+}
+
+// The edits for this set, each with the bytes the base must hold there. Empty with `why` set if the set cannot
+// be reached from the module's code.
+bool plan(unsigned char* module, const Set& set, std::vector<Patch>& out, std::string& why)
+{
+    auto rel32 = [](long long from, long long to) { return le((unsigned long long) (unsigned) (int) (to - from), 4); };
+    for (DWORD call : { kRenameCall, kSmallCall })
+    {
+        Patch p;
+        p.at = module + call;
+        p.was = { 0xE8 };
+        for (unsigned char c : rel32(call + 5, kFp8Pass))
+            p.was.push_back(c);
+        p.now = std::vector<unsigned char>(5, 0x90);
+        out.push_back(p);
+    }
+    for (int k = 0; k < kModules; k++)
+    {
+        const long long next = (long long) (uintptr_t) module + kSites[k].lea + 7;
+        const long long to = (long long) (uintptr_t) set.addr[k];
+        const long long reach = to - next;
+        if (reach > 0x7fffffffll || reach < -0x80000000ll)
+        {
+            why = "the set's memory is out of reach of the model's code";
+            return false;
+        }
+        Patch p;
+        p.at = module + kSites[k].lea;
+        p.was = { 0x4C, 0x8D, 0x05 };
+        for (unsigned char c : rel32(kSites[k].lea + 7, kSites[k].target))
+            p.was.push_back(c);
+        p.now = { 0x4C, 0x8D, 0x05 };
+        for (unsigned char c : rel32(next, to))
+            p.now.push_back(c);
+        out.push_back(p);
+    }
+    for (int k = 0; k < kModules; k++)
+    {
+        Patch p;
+        p.at = module + kSizeTable + 8 * k;
+        p.was = le(kSites[k].size, 8);
+        p.now = le(set.size[k], 8);
+        out.push_back(p);
+    }
+    return true;
+}
+
+// Applies one set around a create and puts everything back in the destructor. Nothing here lets an exception out: the
+// create is NVIDIA's code and the caller is the game's thread. Whatever fails leaves the base running and says why.
+class Window
+{
+  public:
+    Window(HMODULE moduleHandle, ID3D12Device* device) noexcept
+    {
+        try
+        {
+            start((unsigned char*) moduleHandle, device);
+        }
+        catch (const std::bad_alloc&)
+        {
+            abandon("not enough memory for this set");
+        }
+        catch (...)
+        {
+            abandon("the set could not be loaded (unexpected error)");
+        }
+    }
+
+    ~Window() noexcept
+    {
+        if (!m_open && !m_blocked)
+            return;
+        bool left = false;
+        if (m_open)
+            left = restoreApplied();
+        std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+        nrweights::g_kernel = nullptr;
+        nrweights::g_createWindow = false;
+        if (left || !g_unrestored.empty())
+        {
+            g_state = -2;
+            logSafe("kernel set: COULD NOT PUT THE MODEL DLL BACK; no create runs until it is restored");
+        }
+        else if (m_wasApplied)
+            g_state = 1;
+    }
+
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+
+    // The model DLL still carries an earlier set's edits: this create must not run
+    bool blocked() const { return m_blocked; }
+
+  private:
+    static void logSafe(const std::string& line) noexcept
+    {
+        try
+        {
+            nrweights::log(line);
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void start(unsigned char* module, ID3D12Device* device)
+    {
+#ifdef KSET_FAULT_INJECTION
+        if (KsetFail("alloc"))
+            throw std::bad_alloc();
+#endif
+        retryRestore(); // every create, Base included
+        std::wstring dir;
+        {
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            g_reason.clear();
+            if (!g_unrestored.empty())
+            {
+                m_blocked = true;
+                g_state = -2;
+                g_reason = "the model DLL could not be put back after an earlier create";
+                nrweights::log("kernel set: the model DLL still carries an earlier set; this create is refused");
+                return;
+            }
+            dir = g_dir;
+            if (dir.empty())
+            {
+                g_state = 0;
+                return;
+            }
+            nrweights::g_createWindow = true;
+            m_open = true;
+        }
+        std::string why;
+        if (!apply(module, device, dir, why))
+        {
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            g_state = m_cached ? -3 : -1;
+            g_reason = why;
+            nrweights::log("kernel set " + nrweights::narrow(dir) + ": refused, running Base: " + why);
+        }
+    }
+
+    // A failure that came as an exception: undo what was written and run Base
+    void abandon(const char* why) noexcept
+    {
+        restoreApplied();
+        m_wasApplied = false;
+        try
+        {
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            nrweights::g_kernel = nullptr;
+            g_state = -1;
+            g_reason = why;
+            nrweights::log(std::string("kernel set: refused, running Base: ") + why);
+        }
+        catch (...)
+        {
+        }
+    }
+
+    // Puts every applied edit back, last first. What cannot be written is listed in g_unrestored (its room was reserved
+    // before the first write) and true is returned.
+    bool restoreApplied() noexcept
+    {
+        bool left = false;
+        for (size_t i = m_applied.size(); i-- > 0;)
+        {
+            bool ok = false;
+            for (int attempt = 0; attempt < 3 && !ok; attempt++)
+                ok = writeBytes(m_applied[i].at, m_applied[i].was, true) &&
+                     memcmp(m_applied[i].at, m_applied[i].was.data(), m_applied[i].was.size()) == 0;
+            if (!ok)
+            {
+                g_unrestored.push_back(m_applied[i]);
+                left = true;
+            }
+        }
+        m_applied.clear();
+        return left;
+    }
+
+    bool apply(unsigned char* module, ID3D12Device* device, const std::wstring& dir, std::string& why)
+    {
+        const std::wstring key = lowered(dir);
+        {
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            auto refused = g_refused.find(key);
+            if (refused != g_refused.end())
+            {
+                why = refused->second;
+                m_cached = true;
+                return false;
+            }
+        }
+        auto fail = [&](const std::string& reason)
+        {
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            g_refused[key] = reason;
+            why = reason;
+            return false;
+        };
+        if (!module)
+        {
+            why = "no model module";
+            return false;
+        }
+        if (!nrweights::ensureSizeofHook((HMODULE) module))
+        {
+            why = "the weights hook could not be put on the model DLL (SizeofResource)";
+            return false;
+        }
+        const auto* dos = (const IMAGE_DOS_HEADER*) module;
+        const auto* nt = (const IMAGE_NT_HEADERS*) (module + dos->e_lfanew);
+        if (nt->OptionalHeader.SizeOfImage != kBaseSizeOfImage || nt->FileHeader.TimeDateStamp != kBaseTimeStamp ||
+            nt->OptionalHeader.CheckSum != kBaseCheckSum)
+        {
+            why = "the loaded model DLL is not the known base";
+            return false;
+        }
+        const Set* set = load(module, dir, why);
+        if (!set)
+            return fail(why);
+        std::string smWhy;
+        const int sm = gpuSm(device, smWhy);
+        {
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            g_lastSm = sm;
+        }
+        if (sm == 0)
+        {
+            why = smWhy;
+            return false;
+        }
+        if (std::find(set->sms.begin(), set->sms.end(), sm) == set->sms.end())
+        {
+            std::string have;
+            for (int s : set->sms)
+                have += (have.empty() ? "sm_" : ", sm_") + std::to_string(s);
+            why = "set " + set->name + " has no code for this GPU (sm_" + std::to_string(sm) + "; it has " + have + ")";
+            return false;
+        }
+        {
+            // Register edits of a custom set: its own kernels when they are built, the set it is based on until then
+            std::string note;
+            const Set* parentSet = set;
+            {
+                std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+                g_regsWaiting = false;
+            }
+            set = resolveEdits(module, dir, set, sm, note);
+            void(__cdecl * hook)(const char*) = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+                g_regsNote = note;
+                g_regsInUse = set != parentSet;
+                hook = set != parentSet ? g_armHook : nullptr;
+            }
+            // The host's safe start: written BEFORE the create that runs edited kernels, so a crash inside it is marked
+            if (hook)
+            {
+                const size_t at = dir.find_last_of(L"\\/");
+                const std::wstring leaf = at == std::wstring::npos ? dir : dir.substr(at + 1);
+                hook(nrweights::narrow(leaf).c_str());
+            }
+        }
+        std::vector<Patch> patches;
+        if (!plan(module, *set, patches, why))
+            return false;
+        for (const Patch& p : patches) // nothing is written unless every byte is as expected
+            if (!readable(p.at, p.was.size()) || memcmp(p.at, p.was.data(), p.was.size()) != 0)
+            {
+                char at[32];
+                snprintf(at, sizeof(at), "0x%llx", (unsigned long long) (p.at - module));
+                why = std::string("unexpected bytes at RVA ") + at + ": the model DLL is not the known base";
+                return false;
+            }
+        // Room for everything that may have to be remembered, taken before the first write
+        m_applied.reserve(patches.size());
+        g_unrestored.reserve(g_unrestored.size() + patches.size());
+        for (const Patch& p : patches)
+        {
+            if (!writeBytes(p.at, p.now))
+            {
+                why = "could not make the model DLL's code writable";
+                restoreApplied();
+                return false;
+            }
+            m_applied.push_back(p);
+        }
+        {
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            nrweights::g_kernel = &set->kw;
+            const long long delta = (long long) (uintptr_t) set->region - (long long) (uintptr_t) module;
+            m_wasApplied = true;
+            nrweights::log("kernel set " + set->name + ": applied around this create (sm_" + std::to_string(sm) +
+                           ", set memory at module " + (delta < 0 ? "-" : "+") + "0x" +
+                           [&]
+                           {
+                               char hex[24];
+                               snprintf(hex, sizeof(hex), "%llx", (unsigned long long) (delta < 0 ? -delta : delta));
+                               return std::string(hex);
+                           }() +
+                           ")");
+        }
+        return true;
+    }
+
+    bool m_open = false;
+    bool m_blocked = false;
+    bool m_cached = false; // refused from the list of earlier refusals, not read again
+    bool m_wasApplied = false;
+    std::vector<Patch> m_applied;
+};
+
+} // namespace nrkset
 
 namespace {
 
@@ -1083,6 +2346,7 @@ __declspec(dllexport) void *dlssnr_d3d11_create(void *deviceContext, void *capab
     if (g_d3d11.create == nullptr || deviceContext == nullptr || capabilityParams == nullptr) {
         return nullptr;
     }
+    nrkset::refuseApi("D3D11");
 
     setUInt(capabilityParams, "DLSSNR.Enabled", 1);
     setUInt(capabilityParams, "DLSSNR.Width", width);
@@ -1196,6 +2460,7 @@ __declspec(dllexport) void *dlssnr_vk_create(void *cmdBuffer, void *capabilityPa
     if (g_vk.create == nullptr || cmdBuffer == nullptr || capabilityParams == nullptr) {
         return nullptr;
     }
+    nrkset::refuseApi("Vulkan");
 
     setUInt(capabilityParams, "DLSSNR.Enabled", 1);
     setUInt(capabilityParams, "DLSSNR.Width", width);
@@ -1348,7 +2613,16 @@ __declspec(dllexport) void *dlssnr_call_create(const wchar_t *snippetPath, const
     setAutomaticMask(capabilityParams, useAutoMask);
     setUInt(capabilityParams, "DLSSNR.UICorrection", (unsigned int) uiCorrection);
     void *handle = nullptr;
-    dlssnr_call_last_create = snippet->create(cmd, 18, capabilityParams, &handle);
+    {
+        // A kernel set, if one is chosen, is applied only around this call and put back after it
+        nrkset::Window kernelSet(snippet->module, device);
+        if (kernelSet.blocked())
+        {
+            recordModelError(snippet, "an earlier kernel set could not be taken off the model DLL; restart the game");
+            return nullptr;
+        }
+        dlssnr_call_last_create = snippet->create(cmd, 18, capabilityParams, &handle);
+    }
     if (dlssnr_call_last_create == 1 && handle) g_featureOwners[handle] = snippet;
     else recordModelError(snippet, "model feature creation failed");
     // Match the DX11/Vulkan paths: a partial handle on failure is not usable.
@@ -1498,6 +2772,8 @@ __declspec(dllexport) void dlssnr_weights_select2(const wchar_t* dirA, const wch
     std::lock_guard<std::mutex> lock(nrweights::g_mutex);
     const auto newA = nrweights::trimDir(dirA);
     const auto newB = nrweights::trimDir(dirB);
+    if (newA != nrweights::g_dirA || newB != nrweights::g_dirB)
+        nrweights::g_kernelServed[0] = nrweights::g_kernelServed[1] = 0;
     if (newA != nrweights::g_dirA)
         nrweights::g_outcome[0] = 0;
     if (newB != nrweights::g_dirB)
@@ -1516,6 +2792,134 @@ __declspec(dllexport) int dlssnr_weights_outcome(int modelB)
 
 // The first version of the selector (older OptiScaler builds): one folder for both models.
 __declspec(dllexport) void dlssnr_weights_select(const wchar_t* setDir) { dlssnr_weights_select2(setDir, setDir); }
+
+// Live kernel sets: the folder of the set the next creates run (made by the set packing tool), empty or
+// null = Base, the model DLL as it is. Returns 1 if a set is chosen, 0 for Base. Nothing is read here: the set is
+// loaded and checked at the first create after it is chosen, and chosen again to retry after a refusal.
+__declspec(dllexport) int dlssnr_kernels_select(const wchar_t* setDir)
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    const std::wstring dir = nrweights::trimDir(setDir);
+    // The same folder chosen again (the host does it before every create) changes nothing, a damaged set stays refused
+    // until the folder changes or the player asks again (dlssnr_kernels_retry)
+    if (nrkset::lowered(dir) != nrkset::lowered(nrkset::g_dir))
+    {
+        nrkset::g_dir = dir;
+        nrkset::g_refused.clear();
+        nrkset::g_apiLogged.clear();
+        nrkset::g_regsNote.clear();
+        nrkset::g_regsInUse = false;
+        nrkset::g_regsWaiting = false;
+        nrkregs::DropQueuedExcept({}); // compiles queued for the set that was left are not needed
+        nrweights::g_kernelServed[0] = nrweights::g_kernelServed[1] = 0;
+        nrweights::log(dir.empty() ? "kernel set: none (Base)" : "kernel set chosen: " + nrweights::narrow(dir));
+    }
+    nrweights::g_kernelChosen = !nrkset::g_dir.empty();
+    return nrkset::g_dir.empty() ? 0 : 1;
+}
+
+// The player asked to try a refused set again: it is read from disk at the next create
+__declspec(dllexport) void dlssnr_kernels_retry()
+{
+    std::wstring root;
+    {
+        std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+        nrkset::g_refused.clear();
+        root = nrkset::setRoot(nrkset::g_dir);
+        nrweights::log("kernel set: asked to try again");
+    }
+    // Compile failures kept on disk (and in memory) are tried again too
+    nrkregs::ForgetFailed();
+    nrkregs::DeleteFailureFiles(root);
+}
+
+// The CUDA architecture (10 * major + minor) of the GPU the last set was checked against, 0 = not checked yet
+__declspec(dllexport) int dlssnr_kernels_sm()
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    return nrkset::g_lastSm;
+}
+
+// Why the last create ran Base although a set was chosen (empty if it did not), copied into the host's buffer.
+// Returns the length written.
+__declspec(dllexport) int dlssnr_kernels_reason(char* buffer, int size)
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    if (!buffer || size <= 0)
+        return 0;
+    const size_t room = (size_t) size - 1;
+    const int n = (int) (nrkset::g_reason.size() < room ? nrkset::g_reason.size() : room);
+    memcpy(buffer, nrkset::g_reason.data(), (size_t) n);
+    buffer[n] = 0;
+    return n;
+}
+
+// What the last create did: 0 = Base (no set chosen), 1 = the set was applied, -1 = a set was chosen but refused
+// (Base ran; the reason is in the log), -2 = the model DLL could not be put back (no create runs until it is restored),
+// -3 = a set refused earlier is not read again until the folder changes or dlssnr_kernels_retry.
+__declspec(dllexport) int dlssnr_kernels_state()
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    return nrkset::g_state;
+}
+
+// Under the applied kernel set, what the last create read for a model (0 = Model A, 1 = Model B): 0 nothing read,
+// 1 the kernel set's own weights, 2 a chosen Model weights set's file for that kernel set, 3 the kernel set's own
+// weights because the chosen set has no usable file for it.
+__declspec(dllexport) int dlssnr_kernels_weights(int model)
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    return model == 0 || model == 1 ? nrweights::g_kernelServed[model] : 0;
+}
+
+// Register edits of a custom set. The text says what the compile worker is doing ("Building kernels:
+// 1 of 2") or why the old kernels were kept ("Kept the old value: Swin 64 did not compile at 64 registers"); the
+// return value is 0 nothing to say, 1 building, 3 kept the old value.
+__declspec(dllexport) int dlssnr_kernels_regs_status(char* buffer, int size)
+{
+    std::string text;
+    int code = nrkregs::StatusText(text);
+    if (code == 0)
+    {
+        std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+        if (!nrkset::g_regsNote.empty())
+        {
+            text = nrkset::g_regsNote;
+            code = 3;
+        }
+        else if (nrkset::g_regsInUse && nrkset::g_state == 1)
+            code = 2;
+    }
+    if (!buffer || size <= 0)
+        return code;
+    const size_t room = (size_t) size - 1;
+    const size_t n = text.size() < room ? text.size() : room;
+    memcpy(buffer, text.data(), n);
+    buffer[n] = 0;
+    return code;
+}
+
+// Changes whenever a batch of kernels has been compiled with at least one success: a host whose last create ran the
+// parent while waiting (dlssnr_kernels_regs_waiting) builds Neural Rendering again then
+__declspec(dllexport) unsigned dlssnr_kernels_epoch() { return nrkregs::g_epoch.load(std::memory_order_relaxed); }
+
+// 1 when the last create ran some of the parent's kernels because the custom set's own were still being built
+__declspec(dllexport) int dlssnr_kernels_regs_waiting()
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    return nrkset::g_regsWaiting.load() ? 1 : 0;
+}
+
+// The player flipped the switch: earlier compile failures are forgotten, a later create tries them again
+__declspec(dllexport) void dlssnr_kernels_regs_forget_failures() { nrkregs::ForgetFailed(); }
+
+// The host's safe start: called with the set's folder name just before a create that runs edited kernels
+__declspec(dllexport) void dlssnr_kernels_set_arm_hook(void(__cdecl* hook)(const char*))
+{
+    std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    nrkset::g_armHook = hook;
+    nrkregs::g_log = [](const std::string& line) { nrkset::noteRegs(line); };
+}
 
 // What the selector did since the last call (one line per weights read), copied into the host's buffer and
 // cleared. Returns the length written (the text is cut to fit and always terminated).

@@ -40,6 +40,7 @@ inline constexpr std::string_view kKeptKeys[] = {
     "Preset",
     "WeightsSetA",
     "WeightsSetB",
+    "KernelSet",
     "WorkingScale",
     "ModelResolutionAuto",
     "ReducedUpscaleMethod",
