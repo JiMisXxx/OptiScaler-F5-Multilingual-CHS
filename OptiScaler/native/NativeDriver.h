@@ -20,6 +20,9 @@
 
 #include <wrl/client.h>
 
+// shaders/fakehdr's pass is a global-scope class (like Shader_Dx12); the driver only holds it
+class FakeHdr_Dx12;
+
 namespace native
 {
 
@@ -61,14 +64,13 @@ class NativeDriver
     // `tag` starts every log line ("Native motion", "Native motion (D3D11)"); `readyNote` is added to the line that
     // says the producer is ready. `opticalForGame`: the adapter can run the flow for MotionSource=optical while the
     // game calls its own upscaler (Dx12FrameSource's AcquireStatus::ReadyForGameUpscaler; D3D12 only).
-    NativeDriver(const char* tag, const char* readyNote, bool opticalForGame = false)
-        : _tag(tag), _readyNote(readyNote), _opticalForGame(opticalForGame)
-    {
-    }
+    // Out of line, with the destructor: the members hold forward-declared types (FakeHdr_Dx12).
+    NativeDriver(const char* tag, const char* readyNote, bool opticalForGame = false);
 
     // Not copyable, and the virtual upscaler is never destroyed here (see _virtualUpscaler).
     NativeDriver(const NativeDriver&) = delete;
     NativeDriver& operator=(const NativeDriver&) = delete;
+    ~NativeDriver();
 
     // The first thing a present does: false while [DlssNr] NativeMotion is off and MotionSource=optical does not want
     // the flow (the virtual upscaler is released and the status goes back to Off).
@@ -145,6 +147,10 @@ class NativeDriver
     bool EnsureProducer(ID3D12Device* device);
     // The depth view's look settings ([DlssNr] NativeDepthLinearize, ...), on the producer's flow
     void ApplyDepthLook();
+    // The look on the finished native picture (Fake HDR), on the producer's list, after the picture is back in
+    // `pictureState` and before the consumer runs on it. Left in `pictureState`.
+    bool ApplyFakeHdr(ID3D12GraphicsCommandList* list, ID3D12Resource* picture, D3D12_RESOURCE_STATES pictureState,
+                      ColorSpace space);
     void ReleaseVirtualUpscaler();
     void PauseVirtualUpscaler();
     void LogDiagnostics();
@@ -163,6 +169,10 @@ class NativeDriver
     uint32_t _gameDepthNext = 0;
 
     std::unique_ptr<NativeProducer> _producer;
+
+    // The look's pass (shaders/fakehdr/FakeHdr_Dx12), made on first use on the producer's device, and let go when
+    // that device changes (EnsureProducer)
+    std::unique_ptr<FakeHdr_Dx12> _fakeHdr;
 
     // Made on first use and never destroyed at exit: its destructor would tear down an upscaler backend under the
     // loader lock. Deleted only when the producer's device changes.

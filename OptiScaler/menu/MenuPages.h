@@ -28,6 +28,7 @@ enum class Page : unsigned char
     NrInput,
     NrOutput,
     NrPasses,
+    NrKernels, // live kernel sets; after Passes, hidden when there are none
     NrDebug,
 };
 
@@ -56,6 +57,7 @@ inline constexpr PageInfo kPages[] = {
     { "nr.input", "NR Input" },
     { "nr.output", "NR Output" },
     { "nr.passes", "Passes & Colour" },
+    { "nr.kernels", "Kernels" },
     { "nr.debug", "Compare & Debug" },
 };
 

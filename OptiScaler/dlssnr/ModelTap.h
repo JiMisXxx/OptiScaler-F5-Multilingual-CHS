@@ -56,8 +56,12 @@ struct NvApi
     void* launch = nullptr;         // NvAPI_D3D12_LaunchCuKernelChain
 };
 
-// [DlssNr] ModelSkinMask, read once. Cheap: one atomic load.
+// [DlssNr] ModelSkinMask, read once. Cheap: one atomic load. Also false once the reader has given up.
 bool Enabled();
+
+// Only the value [DlssNr] ModelSkinMask had when it was latched at start (reading it latches it, as Enabled() does),
+// not the reader's later health: the menu compares its checkbox with this to say "restart".
+bool StartedOn();
 
 // NvAPI_QueryInterface asks for NvAPI_D3D12_CaptureUAVInfo (the model gets its big buffer's address range with it):
 // returns our wrapper, or `original` unchanged when the tap is off.

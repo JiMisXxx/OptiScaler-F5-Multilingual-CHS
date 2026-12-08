@@ -404,6 +404,8 @@ class Config
     // or Default (small model). The old single [DlssNr] WeightsSet is migrated when the file has neither new key.
     CustomOptional<std::string> DlssNrWeightsSetA { std::string() };
     CustomOptional<std::string> DlssNrWeightsSetB { std::string() };
+    // Live kernel set: a folder in OptiScaler\nr_kernels, empty or auto = Base (the model DLL's own).
+    CustomOptional<std::string> DlssNrKernelSet { std::string() };
     CustomOptional<float> DlssNrIntensity { 1.0f };
     // 0 default (standard), 1 natural, 2 cinematic -- the model's own processing profiles.
     CustomOptional<uint32_t> DlssNrStyle { 0 };
@@ -436,8 +438,8 @@ class Config
     CustomOptional<bool> DlssNrShowSkinMask { false };
     // Where the skin controls' mask comes from: 0 auto (the model's mask when the model tap has a fresh one, else the
     // colour test), 1 colour test, 2 the model's mask (colour test when there is none). Out of range reads as auto.
-    // The model's mask needs [DlssNr] ModelSkinMask=true (restart) and Direct3D 12. See
-    // shaders/dlssnr/DlssNr_SkinMask.h.
+    // The model's mask needs [DlssNr] ModelSkinMask=true (menu: "Read skin from the model"; restart) and Direct3D 12.
+    // See shaders/dlssnr/DlssNr_SkinMask.h.
     CustomOptional<uint32_t> DlssNrSkinMaskSource { 0 };
     // How steady the model's skin mask is held on a still picture: 0 = off (the raw scores, exactly as before), 1 = the
     // steadiest. A running average of each token's score before the ramp; a moving or changing token takes the raw
@@ -457,6 +459,10 @@ class Config
     // Largest difference between the skin value and the rest value of tone, and of structure, in the per-region look
     // (model units, 0..3, 3 = no limit in effect). Not a number reads as 1. See shaders/dlssnr/DlssNr_RegionLook.h.
     CustomOptional<float> DlssNrRegionLookMaxGap { 1.0f };
+    // Which model pass follows the regions (with several passes): 0 = every pass, 1..30 = that pass, a number above the
+    // requested pass count = the last one (the menu's "Last pass" is 30). Out of range reads as 30. Default 1: the
+    // first pass, as the single pass of before. See shaders/dlssnr/DlssNr_RegionLook.h.
+    CustomOptional<uint32_t> DlssNrRegionLookPass { 1 };
     // Depth fade: the final resolve keeps less of NR's result on faraway surfaces, very near ones and sky, from the
     // game's depth (off by default, and a no-op on a frame without depth). Distances are 0..1 on a log scale from the
     // near plane (see shaders/dlssnr/precompile/dlssnr_depthfade.hlsli); strengths are the share of NR's result kept,
@@ -620,7 +626,8 @@ class Config
 
     // Direct3D 12, and Direct3D 11 games whose Neural Rendering runs on the paired Direct3D 12 device (DLSS on 12, not
     // run there yet): read a skin score per token from inside NVIDIA's Neural Rendering model while it runs
-    // (dlssnr/ModelTap.h). Read once at start. Nothing uses the scores yet; off by default.
+    // (dlssnr/ModelTap.h). Read once at start; the menu's checkbox "Read skin from the model" sets it and a restart
+    // applies it. Off by default.
     CustomOptional<bool> DlssNrModelSkinMask { false };
     // The model tap's reader tries any model whose launches pass its structural checks (default), tagged "unverified
     // model" when it is not on the table of tested ones or has other weights; false reads only tested models with the
@@ -1119,6 +1126,12 @@ class Config
     CustomOptional<bool> ContrastEnabled { false };
     CustomOptional<float> Contrast { 0.0f };
 
+    // Fake HDR (SDR look pass)
+    CustomOptional<bool> FakeHdrEnabled { false };
+    CustomOptional<float> FakeHdrPower { 1.3f };
+    CustomOptional<float> FakeHdrRadius1 { 0.79f };
+    CustomOptional<float> FakeHdrRadius2 { 0.87f };
+
     // DA Sharpening
     CustomOptional<float, NoDefault> DADepthScale;
     CustomOptional<float, NoDefault> DADepthBias;
@@ -1128,6 +1141,8 @@ class Config
     CustomOptional<int> BabaModel { 0 };             // 0 Model A (standard), 1 Model B (edge-enhanced)
     CustomOptional<float> BabaEdgeResponse { 0.0f }; // -1 smooths edges, +1 enhances them, 0 uniform
     CustomOptional<int> BabaDebugView { 0 };         // 0 normal, 1 sharpening map, 2 residual map
+    CustomOptional<int> OptiSharpenModel { 2 };      // 0 Natural, 1 Crisp, 2 Natural fp16 packed, 3 Crisp fp16 packed
+    CustomOptional<int> OptiSharpenDebugView { 0 };  // 0 normal, 1 sharpening map, 2 change magnitude
 
     // MAS
     CustomOptional<bool> MotionSharpnessEnabled { false };
@@ -1174,9 +1189,11 @@ class Config
     CustomOptional<bool> FpsOverlayShowGpuHotspot { false };
     CustomOptional<bool> FpsOverlayShowGpuPower { false };
     CustomOptional<bool> FpsOverlayShowGpuUsage { false };
+    CustomOptional<bool> FpsOverlayShowGpuClock { false };
     CustomOptional<bool> FpsOverlayShowCpuTemp { false };
     CustomOptional<bool> FpsOverlayShowCpuHotspot { false };
     CustomOptional<bool> FpsOverlayShowCpuUsage { false };
+    CustomOptional<bool> FpsOverlayShowCpuClock { false };
     CustomOptional<float> FpsOverlayAlpha { 0.4f };
     CustomOptional<float, NoDefault> FpsScale; // No value means same as MenuScale
     CustomOptional<bool> UseHQFont { true };

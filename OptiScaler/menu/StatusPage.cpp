@@ -8,6 +8,7 @@
 #include <Config.h>
 #include <State.h>
 #include <dlssnr/DlssNrFeature_Dx12.h>
+#include <dlssnr/DlssNr_Weights.h>
 #include <framegen/FGOutput.h>
 #include <framegen/f5low/F5Low.h>
 #include <misc/GpuMemory.h>
@@ -370,13 +371,17 @@ void RenderFork(Config* config, float menuResScale)
             // which one was loaded last is not shown)
             if (summary.nrEnabled)
             {
+                const auto setA = config->DlssNrWeightsSetA.value_or_default();
+                const auto setB = config->DlssNrWeightsSetB.value_or_default();
+                const auto kindA = DlssNr::Weights::Outcome(true, setA);
+                const auto kindB = DlssNr::Weights::Outcome(false, setB);
                 Row("  Model",
-                    NrModelText(config->DlssNrPreset.value_or_default(), config->DlssNrWeightsSetA.value_or_default(),
-                                config->DlssNrWeightsSetB.value_or_default()));
-                const uint32_t nrPasses = config->DlssNrPasses.value_or_default();
-                Row("  Passes",
-                    StrFmt(OptiI18n::Text(nrPasses == 1 ? "%u pass, working scale %.2f" : "%u passes, working scale %.2f"),
-                           nrPasses, config->DlssNrWorkingScale.value_or_default()));
+                    NrModelText(config->DlssNrPreset.value_or_default(), setA, setB,
+                                DlssNr::WeightsOutcome::NotInUse(kindA) ? DlssNr::WeightsOutcome::ShortText(kindA) : "",
+                                DlssNr::WeightsOutcome::NotInUse(kindB) ? DlssNr::WeightsOutcome::ShortText(kindB)
+                                                                        : ""));
+                Row("  Passes", NrPassesText(config->DlssNrPasses.value_or_default(),
+                                             config->DlssNrWorkingScale.value_or_default()));
                 Row("  Pass at", NrPlacementText(config->DlssNrFinishedPicture.value_or_default(),
                                                  config->DlssNrRunBeforeSr.value_or_default(),
                                                  config->DlssNrDeferredDlss.value_or_default()));

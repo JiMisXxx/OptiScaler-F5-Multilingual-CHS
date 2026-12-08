@@ -20,6 +20,9 @@ class RCAS_Dx12 : public Shader_Dx12, public RCAS_Common
     ID3D12PipelineState* _pipelineStateDASDA = nullptr;
     ID3D12PipelineState* _pipelineStateBaba = nullptr;
     bool _babaFallbackLogged = false;
+    ID3D12PipelineState* _pipelineStateOpti[4] = {};
+    bool _optiPipelineAttempted[4] = {};
+    bool _optiFallbackLogged = false;
 
     uint32_t InNumThreadsX = 16;
     uint32_t InNumThreadsY = 16;
@@ -30,8 +33,12 @@ class RCAS_Dx12 : public Shader_Dx12, public RCAS_Common
                                ID3D12Resource* InResource, ID3D12Resource* InMotionVectors, ID3D12Resource* InDepth,
                                RcasConstants InConstants, ID3D12Resource* OutResource,
                                FrameDescriptorHeap& currentHeap);
+    ID3D12PipelineState* EnsureOptiPipeline(int InVariant);
     bool DispatchBaba(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InResource, ID3D12Resource* InMotionVectors,
                       RcasConstants InConstants, ID3D12Resource* OutResource, FrameDescriptorHeap& currentHeap);
+    bool DispatchOpti(ID3D12PipelineState* InPipelineState, ID3D12GraphicsCommandList* InCmdList,
+                      ID3D12Resource* InResource, ID3D12Resource* InMotionVectors, RcasConstants InConstants,
+                      ID3D12Resource* OutResource, FrameDescriptorHeap& currentHeap);
 
   public:
     bool CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource, D3D12_RESOURCE_STATES InState);

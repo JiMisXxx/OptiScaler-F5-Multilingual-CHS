@@ -1282,6 +1282,12 @@ bool Enabled()
     return s == 2 && !g_dead.load(std::memory_order_relaxed);
 }
 
+bool StartedOn()
+{
+    Enabled(); // latches the setting at its current value if nothing did yet
+    return g_state.load(std::memory_order_relaxed) == 2;
+}
+
 void* WrapCaptureUav(void* original)
 {
     if (!original || !Enabled())

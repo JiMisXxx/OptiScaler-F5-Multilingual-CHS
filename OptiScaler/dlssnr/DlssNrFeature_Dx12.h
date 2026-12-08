@@ -92,6 +92,12 @@ void GameFeatureStatus(unsigned& standingAside, unsigned& ownModels);
 // The settings panel, drawn inside OptiScaler's menu.
 void RenderMenu(::Config* config, float menuResScale, MenuPages::Page page);
 
+// Whether the Kernels page shows in the navigation: the forwarder has the kernel set exports and there is a set (or
+// one is chosen). Reads the folder at most every two seconds.
+bool KernelsPageVisible(::Config* config);
+// The Model weights card is on the Kernels page (true) or on the Passes page (false)
+bool WeightsCardOnKernelsPage(::Config* config);
+
 // The F5LUT page's card (the LUT stack graded after NR, or on the upscaler's output with NR off).
 void RenderF5LutCard(::Config* config, float menuResScale);
 
@@ -147,6 +153,9 @@ void UpdateMultiViewHint(::Config* config);
 
 // Clears the session failure latch, so a failure caused by transient thrash does not cost a restart.
 void RetryAfterFailure();
+
+// The player flipped the Neural Rendering switch: the kernel set is latched at the next look (DlssNr_KernelSet.h).
+void NoteNrSwitch();
 
 std::string FinishedPictureStatus();
 bool WaitForFinishedPicture();

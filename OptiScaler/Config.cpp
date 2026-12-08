@@ -701,9 +701,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             FpsOverlayShowGpuHotspot.set_from_config(readBool("Menu", "FpsOverlayShowGpuHotspot"));
             FpsOverlayShowGpuPower.set_from_config(readBool("Menu", "FpsOverlayShowGpuPower"));
             FpsOverlayShowGpuUsage.set_from_config(readBool("Menu", "FpsOverlayShowGpuUsage"));
+            FpsOverlayShowGpuClock.set_from_config(readBool("Menu", "FpsOverlayShowGpuClock"));
             FpsOverlayShowCpuTemp.set_from_config(readBool("Menu", "FpsOverlayShowCpuTemp"));
             FpsOverlayShowCpuHotspot.set_from_config(readBool("Menu", "FpsOverlayShowCpuHotspot"));
             FpsOverlayShowCpuUsage.set_from_config(readBool("Menu", "FpsOverlayShowCpuUsage"));
+            FpsOverlayShowCpuClock.set_from_config(readBool("Menu", "FpsOverlayShowCpuClock"));
 
             if (auto setting = readFloat("Menu", "FpsOverlayAlpha"); setting.has_value())
                 FpsOverlayAlpha.set_from_config(std::clamp(setting.value(), 0.0f, 1.0f));
@@ -768,7 +770,27 @@ bool Config::Reload(std::filesystem::path iniPath)
             if (auto setting = readInt("CAS", "BabaDebugView"); setting.has_value())
                 BabaDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
 
+            if (auto setting = readInt("CAS", "OptiSharpenModel"); setting.has_value())
+                OptiSharpenModel.set_from_config(std::clamp(setting.value(), 0, 3));
+
+            if (auto setting = readInt("CAS", "OptiSharpenDebugView"); setting.has_value())
+                OptiSharpenDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
+
             MotionSharpnessDebug.set_from_config(readBool("CAS", "SharpenerDebug"));
+        }
+
+        // Fake HDR
+        {
+            FakeHdrEnabled.set_from_config(readBool("FakeHDR", "Enabled"));
+
+            if (auto setting = readFloat("FakeHDR", "Power"); setting.has_value())
+                FakeHdrPower.set_from_config(std::clamp(setting.value(), 0.0f, 8.0f));
+
+            if (auto setting = readFloat("FakeHDR", "Radius1"); setting.has_value())
+                FakeHdrRadius1.set_from_config(std::clamp(setting.value(), 0.0f, 8.0f));
+
+            if (auto setting = readFloat("FakeHDR", "Radius2"); setting.has_value())
+                FakeHdrRadius2.set_from_config(std::clamp(setting.value(), 0.0f, 8.0f));
         }
 
         // Magnifier
@@ -1474,6 +1496,7 @@ void Config::ReadDlssNr()
     ReadDlssNrWeightsSets();
     DlssNrWeightsSetA.set_from_config(readString("DlssNr", "WeightsSetA"));
     DlssNrWeightsSetB.set_from_config(readString("DlssNr", "WeightsSetB"));
+    DlssNrKernelSet.set_from_config(readString("DlssNr", "KernelSet"));
     DlssNrIntensity.set_from_config(readFloat("DlssNr", "Intensity"));
     DlssNrStyle.set_from_config(readUInt("DlssNr", "Style"));
     DlssNrPass2Preset.set_from_config(readUInt("DlssNr", "Pass2Preset"));
@@ -1504,6 +1527,7 @@ void Config::ReadDlssNr()
     DlssNrRegionToneRest.set_from_config(readFloat("DlssNr", "RegionToneRest"));
     DlssNrRegionStructureRest.set_from_config(readFloat("DlssNr", "RegionStructureRest"));
     DlssNrRegionLookMaxGap.set_from_config(readFloat("DlssNr", "RegionLookMaxGap"));
+    DlssNrRegionLookPass.set_from_config(readUInt("DlssNr", "RegionLookPass"));
     DlssNrDepthFade.set_from_config(readBool("DlssNr", "DepthFade"));
     DlssNrDepthFadeFarStart.set_from_config(readFloat("DlssNr", "DepthFadeFarStart"));
     DlssNrDepthFadeFarEnd.set_from_config(readFloat("DlssNr", "DepthFadeFarEnd"));
@@ -1805,6 +1829,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "Preset", GetIntValue(c.DlssNrPreset.value_for_config()).c_str());
     out.SetValue("DlssNr", "WeightsSetA", c.DlssNrWeightsSetA.value_for_config_or("").c_str());
     out.SetValue("DlssNr", "WeightsSetB", c.DlssNrWeightsSetB.value_for_config_or("").c_str());
+    out.SetValue("DlssNr", "KernelSet", c.DlssNrKernelSet.value_for_config_or("").c_str());
     out.SetValue("DlssNr", "Intensity", GetFloatValue(c.DlssNrIntensity.value_for_config()).c_str());
     out.SetValue("DlssNr", "Style", GetIntValue(c.DlssNrStyle.value_for_config()).c_str());
     out.SetValue("DlssNr", "Pass2Preset",
@@ -1844,6 +1869,7 @@ static void WriteDlssNr(Config& c, CSimpleIniA& out)
     out.SetValue("DlssNr", "RegionStructureRest",
                  GetFloatValue(c.DlssNrRegionStructureRest.value_for_config()).c_str());
     out.SetValue("DlssNr", "RegionLookMaxGap", GetFloatValue(c.DlssNrRegionLookMaxGap.value_for_config()).c_str());
+    out.SetValue("DlssNr", "RegionLookPass", GetIntValue(c.DlssNrRegionLookPass.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFade", GetBoolValue(c.DlssNrDepthFade.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarStart", GetFloatValue(c.DlssNrDepthFadeFarStart.value_for_config()).c_str());
     out.SetValue("DlssNr", "DepthFadeFarEnd", GetFloatValue(c.DlssNrDepthFadeFarEnd.value_for_config()).c_str());
@@ -2117,6 +2143,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("Preset", DlssNrPreset),
         NR_PROFILE_FIELD("WeightsSetA", DlssNrWeightsSetA),
         NR_PROFILE_FIELD("WeightsSetB", DlssNrWeightsSetB),
+        NR_PROFILE_FIELD("KernelSet", DlssNrKernelSet),
         NR_PROFILE_FIELD("WorkingScale", DlssNrWorkingScale),
         NR_PROFILE_FIELD("ModelResolutionAuto", DlssNrModelResolutionAuto),
         NR_PROFILE_FIELD("ReducedUpscaleMethod", DlssNrReducedUpscaleMethod),
@@ -2180,6 +2207,7 @@ size_t Config::ApplyDlssNrSection(const DlssNrProfiles::Section& section)
         NR_PROFILE_FIELD("RegionToneRest", DlssNrRegionToneRest),
         NR_PROFILE_FIELD("RegionStructureRest", DlssNrRegionStructureRest),
         NR_PROFILE_FIELD("RegionLookMaxGap", DlssNrRegionLookMaxGap),
+        NR_PROFILE_FIELD("RegionLookPass", DlssNrRegionLookPass),
         NR_PROFILE_FIELD("SkinToneEnabled", DlssNrSkinToneEnabled),
         NR_PROFILE_FIELD("SkinDetail", DlssNrSkinDetail),
         NR_PROFILE_FIELD("SkinColour", DlssNrSkinColour),
@@ -2827,9 +2855,20 @@ bool Config::SaveIni()
         ini.SetValue("CAS", "BabaModel", GetIntValue(Instance()->BabaModel.value_for_config()).c_str());
         ini.SetValue("CAS", "BabaEdgeResponse", GetFloatValue(Instance()->BabaEdgeResponse.value_for_config()).c_str());
         ini.SetValue("CAS", "BabaDebugView", GetIntValue(Instance()->BabaDebugView.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenModel", GetIntValue(Instance()->OptiSharpenModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenDebugView",
+                     GetIntValue(Instance()->OptiSharpenDebugView.value_for_config()).c_str());
 
         ini.SetValue("CAS", "SharpenerDebug",
                      GetBoolValue(Instance()->MotionSharpnessDebug.value_for_config()).c_str());
+    }
+
+    // Fake HDR
+    {
+        ini.SetValue("FakeHDR", "Enabled", GetBoolValue(Instance()->FakeHdrEnabled.value_for_config()).c_str());
+        ini.SetValue("FakeHDR", "Power", GetFloatValue(Instance()->FakeHdrPower.value_for_config()).c_str());
+        ini.SetValue("FakeHDR", "Radius1", GetFloatValue(Instance()->FakeHdrRadius1.value_for_config()).c_str());
+        ini.SetValue("FakeHDR", "Radius2", GetFloatValue(Instance()->FakeHdrRadius2.value_for_config()).c_str());
     }
 
     // Magnifier
@@ -2898,12 +2937,16 @@ bool Config::SaveIni()
                      GetBoolValue(Instance()->FpsOverlayShowGpuPower.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowGpuUsage",
                      GetBoolValue(Instance()->FpsOverlayShowGpuUsage.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowGpuClock",
+                     GetBoolValue(Instance()->FpsOverlayShowGpuClock.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowCpuTemp",
                      GetBoolValue(Instance()->FpsOverlayShowCpuTemp.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowCpuHotspot",
                      GetBoolValue(Instance()->FpsOverlayShowCpuHotspot.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayShowCpuUsage",
                      GetBoolValue(Instance()->FpsOverlayShowCpuUsage.value_for_config()).c_str());
+        ini.SetValue("Menu", "FpsOverlayShowCpuClock",
+                     GetBoolValue(Instance()->FpsOverlayShowCpuClock.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsOverlayAlpha", GetFloatValue(Instance()->FpsOverlayAlpha.value_for_config()).c_str());
         ini.SetValue("Menu", "FpsScale", GetFloatValue(Instance()->FpsScale.value_for_config()).c_str());
         ini.SetValue("Menu", "FontSize", GetFloatValue(Instance()->FontSize.value_for_config()).c_str());

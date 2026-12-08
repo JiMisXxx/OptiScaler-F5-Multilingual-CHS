@@ -28,6 +28,7 @@
 #include <shaders/dlssnr/DlssNr_ExposureCalibrate_Run.h>
 #include <dlssnr/DlssNrNative.h>
 #include <dlssnr/DlssNrVitReuse.h>
+#include <dlssnr/DlssNr_KernelSet.h>
 #include <dlssnr/DlssNr_ExposureScan_Vk.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
 #include <dlssnr/DlssNr_VkExtensions.h>
@@ -1687,6 +1688,8 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
             continue;
         const auto tuning = Profiles::PassTuning(cfg, pass);
         DlssNr::Weights::Select(g_vk.weightsSelect, g_vk.builtWeightsSetA, g_vk.builtWeightsSetB, " Vulkan");
+        DlssNr::KernelSet::NoteUnsupportedApi(
+            "Vulkan", DlssNr::KernelSetRules::Effective(cfg.DlssNrKernelSet.value_or_default()));
         feature = g_vk.create((void*) cmdBuffer, g_vk.capabilityParams, modelWidth, modelHeight,
                              (int) Profiles::PassPreset(cfg, pass), tuning.intensity,
                              (int) Profiles::PassStyle(cfg, pass), tuning.structure, tuning.tone,

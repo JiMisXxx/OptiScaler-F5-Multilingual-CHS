@@ -1986,6 +1986,7 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
         {
             inputDlssNr = false;
             config->DlssNrEnabled = !config->DlssNrEnabled.value_or_default();
+            DlssNr::NoteNrSwitch(); // the kernel set is latched at the switch
             LOG_DEBUG("Neural Rendering toggle key pressed, setting DlssNrEnabled to {}",
                       config->DlssNrEnabled.value_or_default());
 
@@ -2733,12 +2734,15 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             const bool showGpuHotspot = config->FpsOverlayShowGpuHotspot.value_or_default();
             const bool showGpuPower = config->FpsOverlayShowGpuPower.value_or_default();
             const bool showGpuUsage = config->FpsOverlayShowGpuUsage.value_or_default();
+            const bool showGpuClock = config->FpsOverlayShowGpuClock.value_or_default();
             const bool showCpuTemp = config->FpsOverlayShowCpuTemp.value_or_default();
             const bool showCpuHotspot = config->FpsOverlayShowCpuHotspot.value_or_default();
             const bool showCpuUsage = config->FpsOverlayShowCpuUsage.value_or_default();
-            const bool needGpu =
-                overlayType >= FpsOverlay_Simple && (showGpuTemp || showGpuHotspot || showGpuPower || showGpuUsage);
-            const bool needCpu = overlayType >= FpsOverlay_Simple && (showCpuTemp || showCpuHotspot || showCpuUsage);
+            const bool showCpuClock = config->FpsOverlayShowCpuClock.value_or_default();
+            const bool needGpu = overlayType >= FpsOverlay_Simple &&
+                                 (showGpuTemp || showGpuHotspot || showGpuPower || showGpuUsage || showGpuClock);
+            const bool needCpu =
+                overlayType >= FpsOverlay_Simple && (showCpuTemp || showCpuHotspot || showCpuUsage || showCpuClock);
 
             static OverlayTelemetry::GpuMetrics gpuMetrics {};
             static OverlayTelemetry::CpuMetrics cpuMetrics {};
@@ -2755,9 +2759,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     previousTelemetryPoll = now;
 
                     if (needGpu)
-                        gpuMetrics = OverlayTelemetry::QueryGpu(state);
+                        gpuMetrics = OverlayTelemetry::QueryGpu(state, showGpuClock);
                     if (needCpu)
-                        cpuMetrics = OverlayTelemetry::QueryCpu(state);
+                        cpuMetrics = OverlayTelemetry::QueryCpu(state, showCpuClock);
                 }
             }
 
@@ -2781,6 +2785,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 const bool hasGpuTemp = showGpuTemp && gpuMetrics.tempC.has_value();
                 const bool hasGpuPower = showGpuPower && gpuMetrics.powerW.has_value();
                 const bool hasGpuUsage = showGpuUsage && gpuMetrics.usagePercent.has_value();
+                const bool hasGpuClock = showGpuClock && gpuMetrics.clockMhz.has_value();
 
                 std::string gpuValues;
                 int gpuValueCount = 0;
@@ -2790,12 +2795,20 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     appendValue(gpuValues, gpuValueCount, StrFmt("%.0f W", gpuMetrics.powerW.value()));
                 if (hasGpuUsage)
                     appendValue(gpuValues, gpuValueCount, StrFmt("%.0f%%", gpuMetrics.usagePercent.value()));
+                if (hasGpuClock)
+                    appendValue(gpuValues, gpuValueCount, StrFmt("%.0f MHz", gpuMetrics.clockMhz.value()));
 
                 if (gpuValueCount > 0)
                 {
                     std::string gpuText;
                     if (gpuValueCount == 1 && !hasGpuTemp)
-                        gpuText = StrFmt(hasGpuPower ? "GPU Power: %s" : "GPU Usage: %s", gpuValues.c_str());
+                    {
+                        // Say which reading the lone value is: clock, power or usage
+                        const char* label = hasGpuClock   ? "GPU Clock: %s"
+                                            : hasGpuPower ? "GPU Power: %s"
+                                                          : "GPU Usage: %s";
+                        gpuText = StrFmt(label, gpuValues.c_str());
+                    }
                     else
                         gpuText = "GPU: " + gpuValues;
 
@@ -2813,6 +2826,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             {
                 const bool hasCpuTemp = showCpuTemp && cpuMetrics.tempC.has_value();
                 const bool hasCpuUsage = showCpuUsage && cpuMetrics.usagePercent.has_value();
+                const bool hasCpuClock = showCpuClock && cpuMetrics.clockMhz.has_value();
 
                 std::string cpuValues;
                 int cpuValueCount = 0;
@@ -2820,12 +2834,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     appendValue(cpuValues, cpuValueCount, StrFmt("%.0f C", cpuMetrics.tempC.value()));
                 if (hasCpuUsage)
                     appendValue(cpuValues, cpuValueCount, StrFmt("%.0f%%", cpuMetrics.usagePercent.value()));
+                if (hasCpuClock)
+                    appendValue(cpuValues, cpuValueCount, StrFmt("%.0f MHz", cpuMetrics.clockMhz.value()));
 
                 if (cpuValueCount > 0)
                 {
                     std::string cpuText;
                     if (cpuValueCount == 1 && !hasCpuTemp)
-                        cpuText = StrFmt("CPU Usage: %s", cpuValues.c_str());
+                        cpuText = StrFmt(hasCpuClock ? "CPU Clock: %s" : "CPU Usage: %s", cpuValues.c_str());
                     else
                         cpuText = "CPU: " + cpuValues;
 
@@ -7700,6 +7716,70 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
     bool rcasEnabled = false;
 
+    // Fake HDR is a look on the finished picture, so it needs one being rendered: an upscaler's
+    // pipeline or the native F5Low producer presenting it. Native motion alone (guides only, no
+    // native input and no native upscaler) produces no picture of ours, so the section stays
+    // hidden rather than showing controls that do nothing.
+    const bool fakeHdrActive =
+        (currentFeature != nullptr && !currentFeature->IsFrozen()) ||
+        (config->DlssNrNativeMotion.value_or_default() &&
+         (config->DlssNrNativeInput.value_or_default() || config->DlssNrNativeUpscaler.value_or_default()));
+
+    if (fakeHdrActive)
+    {
+        // FAKE HDR ─────────────────
+        ImGui::SeparatorText("Fake HDR");
+
+        if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Enabled##fakehdr", &fakeHdr))
+            config->FakeHdrEnabled = fakeHdr;
+
+        ShowHelpMarker("A look for SDR screens: a soft contrast curve plus a small local bloom,\n"
+                       "from the classic FakeHDR ReShade shader.\n\n"
+                       "With a w/ Dx12 upscaler in a D3D11 or Vulkan game it runs last,\n"
+                       "after F5LUT and Neural Rendering. Elsewhere: after sharpening, before F5LUT.\n"
+                       "Also works when the game renders in linear HDR: the look is applied\n"
+                       "in display space and highlights above white are preserved.\n\n"
+                       "On the native path an HDR10 (PQ) picture is skipped: the look expects\n"
+                       "linear or display values, not PQ.\n\n"
+                       "On Vulkan, skipped when the output needs a storage-write feature\n"
+                       "the game did not enable.");
+
+        ImGui::BeginDisabled(!config->FakeHdrEnabled.value_or_default());
+
+        float fakeHdrPower = config->FakeHdrPower.value_or_default();
+        if (ImGui::SliderFloat("Power", &fakeHdrPower, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrPower = std::clamp(fakeHdrPower, 0.0f, 8.0f);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrpower"))
+            config->FakeHdrPower.reset();
+
+        ShowHelpMarker("Strength of the contrast curve. 1.3 is the shader's default;\n"
+                       "higher values make the look much more obvious.");
+
+        float fakeHdrRadius1 = config->FakeHdrRadius1.value_or_default();
+        if (ImGui::SliderFloat("Radius 1", &fakeHdrRadius1, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrRadius1 = std::clamp(fakeHdrRadius1, 0.0f, 8.0f);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrradius1"))
+            config->FakeHdrRadius1.reset();
+
+        float fakeHdrRadius2 = config->FakeHdrRadius2.value_or_default();
+        if (ImGui::SliderFloat("Radius 2", &fakeHdrRadius2, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrRadius2 = std::clamp(fakeHdrRadius2, 0.0f, 8.0f);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrradius2"))
+            config->FakeHdrRadius2.reset();
+
+        ShowHelpMarker("Radii of the two bloom rings, in pixels. Defaults are 0.79 and 0.87.\n"
+                       "The look uses the difference between the rings, so separate them\n"
+                       "to make the bloom more visible.");
+
+        ImGui::EndDisabled();
+    }
+
     if (currentFeature != nullptr && !currentFeature->IsFrozen())
     {
         // SHARPNESS -----------------------------
@@ -7809,6 +7889,16 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                            "jagged edges and bright specks alone\n\n"
                            "Sharpness 0.5 is the ReShade shader's default");
 
+            ImGui::SameLine(0.0f, 6.0f);
+
+            if (ImGui::RadioButton("OptiSharpen", &sharpnessShader, (int32_t) SharpenShader::OptiSharpen))
+            {
+                Config::Instance()->SharpnessShader = SharpenShader::OptiSharpen;
+            }
+
+            ShowHelpMarker("A small neural network trained for OptiScaler\n"
+                           "Sharpens brightness only and works the same in SDR and HDR");
+
             ImGui::Spacing();
 
             // Only means something while Neural Rendering runs after the upscaler, on D3D12
@@ -7847,7 +7937,59 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
             const auto activeShader = Config::Instance()->SharpnessShader.value_or_default();
 
-            if (activeShader == SharpenShader::BabaNeural)
+            if (activeShader == SharpenShader::OptiSharpen)
+            {
+                if (config->OptiSharpenDebugView.value_or_default() != 0)
+                    ImGui::TextColored(StatusWarn(), "OptiSharpen debug view is on");
+
+                if (auto ch = ScopedCollapsingHeader("OptiSharpen Parameters"); ch.IsHeaderOpen())
+                {
+                    ScopedIndent indent {};
+                    ImGui::Spacing();
+
+                    const char* optiModels[] = { "Natural (fp32)", "Crisp (fp32)", "Natural (fp16 packed)",
+                                                 "Crisp (fp16 packed)" };
+                    int optiModel = std::clamp(config->OptiSharpenModel.value_or_default(), 0, 3);
+
+                    if (ImGui::Combo("Model", &optiModel, optiModels, IM_ARRAYSIZE(optiModels)))
+                        config->OptiSharpenModel = optiModel;
+
+                    ShowHelpMarker("Natural: balanced detail\n"
+                                   "Crisp: stronger fine detail\n\n"
+                                   "fp16 packed: the same preset in half precision, faster on DX12 and Vulkan\n"
+                                   "DX11 always runs fp32");
+
+                    const char* optiViews[] = { "Normal", "Sharpening map", "Change magnitude" };
+                    int optiView = std::clamp(config->OptiSharpenDebugView.value_or_default(), 0, 2);
+
+                    if (ImGui::Combo("Debug View", &optiView, optiViews, IM_ARRAYSIZE(optiViews)))
+                        config->OptiSharpenDebugView = optiView;
+
+                    ShowHelpMarker("Normal: the sharpened picture\n"
+                                   "Sharpening map: relative luma change around 0.5 grey\n"
+                                   "Change magnitude: |relative luma change| x 4");
+
+                    constexpr bool optiClampDefault = false;
+                    if (bool clamp = config->DAClampOutput.value_or(optiClampDefault);
+                        ImGui::Checkbox("Clamp Output", &clamp))
+                    {
+                        if (clamp == optiClampDefault)
+                            config->DAClampOutput.reset();
+                        else
+                            config->DAClampOutput = clamp;
+                    }
+
+                    ShowHelpMarker("On: clamps the final image to the [0, 1] range\n"
+                                   "Off (default): preserves HDR / wide-gamut values");
+
+                    if (ImGui::Button("Reset OptiSharpen Values"))
+                    {
+                        config->OptiSharpenModel.reset();
+                        config->OptiSharpenDebugView.reset();
+                    }
+                }
+            }
+            else if (activeShader == SharpenShader::BabaNeural)
             {
                 if (config->BabaDebugView.value_or_default() != 0)
                     ImGui::TextColored(StatusWarn(), "Neural (BaBa) debug view is on");
@@ -8022,7 +8164,8 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 ImGui::BeginDisabled(!config->MotionSharpnessEnabled.value_or_default());
 
                 if (Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::RCAS ||
-                    Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::BabaNeural)
+                    Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::BabaNeural ||
+                    Config::Instance()->SharpnessShader.value_or_default() == SharpenShader::OptiSharpen)
                 {
                     if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
                         ImGui::Checkbox("MAS Debug", &overrideMSDebug))
@@ -9163,9 +9306,10 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         ImGui::Spacing();
         ImGui::TextUnformatted("Hardware (Simple and above)");
         MenuCommon::ShowHelpMarker(
-            "GPU: the driver (temp, hotspot, power), Windows' engine counters (usage). CPU temperature: HWiNFO, MSI "
-            "Afterburner, "
-            "Core Temp or an AMD APU's driver. CPU usage: Windows' CPU times.");
+            "GPU: the driver (temp, hotspot, power, clock), Windows' engine counters (usage). CPU temperature: HWiNFO, "
+            "MSI Afterburner, "
+            "Core Temp or an AMD APU's driver. CPU usage: Windows' CPU times. CPU clock: Windows' PDH frequency "
+            "counters, /proc/cpuinfo under Proton.");
 
         // What the last CPU poll found; opening the menu polls nothing. Until a CPU row has been on once, the CPU
         // options stay open: whether a sensor app is running is not known yet.
@@ -9195,6 +9339,12 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         if (ImGui::Checkbox("GPU Usage", &gpuUsage))
             config->FpsOverlayShowGpuUsage = gpuUsage;
         ShowTooltip("Busiest GPU engine utilization; appended to GPU temp/power when enabled");
+
+        bool gpuClock = config->FpsOverlayShowGpuClock.value_or_default();
+        if (ImGui::Checkbox("GPU Clock", &gpuClock))
+            config->FpsOverlayShowGpuClock = gpuClock;
+        ShowTooltip("The graphics core's current clock, as the driver reports it (NVML / NVAPI, ADL or amdgpu hwmon "
+                    "under Proton); appended to the GPU row when enabled");
 
         ImGui::NextColumn();
 
@@ -9230,6 +9380,13 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
         if (ImGui::Checkbox("CPU Usage", &cpuUsage))
             config->FpsOverlayShowCpuUsage = cpuUsage;
         ShowTooltip("Total CPU utilization; appended to CPU temp when enabled");
+
+        bool cpuClock = config->FpsOverlayShowCpuClock.value_or_default();
+        if (ImGui::Checkbox("CPU Clock", &cpuClock))
+            config->FpsOverlayShowCpuClock = cpuClock;
+        ShowTooltip("The whole CPU's effective clock, boost included: Windows' PDH counters (every Intel and AMD CPU), "
+                    "else HWiNFO, MSI Afterburner, Core Temp or an AMD APU's driver; /proc/cpuinfo under Proton. "
+                    "Appended to the CPU row when enabled");
 
         ImGui::Columns(1);
 
@@ -9872,7 +10029,12 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
         if (nrNodeOpen)
         {
             for (int p = static_cast<int>(Page::NrF5Low); p < static_cast<int>(MenuPages::kPageCount); p++)
+            {
+                if (static_cast<Page>(p) == Page::NrKernels && !DlssNr::KernelsPageVisible(ctx.config))
+                    continue;
+
                 navItem(static_cast<Page>(p));
+            }
 
             ImGui::TreePop();
         }
@@ -9982,6 +10144,7 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
         case Page::NrOutput:
         case Page::NrPasses:
         case Page::NrDebug:
+        case Page::NrKernels:
             DlssNr::RenderMenu(ctx.config, ctx.menuResScale, page);
             break;
         default:
