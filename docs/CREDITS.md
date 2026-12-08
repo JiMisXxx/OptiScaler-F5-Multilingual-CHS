@@ -168,7 +168,7 @@ This project uses [FreeType](https://gitlab.freedesktop.org/freetype/freetype), 
 
 ## NVFP4, INT8 and FP8 engine sets
 
-The three engine sets of the Kernels page run Neural Rendering's Model A on the host from [wilsjo2's OptiScaler NR v0.10.3.2](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass) (GPL-3.0, tag `v0.10.3.2`). Its source is in `OptiScaler/dlssnr/engine_nvfp4/wilsjo/`, copied unchanged (`SOURCE.txt` there names the commit and every file's blob id); our plugin around it is `shim.cpp`. The kernels and weights are wilsjo2's work too and are not part of this project: a set uses the `nvfp4` folder of his release, which the player puts into the OptiScaler folder, and the set's file list checks it by size and CRC32.
+The three engine sets of the Kernels page run Neural Rendering's Model A on the host source of [wilsjo2's OptiScaler NR v0.10.3.2](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass), which is his work under GPL-3.0 (tag `v0.10.3.2`). That source is in `OptiScaler/dlssnr/engine_nvfp4/wilsjo/`, copied unchanged (`SOURCE.txt` there names the commit and every file's blob id); our plugin around it is `shim.cpp`. The kernels and weights come with his release and are not part of this project or its downloads: a set uses the `nvfp4` folder of his release, which the player puts into the OptiScaler folder, and the set's file list only checks it by size and CRC32. This project makes no claim about their licence.
 
 ## Upstream sponsorship
 

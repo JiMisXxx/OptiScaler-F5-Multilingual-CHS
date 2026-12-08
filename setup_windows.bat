@@ -550,6 +550,15 @@ echo     echo Deleting OptiPatcher if present
 echo     del /Q OptiScaler\plugins\*
 echo     rd OptiScaler\plugins
 echo     echo.
+echo     echo Removing the NVFP4, INT8 and FP8 set folders - only their set.txt and nr_engine.dll, your own files and the nvfp4 folder stay
+echo     del "OptiScaler\nr_kernels\NVFP4 ^(RTX 50^)\set.txt" "OptiScaler\nr_kernels\NVFP4 ^(RTX 50^)\nr_engine.dll"
+echo     rd "OptiScaler\nr_kernels\NVFP4 ^(RTX 50^)"
+echo     del "OptiScaler\nr_kernels\INT8 ^(RTX 30+^)\set.txt" "OptiScaler\nr_kernels\INT8 ^(RTX 30+^)\nr_engine.dll"
+echo     rd "OptiScaler\nr_kernels\INT8 ^(RTX 30+^)"
+echo     del "OptiScaler\nr_kernels\FP8 ^(RTX 30+^)\set.txt" "OptiScaler\nr_kernels\FP8 ^(RTX 30+^)\nr_engine.dll"
+echo     rd "OptiScaler\nr_kernels\FP8 ^(RTX 30+^)"
+echo     rd OptiScaler\nr_kernels
+echo     echo.
 echo     del /Q OptiScaler\*
 echo     rd OptiScaler
 echo     echo.
