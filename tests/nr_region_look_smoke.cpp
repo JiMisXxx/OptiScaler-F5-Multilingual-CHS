@@ -1,6 +1,8 @@
 // Host test for the per-region look's rules (shaders/dlssnr/DlssNr_RegionLook.h): the key clamps, the ratio maths (the
 // texture carries value / cap, the model multiplies it back), the per-pixel lerp and its 8-bit storage, and the
-// decision (the game's own control mask wins over everything, every other reason is named). No GPU.
+// decision (the game's own control mask wins over everything, every other reason is named), and the pass rule (which of
+// several model passes follow the regions, resolved against the requested count) with the texture plan (passes with equal
+// values share a texture, at most four different, more is refused). No GPU.
 //
 // Build: cl /nologo /std:c++20 /EHsc /W4 /I. /IOptiScaler tests\nr_region_look_smoke.cpp
 #include <cmath>
@@ -153,8 +155,17 @@ int main()
     expect(Decide(Good()) == Why::None, "the good case runs");
     {
         Facts f = Good();
-        f.engineRunsPass0 = true;
-        expect(Decide(f) == Why::NvfpEngine, "the NVFP4 engine running pass 1 takes no control texture");
+        f.engineRunsPass = true;
+        expect(Decide(f) == Why::NvfpEngine, "an engine set on a pass the look needs turns it off");
+
+        const auto only = [](unsigned on) { return [on](unsigned pass) { return pass == on; }; };
+        expect(EngineBlocks(1, 1, only(0)), "engine on pass 1, look on pass 1");
+        expect(EngineBlocks(2, 2, only(0)), "engine on pass 1: no skin readout, also for a look on pass 2");
+        expect(!EngineBlocks(1, 2, only(1)), "engine on pass 2 only, look on pass 1: runs");
+        expect(EngineBlocks(2, 2, only(1)), "engine on the chosen later pass");
+        expect(EngineBlocks(kPassEvery, 3, only(2)), "every pass follows: any engine pass blocks");
+        expect(EngineBlocks(kPassLast, 3, only(2)) && !EngineBlocks(kPassLast, 3, only(1)), "last pass");
+        expect(!EngineBlocks(1, 1, only(1)), "a pass that does not run does not count");
     }
 
     {
@@ -179,11 +190,8 @@ int main()
         f.port = true;
         expect(Decide(f) == Why::Port, "the port is off");
         f = Good();
-        f.requestedPasses = 2;
-        expect(Decide(f) == Why::MorePasses, "more than one pass is off");
-        f = Good();
-        f.packed = true;
-        expect(Decide(f) == Why::CompressEdges, "Compress screen edges is off");
+        f.tooManyLooks = true;
+        expect(Decide(f) == Why::TooManyLooks, "more than four different looks is off");
         f = Good();
         f.passFailed = true;
         expect(Decide(f) == Why::PassFailed, "a failed pass latches it off");
@@ -195,16 +203,216 @@ int main()
         expect(Decide(f) == Why::GameMask, "the game's mask is never replaced");
         f.d3d12 = false;
         f.tapEnabled = false;
-        f.requestedPasses = 3;
+        f.tooManyLooks = true;
         expect(Decide(f) == Why::GameMask, "the game's mask wins over every other reason");
         f.mode = kModeOff;
         expect(Decide(f) == Why::Off, "key off says only off");
+    }
+
+    // The pass setting: 0 every pass, 1..30 that pass, above the requested count the last one; out of range reads as last
+    expect(kPassDefault == 1 && kPassLast == 30 && kPassEvery == 0 && kMaxPasses == 30, "pass setting constants");
+    expect(ClampPass(0) == 0 && ClampPass(1) == 1 && ClampPass(30) == 30 && ClampPass(31) == 30 &&
+               ClampPass(0xFFFFFFFFu) == 30,
+           "pass setting clamps to 0..30");
+    expect(ResolvedPass(0, 3) == 0 && ResolvedPass(1, 3) == 1 && ResolvedPass(2, 3) == 2 && ResolvedPass(3, 3) == 3,
+           "resolved pass: every pass and numbered passes");
+    expect(ResolvedPass(5, 3) == 3 && ResolvedPass(30, 3) == 3 && ResolvedPass(30, 30) == 30 && ResolvedPass(99, 2) == 2,
+           "resolved pass: a number above the requested count is the last pass");
+    expect(ResolvedPass(1, 0) == 1 && ResolvedPass(30, 0) == 1 && ResolvedPass(30, 99) == 30,
+           "resolved pass: the requested count is clamped to 1..30 too");
+    {
+        const auto follows = [](uint32_t setting, unsigned requested)
+        {
+            std::string s;
+            for (unsigned p = 0; p < 6; ++p)
+                s += PassFollows(p, setting, requested) ? '1' : '0';
+            return s;
+        };
+        expect(follows(1, 1) == "100000" && follows(0, 1) == "100000" && follows(30, 1) == "100000",
+               "one pass: it follows whatever the setting says (as in 0.1.41)");
+        expect(follows(1, 3) == "100000", "default (pass 1) of three passes: the first only");
+        expect(follows(2, 3) == "010000" && follows(3, 3) == "001000", "a numbered pass");
+        expect(follows(0, 3) == "111000", "every pass: all that run");
+        expect(follows(30, 3) == "001000" && follows(30, 2) == "010000", "last pass follows the requested count");
+        expect(follows(5, 3) == "001000", "a number above the count is the last pass");
+        expect(follows(30, 30) == "000000" && PassFollows(29, 30, 30) && !PassFollows(30, 30, 30),
+               "pass numbers stop at the requested count");
+        // the running pass count never enters: the same answer for a pass whether it is built or not
+        expect(PassFollows(2, 30, 3) && !PassFollows(1, 30, 3), "last of three is pass 3 however many run");
+    }
+
+    // The texture plan
+    {
+        const auto local = [](float tone0, float tone1, float tone2, float structure)
+        {
+            static LocalValues v[kMaxPasses];
+            for (unsigned i = 0; i < kMaxPasses; ++i)
+                v[i] = { i == 0 ? tone0 : i == 1 ? tone1 : tone2, structure };
+            return v;
+        };
+        // 1 pass: the plan is the one texture MakeRatios gives (what 0.1.41 made)
+        {
+            const Multipliers m { 0.5f, 0.25f, 1.0f, 1.0f, 1.0f };
+            const Plan p = MakePlan(kPassDefault, 1, local(1.4f, 0.0f, 0.0f, 1.0f), m);
+            const Ratios r = MakeRatios(1.4f, 1.0f, 0.5f, 0.25f, 1.0f, 1.0f, 1.0f);
+            expect(p.textureCount == 1 && !p.tooMany && p.passTexture[0] == 0 && p.passTexture[1] == -1,
+                   "plan: one pass, one texture");
+            expect(p.textures[0].toneSkin == r.toneSkin && p.textures[0].toneRest == r.toneRest &&
+                       p.textures[0].structureSkin == r.structureSkin && p.textures[0].structureRest == r.structureRest &&
+                       p.textures[0].limited == r.limited,
+                   "plan: the texture is MakeRatios of the pass's own values");
+        }
+        // 3 default passes, every pass: pass 1 has the Local tone, passes 2 and 3 tone 0: two textures, 2 and 3 share
+        {
+            const Plan p = MakePlan(kPassEvery, 3, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 2 && !p.tooMany, "plan: 3 default passes need 2 textures");
+            expect(p.passTexture[0] == 0 && p.passTexture[1] == 1 && p.passTexture[2] == 1 && p.passTexture[3] == -1,
+                   "plan: passes 2 and 3 share the second texture");
+            expect(p.Followers() == 3, "plan: three followers");
+            expect(PassesText(p, 0) == "pass 1" && PassesText(p, 1) == "passes 2-3", "plan: log text of the passes");
+        }
+        // 30 default passes: still 2
+        {
+            const Plan p = MakePlan(kPassEvery, 30, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 2 && !p.tooMany && p.Followers() == 30, "plan: 30 default passes need 2 textures");
+            expect(PassesText(p, 1) == "passes 2-30", "plan: log text 2-30");
+        }
+        // the chosen pass alone, and the last one
+        {
+            const Plan p = MakePlan(2, 3, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 1 && p.passTexture[0] == -1 && p.passTexture[1] == 0 && p.passTexture[2] == -1,
+                   "plan: only the chosen pass follows");
+            // pass 2 has Local tone 0: its tone ratio is 0 whatever the multipliers say
+            expect(p.textures[0].toneSkin == 0.0f && p.textures[0].toneRest == 0.0f, "plan: a pass's own Local tone 0 stays 0");
+            const Plan last = MakePlan(kPassLast, 3, local(1.0f, 0.5f, 0.75f, 1.0f), Multipliers { 2.0f, 1.0f, 1.0f, 1.0f, 3.0f });
+            expect(last.textureCount == 1 && last.passTexture[2] == 0 && last.Followers() == 1, "plan: last pass");
+            expect(near(last.textures[0].toneSkinValue, 1.5f) && near(last.textures[0].toneRestValue, 0.75f),
+                   "plan: the last pass uses its own Local tone times the multipliers");
+        }
+        // equal values share one texture whatever the pass; five different looks are refused, four are not
+        {
+            const auto four = [](unsigned passes)
+            {
+                static LocalValues v[kMaxPasses];
+                for (unsigned i = 0; i < kMaxPasses; ++i)
+                    v[i] = { 0.3f * (float) i, 1.0f }; // every pass its own tone
+                return MakePlan(kPassEvery, passes, v, Multipliers {});
+            };
+            expect(!four(4).tooMany && four(4).textureCount == 4 && four(4).passTexture[3] == 3, "plan: four different looks are kept");
+            const Plan five = four(5);
+            expect(five.tooMany, "plan: five different looks are refused");
+            expect(MakePlan(kPassEvery, 30, local(1.0f, 0.4f, 0.8f, 1.0f), Multipliers {}).textureCount == 3,
+                   "plan: 30 passes with three different values need three textures");
+            // two values that store the same 8-bit channel are one texture
+            LocalValues v[2] = { { 1.0f, 1.0f }, { 1.0f + 0.001f, 1.0f } };
+            expect(MakePlan(kPassEvery, 2, v, Multipliers {}).textureCount == 1, "plan: values equal in 8 bits share");
+        }
+        // a null list or a bad count never walks off the arrays
+        {
+            expect(MakePlan(kPassEvery, 3, nullptr, Multipliers {}).textureCount == 0, "plan: no values, no textures");
+            const Plan p = MakePlan(kPassEvery, 500, local(1.0f, 0.0f, 0.0f, 1.0f), Multipliers {});
+            expect(p.textureCount == 2 && p.Followers() == 30, "plan: a count above 30 reads as 30");
+        }
     }
 
     // Every reason has words; the constants block is the size the root signature's constant buffer expects
     for (uint32_t i = 0; i <= (uint32_t) Why::PassFailed; ++i)
         expect(WhyText((Why) i) != nullptr && WhyText((Why) i)[0] != 0, "reason " + std::to_string(i) + " has text");
     expect(sizeof(Constants) == 256, "constants are 256 bytes");
+    // the reader's box in the menu, by its label (no ini key); with the box already on the text says restart only
+    expect(std::string(WhyText(Why::TapOff)).find("Read skin from the model") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("turn on") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("ModelSkinMask") == std::string::npos,
+           "tap-off text names the box");
+    using DlssNrSkinMask::ReaderState;
+    expect(std::string(WhyText(Why::TapOff, ReaderState::NeedsRestart)).find("restart") != std::string::npos &&
+               std::string(WhyText(Why::TapOff, ReaderState::NeedsRestart)).find("turn on") == std::string::npos,
+           "tap-off text with the box on says restart only");
+    expect(std::string(WhyText(Why::TapOff)).find("Save Settings") != std::string::npos, "tap-off text names the button");
+    expect(std::string(WhyText(Why::TapOff, ReaderState::GaveUp)).find("stopped after a fault") != std::string::npos &&
+               std::string(WhyText(Why::TapOff, ReaderState::GaveUp)).find("turn on") == std::string::npos,
+           "a reader that gave up says so, not 'turn on'");
+    expect(std::string(WhyText(Why::TooManyLooks)).find("pick one pass in Apply on") != std::string::npos,
+           "too-many-looks text says what to do");
+    expect(std::string(WhyText(Why::None)).find("pass(es) that follow") != std::string::npos,
+           "the running text says the Skin structure control is off on the passes that follow");
+
+    // R6: the pass state, as one pure function
+    {
+        PassBuild b[6];
+        PassFacts f;
+        f.requested = 4;
+        f.passes = b;
+        f.chosen = 3;
+        expect(PassStateOf(f) == PassState::Ready, "state: all built");
+        b[1].built = false;
+        expect(PassStateOf(f) == PassState::NotBuiltYet, "state: an earlier pass is not built yet");
+        b[1].failed = true;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: an earlier pass failed");
+        b[1] = PassBuild {};
+        b[3].built = false;
+        b[3].failed = true;
+        expect(PassStateOf(f) == PassState::Ready, "state: a failed pass AFTER the chosen one does not count");
+        f.chosen = 0;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: with Every pass a failed later pass is reported");
+        b[3] = PassBuild {};
+        b[2].built = false;
+        f.chosen = 0;
+        expect(PassStateOf(f) == PassState::NotBuiltYet, "state: with Every pass a pass not built yet is reported");
+        b[2] = PassBuild {};
+        f.chosen = 1;
+        f.scratchFailed = true;
+        expect(PassStateOf(f) == PassState::Ready, "state: pass 1 needs no scratch");
+        f.chosen = 2;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: passScratch missing for pass 2");
+        f.scratchFailed = false;
+        f.clampFailed = true;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: passClampScratch missing for pass 2");
+        f.clampFailed = false;
+        f.clamp2Failed = true;
+        expect(PassStateOf(f) == PassState::Ready, "state: passClampScratch2 is for the third pass on");
+        f.chosen = 3;
+        expect(PassStateOf(f) == PassState::BuildFailed, "state: passClampScratch2 missing for pass 3");
+        f.requested = 2;
+        f.chosen = 2;
+        expect(PassStateOf(f) == PassState::Ready, "state: two passes never use passClampScratch2");
+        f.passes = nullptr;
+        f.chosen = 0;
+        f.requested = 4;
+        f.clamp2Failed = false;
+        expect(PassStateOf(f) == PassState::Ready, "state: no list reads as all built");
+    }
+
+    // R7: only the textures a following pass below the call's pass count uses are written
+    {
+        LocalValues lv[4] = { { 1.0f, 1.0f }, { 0.0f, 0.5f }, { 0.0f, 0.5f }, { 0.0f, 0.25f } };
+        const Plan p = MakePlan(kPassEvery, 4, lv, Multipliers {});
+        bool used[kMaxTextures];
+        expect(UsedTextures(p, 1, used) == 1 && used[0] && !used[1], "used: the Tune run (1 pass) needs pass 1's texture");
+        expect(UsedTextures(p, 3, used) == 2 && used[0] && used[1] && !used[2], "used: three running passes, two looks");
+        expect(UsedTextures(p, 4, used) == 3, "used: four running passes, three looks");
+        const Plan only3 = MakePlan(3, 4, lv, Multipliers {});
+        expect(UsedTextures(only3, 1, used) == 0 && !used[0], "used: chosen pass 3 is not running in a 1-pass call");
+        expect(UsedTextures(only3, 2, used) == 0, "used: nor in a 2-pass call (not built yet)");
+        expect(UsedTextures(only3, 3, used) == 1 && used[0], "used: it is in a 3-pass call");
+        expect(UsedTextures(Plan {}, 4, used) == 0, "used: an empty plan");
+    }
+
+    // R4: the look's own age limit and what it reports
+    {
+        using namespace DlssNrSkinMask;
+        expect(!LookMaskUsable(0) && !LookMaskUsable(1), "look mask: none, or this very call's, is not used");
+        expect(LookMaskUsable(2) && LookMaskUsable(5), "look mask: age 5 (edit cache interval 4 at a model run) is used");
+        expect(!LookMaskUsable(6), "look mask: age 6 is too old");
+        expect(StyleMaskUsable(4) && !StyleMaskUsable(5), "Faces only keeps its limit of 4");
+        expect(LookMaskUse(kAuto, 5, true) == LookMask::Used, "look mask: used at age 5");
+        expect(LookMaskUse(kAuto, 6, true) == LookMask::TooOld, "look mask: too old at 6");
+        expect(LookMaskUse(kAuto, 0, false) == LookMask::NoneYet, "look mask: none yet");
+        expect(LookMaskUse(kAuto, 3, false) == LookMask::NoneYet, "look mask: not at rest reads as none");
+        expect(LookMaskUse(kColour, 3, true) == LookMask::ColourTest, "look mask: Colour test is named");
+        expect(std::string(LookMaskText(LookMask::ColourTest)).find("Colour test") != std::string::npos,
+               "look mask text names Colour test");
+    }
 
     if (fails == 0)
         std::printf("nr_region_look_smoke: all checks passed\n");
