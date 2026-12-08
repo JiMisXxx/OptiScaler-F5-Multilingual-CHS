@@ -29,7 +29,6 @@ param(
     [switch]$SkipBuild,
     [switch]$IncludeDlssFrameGeneration,
     [switch]$AcceptNvidiaLicenses,
-    [string]$HybridAssetsDirectory,
     [string]$StreamlineArchive,
     [string]$PortBackendDll,
     [string]$PortBackendIni,
@@ -202,6 +201,12 @@ if (-not $SkipBuild) {
 }
 
 $src = "$root\x64\Release\a"
+
+# Kernels, weights and the player's nvfp4 folder are not ours to ship, and the build output is where an experiment leaves
+# them: a build output that holds any of them is refused before a file is staged (the checks on the finished stage below
+# are the second line, not the first).
+. "$root\tools\engine_package_checks.ps1"
+Assert-NoKernelsInBuildOutput -OptiScalerFolder "$src\OptiScaler"
 
 # The forwarder has two possible outputs: the shared folder when built through the solution, its own folder when its
 # project is built alone. Take the newer one, so an old build left in either cannot ship. The export check below and the
@@ -387,19 +392,6 @@ if ((Get-Content -LiteralPath "$stage\INSTALL-DLSSNR.md" -Raw).IndexOf($avHeadin
 }
 Write-Host "antivirus guidance: present"
 
-if ($HybridAssetsDirectory) {
-    $manifest = Get-Content -LiteralPath (Join-Path $HybridAssetsDirectory 'asset-manifest.json') -Raw | ConvertFrom-Json
-    foreach ($item in $manifest.files) {
-        $assetRoot = [IO.Path]::GetFullPath((Join-Path $HybridAssetsDirectory 'OptiScaler/nvfp4/hybrid'))
-        $source = [IO.Path]::GetFullPath((Join-Path $assetRoot $item.path))
-        if (-not $source.StartsWith($assetRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid hybrid asset path' }
-        if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $item.sha256) { throw "Hybrid asset hash mismatch: $source" }
-        $target = Join-Path "$stage/OptiScaler/nvfp4/hybrid" $item.path
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-        Copy-Item -LiteralPath $source -Destination $target
-    }
-}
-
 if ($PortBackendDll) {
     if (-not (Test-Path -LiteralPath $PortBackendDll -PathType Leaf)) {
         throw "PortBackendDll not found: $PortBackendDll"
@@ -524,7 +516,9 @@ foreach ($set in $setFolders) {
     if ($list -notmatch '(?m)^files_from=[A-Za-z0-9_.-]+\s*$') { throw "REFUSING: $($set.Name)\set.txt has no files_from: a set that holds its own files does not ship" }
     if ($list -notmatch '(?m)^host_version=(\S+)\s*$') { throw "REFUSING: $($set.Name)\set.txt has no host_version" }
     $hostRelease = $Matches[1]
-    if ($engineText.IndexOf($hostRelease, [StringComparison]::Ordinal) -lt 0) {
+    # The plugin names its host release as a whole string (an answer of nr_engine_host_version): a longer release name that
+    # merely contains this one does not count
+    if ($engineText -notmatch ('(?<![ -~])' + [regex]::Escape($hostRelease) + '(?![ -~])')) {
         throw "REFUSING: $($set.Name)\set.txt is made for host $hostRelease, which nr_engine.dll does not name: list and plugin are of different releases"
     }
     $target = "$stage\OptiScaler\nr_kernels\$($set.Name)"
@@ -532,17 +526,7 @@ foreach ($set in $setFolders) {
     Copy-Item -LiteralPath "$($set.FullName)\set.txt" -Destination "$target\set.txt"
     [System.IO.File]::WriteAllBytes("$target\$dllName", $engineBytes)
 }
-# What may not be under nr_kernels or nvfp4 in a package: kernels, PTX, a compiler, execution plans and weights (the
-# player's own folder supplies them; none of them is ours to ship).
-foreach ($folder in @("$stage\OptiScaler\nr_kernels", "$stage\OptiScaler\nvfp4")) {
-    if (-not (Test-Path -LiteralPath $folder)) { continue }
-    $banned = @(Get-ChildItem -LiteralPath $folder -Recurse -File | Where-Object {
-            $_.Extension -in @('.cubin', '.ptx', '.plan', '.bin') -or $_.Name -like 'ptxas*' })
-    if ($banned.Count -gt 0) {
-        throw "REFUSING: kernels, plans or weights under ${folder}: $(($banned | Select-Object -First 5 | ForEach-Object { $_.Name }) -join ', ')"
-    }
-}
-if (Test-Path -LiteralPath "$stage\OptiScaler\nvfp4") { throw "REFUSING: an nvfp4 folder is staged: it is wilsjo2's, the player puts it in" }
+# The finished stage is checked again at the end (kernels, weights and plans, nr_kernels exactly as built here).
 Write-Host "engine sets: $($setFolders.Name -join ', ') (one plugin copy each, no kernels or weights)"
 
 # Frame generation ships off and F5Low on its default generator: OptiScaler\plugins\f5low.dll is only loaded when a player
@@ -590,7 +574,18 @@ if ([string]::IsNullOrWhiteSpace($forwarderVersion)) {
 if ($forwarderVersion -ne $versionInfo.FileVersion) {
     throw "REFUSING: staged nvngx.dll_dlssnr.dll is version $forwarderVersion, OptiScaler.dll is $($versionInfo.FileVersion): a stale build"
 }
+# The engine plugin carries the release number too
+$engineVersion = (Get-Item -LiteralPath $engineDll).VersionInfo.FileVersion
+if ($engineVersion -ne $versionInfo.FileVersion) {
+    throw "REFUSING: nr_engine.dll is version '$engineVersion', OptiScaler.dll is $($versionInfo.FileVersion): a stale build or no version resource"
+}
 Write-Host ("binary hygiene: DllCharacteristics 0x{0:X4}, version resource complete, no PDB path" -f $dllCharacteristics)
+
+# The engine sets are exactly what was staged above and nothing else: three folders, each holding set.txt and the plugin
+# and no other file; no kernels, PTX, execution plans, weights, compiled code or archives anywhere in the package (also
+# with another suffix after the extension, such as .cubin.bak), no weights or nvfp4 folder, no other plugin DLL.
+Assert-EngineStage -Stage $stage -SetNames @($setFolders.Name)
+Write-Host "engine sets verified: only set.txt and nr_engine.dll in three folders, no kernels or weights anywhere"
 
 # Hash every shipped file after the staging tree is final. Use forward slashes so the list is easy
 # to verify from PowerShell, 7-Zip, Linux, or Wine.

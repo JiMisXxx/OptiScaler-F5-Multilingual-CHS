@@ -84,6 +84,9 @@
     <ClCompile Include="wilsjo\NrFfnV2.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ResourceCompile Include="nr_engine.rc" />
+  </ItemGroup>
+  <ItemGroup>
     <ClInclude Include="vit_reuse.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
