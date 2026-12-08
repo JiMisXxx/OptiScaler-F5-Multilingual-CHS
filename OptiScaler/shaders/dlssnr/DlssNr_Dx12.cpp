@@ -9430,6 +9430,47 @@ bool KernelSet::ProbeForwarder()
     probed = true;
     return EnsureForwarder() && CurrentExports().Available();
 }
+
+// The model DLL beside OptiScaler (or the game): what its PE header says, read once it is found. The Base table is only
+// for the model DLL its pack was made from.
+KernelSet::ModelId KernelSet::ModelDllId()
+{
+    static std::mutex m;
+    static ModelId id;
+    static ULONGLONG triedAt = 0;
+    std::lock_guard<std::mutex> lock(m);
+    if (id.known)
+        return id;
+    const ULONGLONG now = GetTickCount64();
+    if (triedAt != 0 && now - triedAt < 5000)
+        return id;
+    triedAt = now;
+    auto path =
+        g_dllDir.empty() ? std::optional<std::filesystem::path>() : Util::FindFilePath(g_dllDir, SelectedModelFile());
+    if (!path.has_value())
+        path = Util::FindFilePath(Util::DllPath().remove_filename(), SelectedModelFile());
+    if (!path.has_value())
+        path = Util::FindFilePath(Util::ExePath().remove_filename(), SelectedModelFile());
+    if (!path.has_value())
+        return id;
+    std::ifstream in(path.value(), std::ios::binary);
+    unsigned char head[4096] {};
+    in.read((char*) head, sizeof(head));
+    if (in.gcount() < 0x200 || head[0] != 'M' || head[1] != 'Z')
+        return id;
+    LONG nt = 0;
+    memcpy(&nt, head + 0x3c, 4);
+    if (nt < 0 || (size_t) nt + sizeof(IMAGE_NT_HEADERS64) > (size_t) in.gcount())
+        return id;
+    const auto* h = (const IMAGE_NT_HEADERS64*) (head + nt);
+    if (h->Signature != IMAGE_NT_SIGNATURE || h->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return id;
+    id.size = h->OptionalHeader.SizeOfImage;
+    id.stamp = h->FileHeader.TimeDateStamp;
+    id.checksum = h->OptionalHeader.CheckSum;
+    id.known = true;
+    return id;
+}
 } // namespace DlssNr
 
 std::string DlssNr::SuperiorScaling::Status()

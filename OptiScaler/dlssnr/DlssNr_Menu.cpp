@@ -816,7 +816,8 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
 // [DlssNr] KernelSet: the folders in OptiScaler\nr_kernels that hold a set.txt, scanned again at most every two seconds
 // (the navigation asks every frame whether the Kernels page shows).
 static std::chrono::steady_clock::time_point g_folderScannedAt {}; // reset: scan at once (a set was just written)
-static size_t g_pageSets = 0; // what the page counts as sets: the listed ones and the Base pack (host_kernels)
+static size_t g_pageSets = 0;   // what the page counts as sets: the listed ones and the Base pack (host_kernels)
+static bool g_hostPack = false; // the folder called Base is the pack of the DLL's own kernels (host_kernels)
 static std::vector<std::string> KernelSetFolders()
 {
     static std::vector<std::string> names;
@@ -836,20 +837,24 @@ static std::vector<std::string> KernelSetFolders()
             continue;
         DlssNr::KernelSetRules::Folder folder { wstring_to_string(it->path().filename().wstring()),
                                                 std::filesystem::is_regular_file(it->path() / L"set.txt", ec2) };
-        // Only the folder called Base can be the pack of the DLL's own kernels (host_kernels=1 in its set.txt)
+        // Only the folder called Base can be the pack of the DLL's own kernels (host_kernels=1 in its set.txt); one
+        // that cannot be read counts as that pack, so a damaged one never shows as a second "Base"
         ksetregs::Recipe recipe;
-        folder.hostPack = folder.hasManifest && DlssNr::KernelSetRules::EqualsNoCase(folder.name, "Base") &&
-                          DlssNr::KernelRegs::ReadRecipe(folder.name, recipe) && recipe.hostKernels;
+        const bool parsed = folder.hasManifest && DlssNr::KernelRegs::ReadRecipe(folder.name, recipe);
+        folder.hostPack =
+            folder.hasManifest && DlssNr::KernelSetRules::IsHostPack(folder.name, parsed, parsed && recipe.hostKernels);
         found.push_back(std::move(folder));
     }
     names = DlssNr::KernelSetRules::List(found);
     g_pageSets = DlssNr::KernelSetRules::PageSetCount(found);
+    g_hostPack = DlssNr::KernelSetRules::HasHostPack(found);
     return names;
 }
 
 bool DlssNr::KernelsPageVisible(::Config* config)
 {
     const std::string configured = config->DlssNrKernelSet.value_or_default();
+    DlssNr::KernelSet::NoteBaseFolder(configured);
     KernelSetFolders();
     const size_t listed = g_pageSets;
     // No sets and none chosen: nothing to show, and the forwarder is not looked at
@@ -882,9 +887,13 @@ static void KernelPartsCard(Config* config, float menuResScale)
 {
     using namespace DlssNr::KernelRegs;
     const std::string configured = config->DlssNrKernelSet.value_or_default();
+    DlssNr::KernelSet::NoteBaseFolder(configured);
     std::string chosen = DlssNr::KernelSetRules::Effective(configured);
-    // Base lists the DLL's own kernels from the Base pack (nothing to show without it, or on a GPU it has none for)
+    // Base lists the DLL's own kernels from the Base pack (nothing to show without it, with a forwarder that cannot run
+    // "My Base", or on a GPU it has none for). The pack is looked for first: the GPU is asked only when there is one
     const bool baseTable = chosen.empty();
+    if (baseTable && (!g_hostPack || !HostSetsSupported()))
+        return;
     if (baseTable)
         chosen = "Base";
     // An engine set (its own plugin) has no kernels of ours to edit
@@ -910,7 +919,7 @@ static void KernelPartsCard(Config* config, float menuResScale)
         builtAt = now;
     }
 
-    if (baseTable && (!table.valid || !table.host || !table.hasKernels))
+    if (baseTable && !table.modelMismatch && (!table.valid || !table.host || !table.hasKernels))
         return;
     NrCard card("Parts##card", menuResScale);
     if (!card.IsOpen())
@@ -967,25 +976,31 @@ static void KernelPartsCard(Config* config, float menuResScale)
             asName = std::string("As ") + ArchLabel(table.choice);
             shownName = asName.c_str();
         }
-        if (!table.host && ImGui::BeginCombo("Registers", shownName))
+        // Not for Base (its kernels have no other GPU's limits) and not when no row can be edited
+        const bool anyEditable =
+            std::any_of(table.rows.begin(), table.rows.end(), [](const Row& r) { return r.editable; });
+        if (!table.host && anyEditable)
         {
-            if (ImGui::Selectable(own.c_str(), table.choice == 0))
-                presetChosen = 0;
-            for (const int other : { 86, 75, 120 })
+            if (ImGui::BeginCombo("Registers", shownName))
             {
-                if (other == sm || !table.valid)
-                    continue;
-                const std::string name = std::string("As ") + ArchLabel(other);
-                if (ImGui::Selectable(name.c_str(), table.choice == other))
-                    presetChosen = other;
+                if (ImGui::Selectable(own.c_str(), table.choice == 0))
+                    presetChosen = 0;
+                for (const int other : { 86, 75, 120 })
+                {
+                    if (other == sm || !table.valid)
+                        continue;
+                    const std::string name = std::string("As ") + ArchLabel(other);
+                    if (ImGui::Selectable(name.c_str(), table.choice == other))
+                        presetChosen = other;
+                }
+                if (table.choice == -1)
+                    ImGui::Selectable("Custom", true); // shown only while the parts differ from all of those
+                ImGui::EndCombo();
             }
-            if (table.choice == -1)
-                ImGui::Selectable("Custom", true); // shown only while the parts differ from all of those
-            ImGui::EndCombo();
+            HelpMarker("As RTX 30 / RTX 20 / RTX 50: every kernel of every editable part gets the register limit the "
+                       "same kernel has on that GPU generation, so a part that is mixed there stays mixed. The code is "
+                       "still this GPU's own. Writes \"My <set>\". Typing a number in a row changes that part only.");
         }
-        HelpMarker("As RTX 30 / RTX 20 / RTX 50: every kernel of every editable part gets the register limit the same "
-                   "kernel has on that GPU generation, so a part that is mixed there stays mixed. The code is still "
-                   "this GPU's own. Writes \"My <set>\". Typing a number in a row changes that part only.");
     }
     if (ImGui::BeginTable("##kernelparts", 6, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
     {
@@ -1016,6 +1031,20 @@ static void KernelPartsCard(Config* config, float menuResScale)
                     ImGui::SetTooltip("%s", r.lockWhy.empty()
                                                 ? "No source for this part's kernels in this set: it cannot be edited."
                                                 : r.lockWhy.c_str());
+                // A value stored for it (an older recipe, or a file edited by hand) is not applied: it is said, and
+                // Reset takes it out
+                if (r.regs || r.src)
+                {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(stored: %s, not applied)",
+                                        r.regs ? std::to_string(r.regs).c_str() : ArchLabel(r.src));
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Reset"))
+                    {
+                        edited = i;
+                        newValue = 0;
+                    }
+                }
             }
             else
             {
@@ -1097,10 +1126,16 @@ static void KernelPartsCard(Config* config, float menuResScale)
     if (nrOn)
         ImGui::TextDisabled("Turn off Neural Rendering to change the kernel set.");
     std::string text;
-    const int code = Status(text);
-    if (code == 1 || code == 3)
+    int code = Status(text);
+    // The forwarder keeps the answer of its last create: it belongs to the set that create was built with, not to Base
+    // after "My Base" ran
+    if (!DlssNr::KernelSetRules::RegsStatusShown(code, baseTable ? std::string() : chosen,
+                                                 DlssNr::KernelSet::Current().builtWith, nrOn))
+        code = 0;
+    if (code == 1 || code == 3 || code == 4)
         ImGui::TextColored(amber, "%s", text.c_str());
-    // "Kept the old value" after a refused compile is remembered on disk: Try again forgets it
+    // "Kept the old value" after a refused compile is remembered on disk: Try again forgets it. A note that trying
+    // again cannot change (no source for a part, not this GPU) comes without the button.
     if (code == 3 && !nrOn && ImGui::SmallButton("Try again"))
     {
         DlssNr::KernelRegs::TryAgain(chosen);
@@ -1115,12 +1150,16 @@ static void KernelPartsCard(Config* config, float menuResScale)
         ImGui::TextColored(ImVec4(0.92f, 0.30f, 0.25f, 1.0f), "%s", g_partsWriteNote.c_str());
     if (!table.note.empty())
         ImGui::TextColored(amber, "%s", table.note.c_str());
-    for (const auto& r : table.rows)
-        if (!r.lockWhy.empty())
-        {
-            ImGui::TextDisabled("%s", r.lockWhy.c_str()); // one line, the same for every locked part
-            break;
-        }
+    {
+        // Each different reason once (parts locked for another reason say that one too)
+        std::vector<std::string> said;
+        for (const auto& r : table.rows)
+            if (!r.lockWhy.empty() && std::find(said.begin(), said.end(), r.lockWhy) == said.end())
+            {
+                said.push_back(r.lockWhy);
+                ImGui::TextDisabled("%s", r.lockWhy.c_str());
+            }
+    }
     if (!table.keepNote.empty())
         ImGui::TextDisabled("%s", table.keepNote.c_str());
     if (!table.sameNote.empty())
@@ -1207,6 +1246,7 @@ static void RenderKernelsPage(Config* config, float menuResScale)
         in.createFailed = snap.createFailed;
         in.heldBack = DlssNr::KernelRegs::HeldBack(configured);
         in.hostKernels = DlssNr::KernelRegs::RunsHostKernels(chosen);
+        in.hostForwarderOld = !DlssNr::KernelRegs::HostSetsSupported();
 
         // An engine set (its own plugin, not the forwarder's kernel sets): what it reports, and which passes it serves
         const auto manifest = DlssNr::Engine::ReadManifest(DlssNr::KernelSet::Root(), chosen);

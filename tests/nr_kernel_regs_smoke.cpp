@@ -682,6 +682,73 @@ int main()
         CHECK(PackFailure("a\r\nb").find('\r') == std::string::npos);
     }
 
+    // G1: edits on a part without a source keep the others; the note names the parts
+    {
+        std::vector<KernelInfo> infos;
+        infos.push_back({ 0, 120, "cc_tinlayout_fused_swin_1h_32_1_fp8", 168, 168, 0, 0, 0 });
+        infos.push_back({ 3, 120, "cc_tinlayout_fused_swin_8h_256_1_fp8", 128, 128, 0, 0, 0 });
+        int regs[kParts] = {};
+        for (int p = 0; p < kParts; p++)
+            if (kPartDefs[p].module == 0 || kPartDefs[p].module == 3)
+                regs[p] = 96;
+        std::vector<int> noPtx;
+        const auto jobs = PlanJobs(infos, regs, 120, "c", [](int m) { return m == 3 ? 0x1234u : 0u; }, &noPtx, true);
+        CHECK(jobs.size() == 1 && jobs[0].module == 3);
+        CHECK(!noPtx.empty());
+        for (int p : noPtx)
+            CHECK(kPartDefs[p].module == 0);
+        const std::string one = NoSourceNote({ 0 });
+        CHECK(one.find("Kept the old value: ") == 0 && one.find("cannot be edited in this set") != std::string::npos);
+        CHECK(NoSourceNote({ 0, 1 }).find(" and ") != std::string::npos);
+    }
+    // G5: why a set has nothing to show on this GPU
+    CHECK(NoKernelsNote(true, 86) == "Base's kernels can be edited on RTX 40 and RTX 50 only.");
+    CHECK(NoKernelsNote(false, 89).find("RTX 40") != std::string::npos);
+    CHECK(NoKernelsNote(false, 0).find("this GPU") != std::string::npos);
+    // G4: which model DLL a pack was made for
+    {
+        const std::string pack = "format=1\nname=Base\nbase_size_of_image=100\nbase_time_date_stamp=7\nbase_checksum=0\n";
+        const BaseId id = ParseBaseId(pack);
+        CHECK(id.known && id.size == 100 && id.stamp == 7 && id.checksum == 0);
+        CHECK(!ParseBaseId("format=1\nname=Base\n").known);
+        BaseId model;
+        CHECK(BaseMatches(id, model)); // the model is not known: the forwarder decides at the create
+        model = { true, 100, 7, 0 };
+        CHECK(BaseMatches(id, model));
+        model.stamp = 8;
+        CHECK(!BaseMatches(id, model));
+    }
+    // G8: the DLL's containers are checked by CRC32 before any is spliced
+    {
+        std::string text = "format=1\n";
+        unsigned crc[7] = {};
+        CHECK(!ParseContainerCrcs(text, crc));
+        for (int k = 0; k < 6; k++)
+            text += "container." + std::to_string(k) + "=0000000" + std::to_string(k + 1) + "\n";
+        CHECK(!ParseContainerCrcs(text, crc)); // one missing = unusable
+        text += "container.6=DEADBEEF\r\n";
+        CHECK(ParseContainerCrcs(text, crc) && crc[0] == 1 && crc[5] == 6 && crc[6] == 0xDEADBEEFu);
+    }
+    // G8: the patch list of a set that runs the DLL's own kernels
+    {
+        bool replaced[7] = {};
+        const PatchSites none = PlanPatchSites(true, replaced);
+        CHECK(none.renameCalls == 0 && none.sites.empty());
+        replaced[3] = replaced[5] = true;
+        const PatchSites two = PlanPatchSites(true, replaced);
+        CHECK(two.renameCalls == 0 && two.sites.size() == 4);
+        int leas = 0, sizes = 0;
+        for (const auto& s : two.sites)
+        {
+            CHECK(s.module == 3 || s.module == 5);
+            (s.lea ? leas : sizes)++;
+        }
+        CHECK(leas == 2 && sizes == 2); // a lea and a size for each replaced module
+        bool all[7] = { true, true, true, true, true, true, true };
+        const PatchSites plain = PlanPatchSites(false, all);
+        CHECK(plain.renameCalls == 2 && plain.sites.size() == 14);
+    }
+
     if (failures)
         printf("%d FAILED\n", failures);
     else

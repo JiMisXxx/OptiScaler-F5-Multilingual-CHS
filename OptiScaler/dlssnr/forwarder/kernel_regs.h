@@ -739,6 +739,127 @@ inline const char* HostLockReason(int sm, int module, bool hasSource)
     return "No source for these kernels on this GPU.";
 }
 
+// The words for a recipe that asks for a part this set has no source for (the other parts of the recipe still apply)
+inline std::string NoSourceNote(const std::vector<int>& parts)
+{
+    std::string names;
+    for (size_t i = 0; i < parts.size(); i++)
+        names += (i == 0 ? "" : i + 1 == parts.size() ? " and " : ", ") + std::string(kPartDefs[parts[i]].label);
+    if (parts.size() == 1)
+        return "Kept the old value: " + names + " cannot be edited in this set (no source for its kernels)";
+    return "Kept the old value: " + names + " cannot be edited in this set (no source for their kernels)";
+}
+
+// Why a set has no table of this GPU's kernels: its report lists none for this architecture
+inline std::string NoKernelsNote(bool hostKernels, int sm)
+{
+    if (hostKernels)
+        return "Base's kernels can be edited on RTX 40 and RTX 50 only.";
+    const char* gpu = sm == 75 ? "RTX 20" : sm == 86 ? "RTX 30" : sm == 89 ? "RTX 40" : sm == 120 ? "RTX 50" : nullptr;
+    return gpu ? std::string("This set has no kernels for ") + gpu + ": its values cannot be edited."
+               : std::string("This set has no kernels for this GPU: its values cannot be edited.");
+}
+
+// The model DLL a pack of its kernels was made from (base_* lines of set.txt) and the one that is in use
+struct BaseId
+{
+    bool known = false;
+    unsigned long long size = 0, stamp = 0, checksum = 0;
+};
+
+inline BaseId ParseBaseId(std::string_view text)
+{
+    BaseId id;
+    int seen = 0;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t end = text.find('\n', at);
+        if (end == std::string_view::npos)
+            end = text.size();
+        std::string line(text.substr(at, end - at));
+        at = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+            line.pop_back();
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = line.substr(0, eq);
+        const unsigned long long val = strtoull(line.c_str() + eq + 1, nullptr, 10);
+        if (key == "base_size_of_image")
+            id.size = val, seen |= 1;
+        else if (key == "base_time_date_stamp")
+            id.stamp = val, seen |= 2;
+        else if (key == "base_checksum")
+            id.checksum = val, seen |= 4;
+    }
+    id.known = seen == 7;
+    return id;
+}
+
+// A pack made for another model DLL (both known and different); an unknown side is not a mismatch here, the forwarder
+// refuses at the create
+inline bool BaseMatches(const BaseId& pack, const BaseId& model)
+{
+    if (!pack.known || !model.known)
+        return true;
+    return pack.size == model.size && pack.stamp == model.stamp && pack.checksum == model.checksum;
+}
+
+// container.<module>=<CRC32 hex> lines of a host_kernels set: the model DLL's own containers, checked before any of
+// them is spliced. True when all seven are there.
+inline bool ParseContainerCrcs(std::string_view text, unsigned (&crc)[7])
+{
+    int seen = 0;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t end = text.find('\n', at);
+        if (end == std::string_view::npos)
+            end = text.size();
+        std::string line(text.substr(at, end - at));
+        at = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+            line.pop_back();
+        if (line.rfind("container.", 0) != 0)
+            continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || eq != 11)
+            continue;
+        const int k = line[10] - '0';
+        if (k < 0 || k > 6)
+            continue;
+        crc[k] = (unsigned) strtoul(line.c_str() + eq + 1, nullptr, 16);
+        seen |= 1 << k;
+    }
+    return seen == 0x7f;
+}
+
+// What patching a set into the model DLL writes: for a host_kernels set no renaming calls and only the replaced
+// modules, each with its `lea` and its size qword; for a plain set both renaming calls and every module
+struct PatchSite
+{
+    int module;
+    bool lea; // true: the 7-byte lea that points at the container, false: its size in the size table
+};
+
+struct PatchSites
+{
+    int renameCalls = 0;
+    std::vector<PatchSite> sites; // all leas first (module order), then all sizes
+};
+
+inline PatchSites PlanPatchSites(bool hostKernels, const bool (&replaced)[7])
+{
+    PatchSites plan;
+    plan.renameCalls = hostKernels ? 0 : 2;
+    for (const bool lea : { true, false })
+        for (int k = 0; k < 7; k++)
+            if (replaced[k])
+                plan.sites.push_back({ k, lea });
+    return plan;
+}
+
 struct PtxRef
 {
     std::string file;

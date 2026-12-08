@@ -212,6 +212,46 @@ int main()
     in.configured = "a/b";
     CHECK(StatusFor(in).severity == Severity::Warning);
 
+    // G7: "Base" in the ini means Base, unless the player has an ordinary set folder of that name
+    {
+        CHECK(IsBase("Base") && IsBase("base") && Effective("Base").empty());
+        g_baseNameMeansBase = false;
+        CHECK(!IsBase("Base") && Effective("Base") == "Base" && IsBase("auto") && IsBase(""));
+        g_baseNameMeansBase = true;
+    }
+    // G9: a damaged Base pack is not listed as a second "Base"; an ordinary set of that name is
+    {
+        CHECK(IsHostPack("Base", true, true));
+        CHECK(IsHostPack("base", false, false)); // set.txt cannot be read
+        CHECK(!IsHostPack("Base", true, false)); // an ordinary set that happens to be called Base
+        CHECK(!IsHostPack("V8", false, false));
+        std::vector<Folder> folders { { "Base", true, IsHostPack("Base", false, false) }, { "V8", true, false } };
+        CHECK(List(folders) == std::vector<std::string> { "V8" });
+        CHECK(!HasHostPack({ { "Base", false, false } }));
+    }
+    // G2: the answer about edited kernels belongs to the set the last create was built with
+    {
+        CHECK(RegsStatusShown(1, "", "", false));
+        CHECK(!RegsStatusShown(2, "", "My Base", true)); // the Base table after My Base ran
+        CHECK(!RegsStatusShown(3, "", "My Base", false));
+        CHECK(RegsStatusShown(3, "My Base", "my base", false));
+        CHECK(!RegsStatusShown(2, "My Base", "My Base", false)); // running is said only while Neural Rendering is on
+        CHECK(RegsStatusShown(2, "My Base", "My Base", true));
+        CHECK(!RegsStatusShown(2, "My V8", "My Base", true));
+        CHECK(RegsStatusShown(4, "My V8", "My V8", false));
+    }
+    // G6: a forwarder without the host_kernels export cannot edit Base
+    {
+        StatusInput h = Active();
+        h.configured = "My Base";
+        h.latched = "My Base";
+        h.hostKernels = true;
+        h.hostForwarderOld = true;
+        CHECK(StatusFor(h).text.find("too old to edit Base") != std::string::npos);
+        h.hostForwarderOld = false;
+        CHECK(StatusFor(h).text.find("too old") == std::string::npos);
+    }
+
     printf(failures ? "FAILED\n" : "OK\n");
     return failures ? 1 : 0;
 }
