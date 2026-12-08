@@ -34,4 +34,14 @@ inline Outcome Decide(bool exists, bool readFailed, long long onDisk, unsigned l
         return Outcome::Unreadable;
     return onDisk == (long long) expected ? Outcome::Chosen : Outcome::WrongSize;
 }
+
+// May a copy of weights that was served to the model be freed? `testedDll`: the one model DLL that was seen never to
+// read its weights again once the create returned (D3D12); `otherApi`: a D3D11 or Vulkan model was built in this
+// process, which was not tested; `current`: the last one served for its model, the next build wants it again;
+// `secondsSinceRead`: since the model last asked for it. A game may be building its own model from the same DLL on
+// another thread right now, so a copy stays a good while longer than any build takes.
+inline bool MayFree(bool testedDll, bool otherApi, bool current, double secondsSinceRead)
+{
+    return testedDll && !otherApi && !current && secondsSinceRead > 10.0;
+}
 } // namespace ksetpick
