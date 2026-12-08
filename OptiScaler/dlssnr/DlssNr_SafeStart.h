@@ -1,6 +1,6 @@
 #pragma once
-// Safe start for a set that runs code we cannot vouch for: a custom register set (edited kernels) and the NVFP4 engine
-// Plain code with the marker file as its only outside, so tests/nr_safe_start_smoke.cpp runs it.
+// Safe start for a set that runs code we cannot vouch for: a custom register set (edited kernels) and the engine sets
+// (NVFP4, INT8, FP8) Plain code with the marker file as its only outside, so tests/nr_safe_start_smoke.cpp runs it.
 //
 // A marker line (set name, recipe hash) is written just BEFORE a create that will use edited kernels or the engine, and
 // taken away again when that is no longer in doubt: after kSafeFrames frames of Neural Rendering with it, when Neural
