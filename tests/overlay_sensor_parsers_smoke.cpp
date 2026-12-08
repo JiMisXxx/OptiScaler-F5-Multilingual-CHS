@@ -363,6 +363,24 @@ static void TestAfterburner()
         Check(c.clockMhz == 5100.0, "Afterburner: CPU clock");
     }
 
+    // The cores' clocks share the source ID: the whole CPU's wins when it comes after them, else their mean
+    {
+        GuardedBlock block(MahmBytes({ Entry("CPU1 clock", "MHz", 4000.0f, 0xA0, 0xFFFFFFFFu),
+                                       Entry("CPU2 clock", "MHz", 5000.0f, 0xA0, 0xFFFFFFFFu),
+                                       Entry("CPU clock", "MHz", 4900.0f, 0xA0, 0xFFFFFFFFu) }));
+        CpuMetrics c;
+        ParseAfterburner(block.view, nullptr, &c, true);
+        Check(c.clockMhz == 4900.0, "Afterburner: the whole CPU's clock, not the first core's");
+    }
+
+    {
+        GuardedBlock block(MahmBytes({ Entry("CPU1 clock", "MHz", 4000.0f, 0xA0, 0xFFFFFFFFu),
+                                       Entry("CPU2 clock", "MHz", 5000.0f, 0xA0, 0xFFFFFFFFu) }));
+        CpuMetrics c;
+        ParseAfterburner(block.view, nullptr, &c, true);
+        Check(c.clockMhz == 4500.0, "Afterburner: only the cores' clocks shown, their mean");
+    }
+
     // A clock on a GPU entry is not the CPU's, and a clock labelled as a CPU one without the CPU flag is not taken
     {
         GuardedBlock block(MahmBytes({ Entry("CPU clock", "MHz", 5100.0f, 0xA0, 0) }));
@@ -417,8 +435,8 @@ static void TestCpuInfo()
         "cpu MHz\t\t: 4200.750\n";
     Check(ParseCpuInfoMhz(normal) == 3900.5, "/proc/cpuinfo: the mean of the logical CPUs");
 
-    // A line cut mid-number cannot be trusted; the other line still reads
-    Check(ParseCpuInfoMhz("cpu MHz : 3600\ncpu MHz : 42") == 3600.0,
+    // A last line without its line end may be cut mid-number ("420" of 4200): skipped, the other line still reads
+    Check(ParseCpuInfoMhz("cpu MHz : 3600\ncpu MHz : 420") == 3600.0,
           "/proc/cpuinfo: a cut mid-line number is skipped");
 
     Check(!ParseCpuInfoMhz("processor : 0\nmodel name : ARM\n").has_value(),

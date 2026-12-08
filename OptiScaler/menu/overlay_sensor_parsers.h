@@ -79,9 +79,9 @@ inline void KeepHottest(std::optional<double>& hottest, double value)
         hottest = value;
 }
 
-// The mean of /proc/cpuinfo's per-CPU "cpu MHz" lines, or nothing. A line cut short or an unparsable number is
-// skipped; the kernel has no single effective-frequency counter like Windows' PDH. Text parsing is here so the host
-// test can feed it without Wine or a real /proc.
+// The mean of /proc/cpuinfo's per-CPU "cpu MHz" lines, or nothing. An unparsable number and a last line
+// without its line end (it may be cut inside the number) are skipped; the kernel has no single effective-frequency
+// counter like Windows' PDH. Text parsing is here so the host test can feed it without Wine or a real /proc.
 inline std::optional<double> ParseCpuInfoMhz(std::string_view text)
 {
     double sum = 0.0;
@@ -91,7 +91,10 @@ inline std::optional<double> ParseCpuInfoMhz(std::string_view text)
     while ((pos = text.find("cpu MHz", pos)) != std::string_view::npos)
     {
         const size_t lineEnd = text.find('\n', pos);
-        const auto line = text.substr(pos, lineEnd == std::string_view::npos ? std::string_view::npos : lineEnd - pos);
+        if (lineEnd == std::string_view::npos)
+            break;
+
+        const auto line = text.substr(pos, lineEnd - pos);
         const size_t colon = line.find(':');
 
         if (colon != std::string_view::npos)
@@ -111,9 +114,6 @@ inline std::optional<double> ParseCpuInfoMhz(std::string_view text)
                 count++;
             }
         }
-
-        if (lineEnd == std::string_view::npos)
-            break;
 
         pos = lineEnd + 1;
     }
@@ -361,6 +361,11 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
         return found;
     }
 
+    // "CPU clock" is the whole CPU's; entries named otherwise ("CPU1 clock") are single cores, whatever the order
+    std::optional<double> cpuClock;
+    double coreClockSum = 0.0;
+    int coreClockCount = 0;
+
     for (uint32_t i = 0; i < hdr->entryCount; ++i)
     {
         const auto* e = view.At<MAHMEntry>((size_t) hdr->headerSize + (size_t) i * hdr->entrySize);
@@ -410,14 +415,29 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
                 found.cpu = true;
             }
 
-            // Afterburner's CPU clock is the whole CPU's, unlike its per-core temperatures
-            if (wantClock && e->srcId == srcCpuClock && e->gpu == 0xFFFFFFFFu && !cpu->clockMhz.has_value() &&
-                e->data < 100000.0f)
+            if (wantClock && e->srcId == srcCpuClock && e->gpu == 0xFFFFFFFFu && e->data < 100000.0f)
             {
-                cpu->clockMhz = e->data;
-                found.cpu = true;
+                if (Equals(e->srcName, "CPU clock"))
+                {
+                    cpuClock = e->data;
+                }
+                else
+                {
+                    coreClockSum += e->data;
+                    coreClockCount++;
+                }
             }
         }
+    }
+
+    // Only the cores' clocks shown: their mean
+    if (!cpuClock.has_value() && coreClockCount > 0)
+        cpuClock = coreClockSum / coreClockCount;
+
+    if (cpu != nullptr && cpuClock.has_value() && !cpu->clockMhz.has_value())
+    {
+        cpu->clockMhz = cpuClock;
+        found.cpu = true;
     }
 
     // Only the cores' temperatures shown

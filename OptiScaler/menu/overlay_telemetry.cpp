@@ -845,7 +845,7 @@ inline std::optional<std::string> ReadLine(const std::wstring& path)
     return line;
 }
 
-// A whole (small) text file, /proc/cpuinfo is a few KB
+// A whole text file up to about 1 MB: /proc/cpuinfo is 1-2 KB per logical CPU
 inline std::optional<std::string> ReadWhole(const std::wstring& path)
 {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
@@ -1131,6 +1131,7 @@ inline ClockReading QueryClock()
     static uint64_t lastCollectTick = 0;
 
     constexpr uint64_t kMinSampleMs = 250;
+    constexpr uint64_t kMaxSampleMs = 2000; // Longer than this the row was off: the mean over that time is not "now"
 
     if (!initialized)
     {
@@ -1155,11 +1156,6 @@ inline ClockReading QueryClock()
             {
                 addCounter(query, L"\\Processor Information(_Total)\\Processor Frequency", 0, &cFreq);
                 addCounter(query, L"\\Processor Information(_Total)\\% Processor Performance", 0, &cPerf);
-
-                // The first collect only seeds the counters. Reading them here against this one gives a sample over
-                // microseconds, which on a Ryzen 7 varied from 2970 to 5670 MHz across identical starts.
-                if (collect(query) == 0)
-                    lastCollectTick = GetTickCount64();
             }
         }
     }
@@ -1168,11 +1164,28 @@ inline ClockReading QueryClock()
         return {};
 
     const uint64_t nowTick = GetTickCount64();
-    if (lastCollectTick == 0 || nowTick - lastCollectTick < kMinSampleMs)
+
+    // The first collect, or the first after the row was off, only seeds the counters. Reading them right after it gives
+    // a sample over microseconds, which on a Ryzen 7 varied from 2970 to 5670 MHz across identical starts. A failed
+    // one is tried again on the next poll, and the other sources may fill in until it works.
+    if (lastCollectTick == 0 || nowTick - lastCollectTick > kMaxSampleMs)
+    {
+        lastCollectTick = 0;
+        if (collect(query) != 0)
+            return {};
+
+        lastCollectTick = nowTick;
+        return { ClockStatus::NotReady, 0.0 };
+    }
+
+    if (nowTick - lastCollectTick < kMinSampleMs)
         return { ClockStatus::NotReady, 0.0 };
 
     if (collect(query) != 0)
+    {
+        lastCollectTick = 0;
         return {};
+    }
 
     lastCollectTick = nowTick;
 
@@ -1428,7 +1441,7 @@ inline CpuMetrics PollCpu(const GpuInformation& gpuInfo, bool wantClock)
     }
 
     // 4. An AMD APU's clock through ADL2, only when PDH had nothing. PollPmLog's 250 ms cache makes this cheap.
-    if (wantClock && !out.clockMhz.has_value() && gpuInfo.vendorId == VendorId::AMD)
+    if (wantClock && !out.clockMhz.has_value() && !pdhNotReady && gpuInfo.vendorId == VendorId::AMD)
     {
         Adl::ADLPMLogDataOutput pmLog {};
         if (Adl::PollPmLog(gpuInfo.deviceId, pmLog))
