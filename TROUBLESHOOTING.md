@@ -155,6 +155,10 @@ isn't listed there is on its default. If the player also uploads `OptiScaler.ini
 - Should be fixed in v0.1.41 (not yet confirmed by a player): update. A crash later in the game, after a freeze, is a different problem and not solved yet: send
   the developers the log.
 
+### Black screen or freeze at the first DLSS frame, only on some starts (seen in NBA 2K27)
+- Applies to v0.1.41 in games that use NVIDIA Streamline. `OptiScaler.log` grows very fast while the screen stays black.
+- Should be fixed in v0.1.42 (not yet confirmed in a game): update. On v0.1.41, close the game and start it again.
+
 ### Assassin's Creed (Odyssey, Unity, Syndicate) shows a D3D11CreateDevice error at start
 - Fixed for these games by a built-in quirk. For any other game with this error: `[Hooks] D3D11FeatureLevelElevation = false`.
 
@@ -221,6 +225,11 @@ isn't listed there is on its default. If the player also uploads `OptiScaler.ini
 ### Finished Picture flickers or is skipped with the game's own DLSS Frame Generation and an FG Nvngx replacement — Not solved yet
 - Seen in Forza Horizon 6 with `FGInput = nvngxfg` and a replacement (FFX, or the MFGUnlocker plugin).
 - Workaround: set the FG Nvngx replacement to none, or turn the game's frame generation off and use OptiScaler's own.
+
+### The NVFP4, INT8 and FP8 kernel sets are grey on the Kernels page
+- Expected until their files are there: they need the `nvfp4` folder of wilsjo2's OptiScaler NR v0.10.3.2. The steps are in
+  `INSTALL-DLSSNR.md`. The page says when the folder is missing, is another version, or the card cannot run the set.
+- They run only the passes on Preset A.
 
 ### DLSS-NR seems to do nothing on an SDR game
 - Applies to builds before v0.1.30 with `[DlssNr] ColourEncoding = 1` (forced Linear HDR) on a normal SDR game. Set
