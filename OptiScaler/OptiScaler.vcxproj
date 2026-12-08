@@ -869,6 +869,14 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\f5lut\F5Lut_Dx11.h" />
     <ClInclude Include="shaders\f5lut\F5Lut_Dx12.h" />
     <ClInclude Include="shaders\f5lut\F5Lut_Vk.h" />
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Common.h" />
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Dx11.h" />
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Dx12.h" />
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Vk.h" />
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_Shader.h" />
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_Shader_Dx11.h" />
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_Shader_Vk.h" />
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_anyformat_Shader_Vk.h" />
     <ClInclude Include="shaders\dlssnr\precompile\dlssnr_lut_Shader_Dx11.h" />
     <ClInclude Include="State.h" />
     <ClInclude Include="upscalers\xess\XeSSFeature_Dx11on12.h" />
@@ -1313,6 +1321,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="shaders\f5lut\F5Lut_Dx11.cpp" />
     <ClCompile Include="shaders\f5lut\F5Lut_Dx12.cpp" />
     <ClCompile Include="shaders\f5lut\F5Lut_Vk.cpp" />
+    <ClCompile Include="shaders\fakehdr\FakeHdr_Dx11.cpp" />
+    <ClCompile Include="shaders\fakehdr\FakeHdr_Dx12.cpp" />
+    <ClCompile Include="shaders\fakehdr\FakeHdr_Vk.cpp" />
     <ClCompile Include="upscalers\xess\XeSSFeature_Vk.cpp" />
     <ClCompile Include="Util.cpp" />
     <ClCompile Include="version_check.cpp" />

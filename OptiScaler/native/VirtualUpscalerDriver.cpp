@@ -221,6 +221,9 @@ bool VirtualUpscalerDriver::CreateFeature(ID3D12GraphicsCommandList* cmd, const 
         return false;
     }
 
+    // NativeDriver applies Fake HDR to the picture before this runs, whether the backend evaluates it or not
+    feature->FakeHdrHostedOutside = true;
+
     _feature = std::move(feature);
     g_virtualFeature = _feature.get();
     return true;

@@ -779,6 +779,20 @@ bool Config::Reload(std::filesystem::path iniPath)
             MotionSharpnessDebug.set_from_config(readBool("CAS", "SharpenerDebug"));
         }
 
+        // Fake HDR
+        {
+            FakeHdrEnabled.set_from_config(readBool("FakeHDR", "Enabled"));
+
+            if (auto setting = readFloat("FakeHDR", "Power"); setting.has_value())
+                FakeHdrPower.set_from_config(std::clamp(setting.value(), 0.0f, 8.0f));
+
+            if (auto setting = readFloat("FakeHDR", "Radius1"); setting.has_value())
+                FakeHdrRadius1.set_from_config(std::clamp(setting.value(), 0.0f, 8.0f));
+
+            if (auto setting = readFloat("FakeHDR", "Radius2"); setting.has_value())
+                FakeHdrRadius2.set_from_config(std::clamp(setting.value(), 0.0f, 8.0f));
+        }
+
         // Magnifier
         {
             MagnifierEnabled.set_from_config(readBool("Magnifier", "Enabled"));
@@ -2847,6 +2861,14 @@ bool Config::SaveIni()
 
         ini.SetValue("CAS", "SharpenerDebug",
                      GetBoolValue(Instance()->MotionSharpnessDebug.value_for_config()).c_str());
+    }
+
+    // Fake HDR
+    {
+        ini.SetValue("FakeHDR", "Enabled", GetBoolValue(Instance()->FakeHdrEnabled.value_for_config()).c_str());
+        ini.SetValue("FakeHDR", "Power", GetFloatValue(Instance()->FakeHdrPower.value_for_config()).c_str());
+        ini.SetValue("FakeHDR", "Radius1", GetFloatValue(Instance()->FakeHdrRadius1.value_for_config()).c_str());
+        ini.SetValue("FakeHDR", "Radius2", GetFloatValue(Instance()->FakeHdrRadius2.value_for_config()).c_str());
     }
 
     // Magnifier

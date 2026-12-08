@@ -6,6 +6,7 @@
 #include <shaders/output_scaling/OS_Vk.h>
 #include <shaders/magnifier/Magnifier_Vk.h>
 #include <shaders/f5lut/F5Lut_Vk.h>
+#include <shaders/fakehdr/FakeHdr_Vk.h>
 #include <shaders/resource_copy/RC_Vk.h>
 #include <nvsdk_ngx_vk.h>
 
@@ -36,6 +37,7 @@ class IFeature_Vk : public virtual IFeature
     std::unique_ptr<RCAS_Vk> RCAS = nullptr;
     std::unique_ptr<Magnifier_Vk> Magnifier = nullptr;
     std::unique_ptr<F5Lut_Vk> F5Lut = nullptr;
+    std::unique_ptr<FakeHdr_Vk> FakeHdr = nullptr;
 
     // Created on the first view that doesn't start at (0, 0)
     std::array<std::unique_ptr<ResourceCopy_Vk>, (size_t) SubrectSlot::Count> SubrectCopy;

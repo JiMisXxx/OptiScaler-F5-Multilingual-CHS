@@ -2333,6 +2333,17 @@
     <ClCompile Include="dlssnr\DlssNr_GpuLifetime.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="dlssnr\ModelTap.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="dlssnr\DlssNr_AllocatorEpochs.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Common.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Dx11.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Dx12.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\fakehdr\FakeHdr_Vk.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_Shader.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_Shader_Dx11.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_Shader_Vk.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\fakehdr\precompile\FakeHdr_anyformat_Shader_Vk.h"><Filter>Header Files</Filter></ClInclude>
+    <ClCompile Include="shaders\fakehdr\FakeHdr_Dx11.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="shaders\fakehdr\FakeHdr_Dx12.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="shaders\fakehdr\FakeHdr_Vk.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="shaders\dlssnr\superior\HostResolve.hlsli"><Filter>Header Files</Filter></ClInclude>

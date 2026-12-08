@@ -7684,6 +7684,70 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
     bool rcasEnabled = false;
 
+    // Fake HDR is a look on the finished picture, so it needs one being rendered: an upscaler's
+    // pipeline or the native F5Low producer presenting it. Native motion alone (guides only, no
+    // native input and no native upscaler) produces no picture of ours, so the section stays
+    // hidden rather than showing controls that do nothing.
+    const bool fakeHdrActive =
+        (currentFeature != nullptr && !currentFeature->IsFrozen()) ||
+        (config->DlssNrNativeMotion.value_or_default() &&
+         (config->DlssNrNativeInput.value_or_default() || config->DlssNrNativeUpscaler.value_or_default()));
+
+    if (fakeHdrActive)
+    {
+        // FAKE HDR ─────────────────
+        ImGui::SeparatorText("Fake HDR");
+
+        if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Enabled##fakehdr", &fakeHdr))
+            config->FakeHdrEnabled = fakeHdr;
+
+        ShowHelpMarker("A look for SDR screens: a soft contrast curve plus a small local bloom,\n"
+                       "from the classic FakeHDR ReShade shader.\n\n"
+                       "With a w/ Dx12 upscaler in a D3D11 or Vulkan game it runs last,\n"
+                       "after F5LUT and Neural Rendering. Elsewhere: after sharpening, before F5LUT.\n"
+                       "Also works when the game renders in linear HDR: the look is applied\n"
+                       "in display space and highlights above white are preserved.\n\n"
+                       "On the native path an HDR10 (PQ) picture is skipped: the look expects\n"
+                       "linear or display values, not PQ.\n\n"
+                       "On Vulkan, skipped when the output needs a storage-write feature\n"
+                       "the game did not enable.");
+
+        ImGui::BeginDisabled(!config->FakeHdrEnabled.value_or_default());
+
+        float fakeHdrPower = config->FakeHdrPower.value_or_default();
+        if (ImGui::SliderFloat("Power", &fakeHdrPower, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrPower = std::clamp(fakeHdrPower, 0.0f, 8.0f);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrpower"))
+            config->FakeHdrPower.reset();
+
+        ShowHelpMarker("Strength of the contrast curve. 1.3 is the shader's default;\n"
+                       "higher values make the look much more obvious.");
+
+        float fakeHdrRadius1 = config->FakeHdrRadius1.value_or_default();
+        if (ImGui::SliderFloat("Radius 1", &fakeHdrRadius1, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrRadius1 = std::clamp(fakeHdrRadius1, 0.0f, 8.0f);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrradius1"))
+            config->FakeHdrRadius1.reset();
+
+        float fakeHdrRadius2 = config->FakeHdrRadius2.value_or_default();
+        if (ImGui::SliderFloat("Radius 2", &fakeHdrRadius2, 0.0f, 8.0f, "%.2f"))
+            config->FakeHdrRadius2 = std::clamp(fakeHdrRadius2, 0.0f, 8.0f);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Reset##fakehdrradius2"))
+            config->FakeHdrRadius2.reset();
+
+        ShowHelpMarker("Radii of the two bloom rings, in pixels. Defaults are 0.79 and 0.87.\n"
+                       "The look uses the difference between the rings, so separate them\n"
+                       "to make the bloom more visible.");
+
+        ImGui::EndDisabled();
+    }
+
     if (currentFeature != nullptr && !currentFeature->IsFrozen())
     {
         // SHARPNESS -----------------------------

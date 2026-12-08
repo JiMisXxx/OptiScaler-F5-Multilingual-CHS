@@ -11,11 +11,15 @@
 #include <framegen/OpticalMotionFg_Dx12.h>
 #include <framegen/xefg/XeFG_ShownRate.h>
 #include <native/FpsLog.h>
+#include <shaders/fakehdr/FakeHdr_Dx12.h>
+
+#include "GpuMarker.h"
 
 #include <imgui/imgui.h>
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace native
 {
@@ -24,6 +28,14 @@ namespace
 {
 constexpr float kPreviewMaxSpeed = 24.0f; // pixels per frame that show as full brightness
 } // namespace
+
+// Only runs at exit (the drivers are statics): the look's pass is leaked, not torn down under the loader lock
+NativeDriver::~NativeDriver() { _fakeHdr.release(); }
+
+NativeDriver::NativeDriver(const char* tag, const char* readyNote, bool opticalForGame)
+    : _tag(tag), _readyNote(readyNote), _opticalForGame(opticalForGame)
+{
+}
 
 void NativeDriver::ReleaseVirtualUpscaler()
 {
@@ -247,6 +259,14 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     NativeProducer::Options options;
     options.apply = !forGame && (useVirtualUpscaler || Config::Instance()->DlssNrNativeInput.value_or_default());
     options.guidesOnly = forGame;
+
+    // The look on the finished picture, whichever consumer runs on it. The virtual upscaler's backend usually does not
+    // evaluate the picture (VirtualUpscalerMode.h) and would take PQ for display values, so its own pass is off
+    // (FakeHdrHostedOutside). MotionSource=optical (guides only) leaves the look to the game's upscaler call.
+    if (options.apply)
+        options.fakeHdr = [this](ID3D12GraphicsCommandList* list, ID3D12Resource* picture,
+                                 D3D12_RESOURCE_STATES pictureState, ColorSpace space)
+        { return ApplyFakeHdr(list, picture, pictureState, space); };
     options.flowPreview = flowPreview;
     options.previewMaxSpeed = kPreviewMaxSpeed;
     options.previewView = flowPreviewView;
@@ -450,6 +470,9 @@ bool NativeDriver::EnsureProducer(ID3D12Device* device)
         _virtualUpscaler = nullptr;
     }
 
+    // The look's pass does as well
+    _fakeHdr.reset();
+
     _producer = std::move(fresh);
     ApplyMotionProfile();
     LOG_INFO("{}: optical flow and trust mask ready{} (in {:.1f} ms, on the present thread)", _tag, _readyNote,
@@ -464,6 +487,90 @@ void NativeDriver::ApplyDepthLook()
     look.depthLinearize = config->DlssNrNativeDepthLinearize.value_or_default();
     look.depthMultiplier = config->DlssNrNativeDepthMultiplier.value_or_default();
     look.depthFarPlane = config->DlssNrNativeDepthFarPlane.value_or_default();
+}
+
+// The look on the finished native picture (Fake HDR), on the producer's list, right after the picture is back
+// in the state the game expects and before the consumer runs on it. The game's picture can be read but not
+// written as a UAV, so the look is rendered into our own buffer and copied back; the picture is left in
+// `pictureState`.
+bool NativeDriver::ApplyFakeHdr(ID3D12GraphicsCommandList* list, ID3D12Resource* picture,
+                                D3D12_RESOURCE_STATES pictureState, ColorSpace space)
+{
+    if (_producer == nullptr || !Config::Instance()->FakeHdrEnabled.value_or_default() || picture == nullptr)
+        return false;
+
+    // The picture's colour space decides the branch (FakeHdr_Common.h): scRGB is the linear one (1.0 = 80 nits)
+    // and takes the display-space look at its own white; PQ is not linear and has no white point to decode it
+    // against on this path, so the look is skipped on it (the menu says so). The native picture has no game
+    // exposure to read, so the white stays 1.0 and the highlights above it are carried through unchanged.
+    const auto lookSpace = space == ColorSpace::ScRgb ? FakeHdrColourSpace::ScRgb
+                           : space == ColorSpace::Pq  ? FakeHdrColourSpace::Pq
+                                                      : FakeHdrColourSpace::Srgb;
+
+    if (!FakeHdrAppliesTo(lookSpace))
+    {
+        static bool saidPq = false;
+        if (!std::exchange(saidPq, true))
+            LOG_WARN("[FakeHDR] native F5Low: the picture is HDR10 (PQ), the look is skipped on it");
+        return false;
+    }
+
+    if (_fakeHdr == nullptr)
+        _fakeHdr = std::make_unique<FakeHdr_Dx12>("FakeHDR", _producer->Device());
+
+    GpuMarkers::Mark(list, L"F5Low: Fake HDR");
+
+    const auto transitionPicture = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        if (before == after)
+            return;
+
+        D3D12_RESOURCE_BARRIER b {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = picture;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+        list->ResourceBarrier(1, &b);
+    };
+
+    bool created = _fakeHdr->CreateBufferResource(_producer->Device(), picture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    if (!created || !_fakeHdr->CanRender())
+    {
+        static bool said = false;
+        if (!std::exchange(said, true))
+            LOG_WARN("[FakeHDR] native F5Low: could not prepare the intermediate buffer, the look is turned off");
+
+        // Not tried again every frame (a picture format that cannot be a UAV fails each time)
+        Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
+        return false;
+    }
+
+    auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
+                                         Config::Instance()->FakeHdrRadius1.value_or_default(),
+                                         Config::Instance()->FakeHdrRadius2.value_or_default());
+    settings.LinearInput = FakeHdrIsLinearInput(lookSpace);
+
+    transitionPicture(pictureState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    const bool dispatched = _fakeHdr->Dispatch(list, picture, _fakeHdr->Buffer(), settings);
+
+    if (dispatched)
+    {
+        _fakeHdr->SetBufferState(list, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transitionPicture(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(picture, _fakeHdr->Buffer());
+        transitionPicture(D3D12_RESOURCE_STATE_COPY_DEST, pictureState);
+        _fakeHdr->SetBufferState(list, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    else
+    {
+        Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
+        transitionPicture(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pictureState);
+    }
+
+    return dispatched;
 }
 
 bool NativeDriver::RunFlowOnGameGuides(IFrameSource& source, const FrameInput& input, bool continues,
