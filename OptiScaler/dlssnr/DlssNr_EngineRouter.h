@@ -17,6 +17,7 @@
 #include "DlssNr_EngineRules.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -60,6 +61,9 @@ struct Plugin
     // DLL loaded at once). Any number that is the same for the same DLL and different for another one.
     uintptr_t id = 0;
     bool reuse = true; // the plugin can skip the ViT run (EngineRules::KindHasReuse of its kind)
+    // Every weights name the plugin used stays on the GPU until its device objects are released (INT8 and FP8: hundreds
+    // of MB each), so a create with other weights waits for them to go (HoldCreate)
+    bool holdsWeights = false;
     // Optional: sets aside the buffers of Model resolutions no feature uses any more (returns a ticket, 0 = nothing)
     // and frees what a ticket set aside once the GPU is done with every list recorded before it was handed out
     unsigned long long (*retireIdle)(ID3D12Device*, unsigned keep, unsigned recent) = nullptr;
@@ -106,6 +110,10 @@ struct OwnedDevice
     ID3D12Device* device = nullptr;
     Plugin plugin;
 };
+
+// How long a create waits for the old weights to leave the GPU before it runs anyway (a feature of the plugin that the
+// game keeps alive would otherwise hold it for ever)
+constexpr std::chrono::milliseconds kHoldLimit { 3000 };
 
 // The router never holds its lock across a call into the engine or the forwarder: a create or an evaluation can take a
 // long time, and the menu reads these answers every frame.
@@ -209,6 +217,9 @@ class Router
             // it, and the caller releases them behind the fence (TakeDevices)
             if (useEngine && device != nullptr && _devices.emplace(DeviceKey(plugin.id, device), plugin).second)
                 insertedDevice = true;
+            // The weights are noted before the create too: a create that fails half way may have uploaded them
+            if (useEngine && device != nullptr)
+                _deviceWeights[DeviceKey(plugin.id, device)].insert(weights);
         }
         if (useEngine)
         {
@@ -309,9 +320,13 @@ class Router
         {
             _lastError = error;
             // This frame passes through; from now on Base runs (the next create goes to the forwarder). Neural
-            // Rendering itself stays on.
-            NoteFailureLocked(error);
-            _evalFailed = true;
+            // Rendering itself stays on. Only the plugin that is current now decides that: a parked feature of an
+            // earlier set failing says nothing about the set the player runs
+            if (plugin.id == _plugin.id)
+            {
+                NoteFailureLocked(error);
+                _evalFailed = true;
+            }
             if (it != _features.end())
             {
                 it->second.save.reset();
@@ -391,17 +406,71 @@ class Router
         std::lock_guard<std::mutex> lock(_m);
         return FeaturesOnLocked(device, pluginId);
     }
-    // The same for the plugin that is current now
-    size_t FeaturesOnDevice(ID3D12Device* device)
-    {
-        std::lock_guard<std::mutex> lock(_m);
-        return FeaturesOnLocked(device, _plugin.id);
-    }
-    // Features the engine made that are alive (a parked one counts until its release runs)
+    // Features the current plugin made that are alive (a parked one counts until its release runs). The menu asks "is
+    // the engine of the set the player runs doing something", so features of an earlier set's plugin do not count.
     size_t EngineFeatures()
     {
         std::lock_guard<std::mutex> lock(_m);
+        size_t n = 0;
+        for (const auto& f : _features)
+            n += f.second.plugin.id == _plugin.id ? 1 : 0;
+        return n;
+    }
+    // Every feature of every plugin that is alive
+    size_t AllEngineFeatures()
+    {
+        std::lock_guard<std::mutex> lock(_m);
         return _features.size();
+    }
+    // Before a create: true while the create should wait. The create would run on a plugin that keeps every weights
+    // name it used on the GPU (Plugin::holdsWeights), this device holds other weights of it, and its objects of the
+    // device are not released yet (DeviceReleased). The caller skips the pass for the frame and asks again; after
+    // kHoldLimit it gets false so a feature the game keeps alive cannot hold the pass off for ever (counted in
+    // HoldsGivenUp).
+    bool HoldCreate(ID3D12Device* device, int preset,
+                    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+                    std::chrono::milliseconds limit = kHoldLimit)
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        const bool engine = EngineRules::PassUsesEngine(_latched, _ready, (unsigned) preset);
+        bool needed = false;
+        if (engine && _plugin.holdsWeights && device != nullptr)
+        {
+            const auto it = _deviceWeights.find(DeviceKey(_plugin.id, device));
+            needed = it != _deviceWeights.end() && !it->second.empty() && it->second.count(_weights) == 0;
+        }
+        if (!needed)
+        {
+            _holding = false;
+            return false;
+        }
+        if (!_holding)
+        {
+            _holding = true;
+            _holdSince = now;
+            _holdGaveUp = false;
+        }
+        if (now - _holdSince > limit)
+        {
+            if (!_holdGaveUp)
+            {
+                _holdGaveUp = true;
+                ++_holdsGivenUp;
+            }
+            return false;
+        }
+        return true;
+    }
+    unsigned HoldsGivenUp()
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        return _holdsGivenUp;
+    }
+    // A plugin released its objects of a device (nr_engine_release_device): the weights it held there are gone
+    void DeviceReleased(const OwnedDevice& owned)
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        _deviceWeights.erase(DeviceKey(owned.plugin.id, owned.device));
     }
     // The devices an engine feature was made on, one entry per plugin and device, handed over once (each had one
     // reference taken); the caller has each plugin release its objects of the device (nr_engine_release_device) when
@@ -569,7 +638,11 @@ class Router
     int _weights = 0;
     EvalHints _hints;
     std::map<void*, Feature> _features;
-    std::map<std::pair<uintptr_t, ID3D12Device*>, Plugin> _devices; // (plugin id, device) -> that plugin
+    std::map<std::pair<uintptr_t, ID3D12Device*>, Plugin> _devices;              // (plugin id, device) -> that plugin
+    std::map<std::pair<uintptr_t, ID3D12Device*>, std::set<int>> _deviceWeights; // weights each plugin keeps per device
+    bool _holding = false, _holdGaveUp = false;
+    std::chrono::steady_clock::time_point _holdSince {};
+    unsigned _holdsGivenUp = 0;
     std::vector<Retired> _retired;
     std::string _reason, _lastError;
     bool _failedEarlier = false, _lastEngineCall = false, _everRan = false, _evalFailed = false;

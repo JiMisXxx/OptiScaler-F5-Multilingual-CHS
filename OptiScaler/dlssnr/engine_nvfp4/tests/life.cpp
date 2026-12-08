@@ -827,6 +827,151 @@ static void SetupRouter(DlssNr::EngineRouter::Router& router, int set)
     router.SetWeights(set);
 }
 
+// weights: the Router's hold across a change of weights (Router::HoldCreate / DeviceReleased). A plugin that keeps each
+// weights name on the GPU (INT8, FP8) must see the old weights leave before the new ones load, and nothing may grow:
+// first..first+count-1, then the first again, a feature each. --set is the first weights number (INT8 1, FP8 5) and
+// --rounds how many weights follow it (INT8 4, FP8 2).
+static int ModeWeights(Gpu& g, const wchar_t* pack, int first0, int count, int kind, UINT w, UINT h, int frames)
+{
+    using namespace DlssNr::EngineRouter;
+    std::vector<float> pic;
+    Picture(w, h, pic);
+    auto colour =
+        Tex(g, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    Upload(g, colour.Get(), Pack(pic, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT), D3D12_RESOURCE_STATE_COPY_DEST,
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto motion = Tex(g, w, h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    Upload(g, motion.Get(), std::vector<uint8_t>((size_t) w * h * 4, 0), D3D12_RESOURCE_STATE_COPY_DEST,
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto output = Tex(g, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    Router router;
+    SetupRouter(router, first0);
+    // INT8 and FP8 keep every weights name they used until the set's objects of the device are released
+    Plugin plugin = router.GetPlugin();
+    plugin.holdsWeights = kind == 1 || kind == 2;
+    router.SetPlugin(plugin);
+    router.SetState(true, true, pack);
+
+    std::vector<int> order;
+    for (int i = 0; i < count; ++i)
+        order.push_back(first0 + i);
+    order.push_back(first0);
+    const UINT64 base = g.Memory();
+    UINT64 warm = 0;
+    double worst = 0;
+    int fails = 0;
+    bool first = true;
+    for (size_t s = 0; s < order.size(); ++s)
+    {
+        router.SetWeights(order[s]);
+        // right after a change the hold must be on (when the plugin holds weights and a device still carries others)
+        const bool hold = router.HoldCreate(g.dev.Get(), 1);
+        const bool expect = plugin.holdsWeights && !first;
+        if (hold != expect)
+        {
+            printf("weights %d: HoldCreate returned %d, expected %d\n", order[s], (int) hold, (int) expect);
+            ++fails;
+        }
+        if (hold)
+        {
+            // what the pipeline does a few frames later: the old feature is gone and the GPU is done with it
+            for (const auto& owned : router.TakeDevices())
+            {
+                Eng::releaseDevice(owned.device);
+                router.DeviceReleased(owned);
+            }
+            if (router.HoldCreate(g.dev.Get(), 1))
+            {
+                printf("weights %d: the hold stays after the device was released\n", order[s]);
+                ++fails;
+            }
+        }
+        first = false;
+        std::deque<Frame> flight;
+        void* feat =
+            router.Create(nullptr, nullptr, g.dev.Get(), nullptr, nullptr, w, h, 1, 1.f, 0, 1.f, 0.f, -1.f, 1, 1);
+        if (!feat || !router.Owns(feat))
+        {
+            printf("weights %d: create failed (%s)\n", order[s], router.LastError().c_str());
+            return 1;
+        }
+        for (int f = 1; f <= frames; ++f)
+        {
+            while (flight.size() >= 3)
+            {
+                g.WaitFor(flight.front().fence);
+                flight.pop_front();
+            }
+            Frame fr;
+            CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&fr.a)));
+            CHECK(
+                g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, fr.a.Get(), nullptr, IID_PPV_ARGS(&fr.l)));
+            router.SetHints({ 2, f, false });
+            const int rc =
+                router.Evaluate(fr.l.Get(), feat, nullptr, colour.Get(), nullptr, motion.Get(), output.Get(), w, h, w,
+                                h, w, h, 0, 0, 0, 0, 0, f == 1 ? 1 : 0, 1.f, 0, 1.f, 0.f, -1.f, 1, 1.f, 1.f);
+            if (rc != 1)
+            {
+                printf("weights %d frame %d failed: %s\n", order[s], f, router.LastError().c_str());
+                ++fails;
+                break;
+            }
+            fr.l->Close();
+            ID3D12CommandList* c[] = { fr.l.Get() };
+            g.q->ExecuteCommandLists(1, c);
+            fr.fence = g.Signal();
+            if (gWatched)
+                gWatched->store((int) DlssNr::EngineRules::SaveState::Done);
+            flight.push_back(std::move(fr));
+        }
+        g.WaitFor(g.Signal());
+        flight.clear();
+        router.Release(feat);
+        // the device stays noted until the pipeline hands it back: the next create must wait (checked at the top)
+        const UINT64 mem = g.Memory();
+        if (s == 0)
+            warm = mem;
+        worst = std::max(worst, ((double) mem - (double) warm) / 1048576.0);
+        printf("weights %d: ok | memory %+.1f MB vs before | errors so far %llu\n", order[s],
+               ((double) mem - (double) base) / 1048576.0, g.Errors(false));
+    }
+    for (const auto& owned : router.TakeDevices())
+    {
+        Eng::releaseDevice(owned.device);
+        router.DeviceReleased(owned);
+    }
+    // a hold that is never released gives up after its limit and says so
+    {
+        // the device carries the first weights: a create of the next ones has to wait
+        router.SetWeights(first0 + 1);
+        void* f2 =
+            router.Create(nullptr, nullptr, g.dev.Get(), nullptr, nullptr, w, h, 1, 1.f, 0, 1.f, 0.f, -1.f, 1, 1);
+        router.SetWeights(first0);
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool held = router.HoldCreate(g.dev.Get(), 1, t0);
+        const bool late = router.HoldCreate(g.dev.Get(), 1, t0 + std::chrono::milliseconds(4000));
+        if (f2 && plugin.holdsWeights && (!held || late || router.HoldsGivenUp() != 1))
+        {
+            printf("hold limit: held %d late %d gaveUp %u\n", (int) held, (int) late, router.HoldsGivenUp());
+            ++fails;
+        }
+        if (f2)
+        {
+            g.WaitFor(g.Signal());
+            router.Release(f2);
+        }
+        for (const auto& owned : router.TakeDevices())
+            Eng::releaseDevice(owned.device);
+    }
+    const UINT64 bad = g.Errors(true);
+    printf("RESULT weights: %zu changes; growth after the first at most %.1f MB (limit 16); D3D12 debug-layer errors "
+           "%llu; failures %d => %s\n",
+           order.size(), worst, bad, fails, (!fails && !bad && worst <= 16.0) ? "PASS" : "FAIL");
+    return (!fails && !bad && worst <= 16.0) ? 0 : 1;
+}
+
 // Reads a texture back as raw bytes (the texture is left in `state`)
 static std::vector<uint8_t> ReadTexture(Gpu& g, ID3D12Resource* tex, D3D12_RESOURCE_STATES state)
 {
@@ -1522,7 +1667,13 @@ static int ModeMulti(Gpu& g, const std::wstring& specs, UINT w, UINT h, int roun
         p.setKind = (decltype(p.setKind)) P("nr_engine_set_kind");
         p.releaseDevice = (decltype(p.releaseDevice)) P("nr_engine_release_device");
         if (p.setKind)
-            p.setKind(p.kind);
+        {
+            if (!p.setKind(p.kind))
+            {
+                printf("%ls refused kind %d: %s\n", p.dll.c_str(), p.kind, p.error ? p.error() : "");
+                return 1;
+            }
+        }
         else if (p.kind != 0)
         {
             printf("%ls has no nr_engine_set_kind\n", p.dll.c_str());
@@ -1679,7 +1830,14 @@ int wmain(int argc, wchar_t** argv)
         return 3;
     Eng::setLog(LogLine);
     if (Eng::setKind)
-        Eng::setKind(kind); // a plugin of another kind than NVFP4 is told which one it is, before anything else
+    {
+        // a plugin of another kind than NVFP4 is told which one it is, before anything else; a refusal ends the run
+        if (!Eng::setKind(kind))
+        {
+            fprintf(stderr, "the plugin refused kind %d: %s\n", kind, Eng::error());
+            return 3;
+        }
+    }
     else if (kind != 0)
     {
         fprintf(stderr, "this plugin has no nr_engine_set_kind\n");
@@ -1693,6 +1851,7 @@ int wmain(int argc, wchar_t** argv)
              : mode == L"mapped"  ? ModeMapped(g, pack.c_str(), set, w, h, frames)
              : mode == L"crop"    ? ModeCrop(g, pack.c_str(), set, w, h, frames)
              : mode == L"fail"    ? ModeFail(g, pack.c_str(), set, w, h)
+             : mode == L"weights" ? ModeWeights(g, pack.c_str(), set, rounds, kind, w, h, frames)
                                   : ModeLife(g, pack.c_str(), set, w, h, rounds, frames, reuse);
     fflush(stdout);
     ExitProcess(rc);

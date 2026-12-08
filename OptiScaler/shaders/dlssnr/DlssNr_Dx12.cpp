@@ -1313,6 +1313,7 @@ void ReleaseEngineDevice(const DlssNr::EngineRouter::OwnedDevice& owned)
     }
     if (owned.plugin.releaseDevice)
         owned.plugin.releaseDevice(dev);
+    DlssNr::Engine::Route().DeviceReleased(owned); // the weights it held there are gone
     // What was set aside for this device went with it: the tickets are void, their references are dropped here
     for (size_t n = DlssNr::Engine::Route().DropRetiredFor(dev, owned.plugin.id); n > 0; --n)
         dev->Release();
@@ -3121,10 +3122,11 @@ void LatchKernelSet(const Config& cfg)
     static bool adapterKnown = false;
     if (!adapterKnown && !DlssNr::KernelSet::Latched("").empty())
     {
-        const std::string gpuName = IdentifyGpu::getPrimaryGpu().name;
+        const auto gpu = IdentifyGpu::getPrimaryGpu();
+        const std::string gpuName = gpu.name;
         if (!gpuName.empty())
         {
-            DlssNr::Engine::SetAdapter(gpuName);
+            DlssNr::Engine::SetAdapter(gpuName, (unsigned) gpu.vendorId);
             adapterKnown = true;
         }
     }
@@ -5010,6 +5012,27 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
         SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
         SelectWeights(cfg, true);
+        // INT8 and FP8 keep each weights name on the GPU until the set's objects of the device are released (hundreds
+        // of MB): after a change of weights the new feature waits for the old ones to go, a few frames without the
+        // pass, instead of holding both. Bounded (Router::HoldCreate), and nothing here is a failure.
+        {
+            static bool holdLogged = false;
+            if (DlssNr::Engine::Route().HoldCreate(device, (int) PassPreset(cfg, 0)))
+            {
+                if (!holdLogged)
+                    LOG_INFO("DLSS-NR: waiting for the earlier {} weights to leave the GPU before the new ones load",
+                             DlssNr::Engine::LatchedLabel());
+                holdLogged = true;
+                device->Release();
+                return;
+            }
+            static unsigned gaveUpSeen = 0;
+            const unsigned gaveUp = DlssNr::Engine::Route().HoldsGivenUp();
+            if (gaveUp != gaveUpSeen)
+                LOG_WARN("DLSS-NR: the earlier weights did not leave the GPU in time; the new ones load beside them");
+            gaveUpSeen = gaveUp;
+            holdLogged = false;
+        }
         const auto tuning = TunedPass(cfg, 0);
         // Not at the same moment as a game's vkCreateDevice (native/DriverInitGate.h)
         native::DriverInitScope driverInit;

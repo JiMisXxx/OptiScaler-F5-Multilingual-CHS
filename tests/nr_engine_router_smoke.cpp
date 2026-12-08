@@ -137,6 +137,7 @@ template <int N> struct PluginStub
     static inline std::vector<int> modes;
     static inline int mode = 0;
     static inline unsigned long long ticket = 0;
+    static inline bool failEvals = false;
     static inline std::vector<void*> made;
     static void Reset()
     {
@@ -144,6 +145,7 @@ template <int N> struct PluginStub
         modes.clear();
         mode = 0;
         ticket = 0;
+        failEvals = false;
         made.clear();
     }
     static void* __cdecl Create(const wchar_t*, const wchar_t*, ID3D12Device*, ID3D12GraphicsCommandList*, void*,
@@ -164,7 +166,7 @@ template <int N> struct PluginStub
             ++failures;
         ++evals;
         modes.push_back(mode);
-        return 1;
+        return failEvals ? 0 : 1;
     }
     static void __cdecl Release(void* f)
     {
@@ -185,7 +187,7 @@ template <int N> struct PluginStub
         return ticket;
     }
     static void FreeRetired(ID3D12Device*, unsigned long long) { ++freed; }
-    static Plugin Make(bool reuse)
+    static Plugin Make(bool reuse, bool holdsWeights = false)
     {
         Plugin p;
         p.create = Create;
@@ -198,6 +200,7 @@ template <int N> struct PluginStub
         p.freeRetired = FreeRetired;
         p.id = (uintptr_t) N;
         p.reuse = reuse;
+        p.holdsWeights = holdsWeights;
         return p;
     }
 };
@@ -228,8 +231,8 @@ int main()
         PluginStub<2>::ticket = 6;
         void* fb = CreateOn(r, 1, dev);
         CHECK(PluginStub<2>::creates == 1 && PluginStub<1>::creates == 1);
-        CHECK(r.FeaturesOnDevice(dev, 1) == 1 && r.FeaturesOnDevice(dev, 2) == 1 && r.FeaturesOnDevice(dev) == 1);
-        CHECK(r.EngineFeatures() == 2);
+        CHECK(r.FeaturesOnDevice(dev, 1) == 1 && r.FeaturesOnDevice(dev, 2) == 1);
+        CHECK(r.EngineFeatures() == 1 && r.AllEngineFeatures() == 2); // the menu counts the current plugin only
         // the parked feature of the old plugin is still evaluated by it, the new one by the new plugin
         r.SetHints({ 2, 0, false });
         CHECK(Eval(r, fa) == 1 && PluginStub<1>::evals == 1 && PluginStub<2>::evals == 0);
@@ -268,6 +271,91 @@ int main()
         CHECK(!r.Owns(base) && PluginStub<1>::creates == 1 && PluginStub<2>::creates == 1);
         r.Release(base);
         CHECK(failures == 0);
+    }
+    // F9: a parked feature of an earlier plugin that fails does not turn the set that runs now into Base
+    {
+        Reset();
+        PluginStub<1>::Reset();
+        PluginStub<2>::Reset();
+        Router r;
+        r.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+        r.SetWatcher(Watcher, AddRef);
+        r.SetPlugin(PluginStub<1>::Make(true));
+        r.SetState(true, true, L"x");
+        void* fa = CreateOn(r, 1, dev);
+        r.SetPlugin(PluginStub<2>::Make(false));
+        r.SetState(true, true, L"y");
+        void* fb = CreateOn(r, 1, dev);
+        PluginStub<1>::failEvals = true;
+        CHECK(Eval(r, fa) == 0);
+        CHECK(r.WouldRun() && !r.TakeEvalFailure() && !r.FailedEarlier());
+        CHECK(Eval(r, fb) == 1 && r.WouldRun());
+        // the current plugin's own failure still does
+        PluginStub<2>::failEvals = true;
+        CHECK(Eval(r, fb) == 0);
+        CHECK(!r.WouldRun() && r.TakeEvalFailure() && r.FailedEarlier());
+        // the features of the old plugin do not make the menu say the engine runs
+        PluginStub<2>::failEvals = false;
+        r.Release(fb);
+        CHECK(r.EngineFeatures() == 0 && r.AllEngineFeatures() == 1);
+        r.Release(fa);
+    }
+    // F5: a plugin that keeps every weights name on the GPU holds a create with other weights back until its objects of
+    // the device are released; bounded, and never for the first create, the same weights, Base or a plugin that frees them
+    {
+        using namespace std::chrono;
+        Reset();
+        PluginStub<1>::Reset();
+        Router r;
+        r.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+        r.SetWatcher(Watcher, AddRef);
+        r.SetPlugin(PluginStub<1>::Make(false, true));
+        r.SetState(true, true, L"int8");
+        const auto t0 = steady_clock::time_point(seconds(100));
+        r.SetWeights(1);
+        CHECK(!r.HoldCreate(dev, 1, t0)); // nothing of this plugin on the device yet
+        void* a = CreateOn(r, 1, dev);
+        CHECK(!r.HoldCreate(dev, 1, t0));   // the same weights: nothing to wait for
+        CHECK(!r.HoldCreate(dev, 2, t0));   // Preset B is the forwarder's
+        r.SetWeights(2);
+        CHECK(!r.HoldCreate(dev, 0, t0));
+        CHECK(r.HoldCreate(dev, 1, t0));    // other weights, the old ones are still there
+        CHECK(r.HoldCreate(dev, 1, t0 + milliseconds(2900)));
+        // the pipeline parks the feature and its device; the GPU finishes; the plugin releases the device
+        const auto taken = r.TakeDevices();
+        CHECK(taken.size() == 1 && r.HoldCreate(dev, 1, t0 + milliseconds(2950)));
+        r.Release(a);
+        CHECK(r.TakeIdleDevices().empty()); // already taken above
+        CHECK(r.HoldCreate(dev, 1, t0 + milliseconds(2990))); // released the feature, not the device yet
+        r.DeviceReleased(taken[0]);
+        CHECK(!r.HoldCreate(dev, 1, t0 + milliseconds(3000)));
+        void* b = CreateOn(r, 1, dev);       // weights 2 now
+        CHECK(!r.HoldCreate(dev, 1, t0 + milliseconds(3100)) && r.HoldsGivenUp() == 0);
+        // a device given back (a feature lives there) keeps what it holds
+        r.SetWeights(3);
+        const auto again = r.TakeDevices();
+        CHECK(r.GiveBackDevice(again[0]) && r.HoldCreate(dev, 1, t0 + seconds(10)));
+        // the hold is bounded: a feature that never goes does not stop the pass for ever
+        CHECK(r.HoldCreate(dev, 1, t0 + seconds(12)));
+        CHECK(!r.HoldCreate(dev, 1, t0 + seconds(14)) && r.HoldsGivenUp() == 1);
+        CHECK(!r.HoldCreate(dev, 1, t0 + seconds(15)) && r.HoldsGivenUp() == 1); // counted once
+        // not needed any more (same weights as held), a later need starts a new wait
+        r.SetWeights(2);
+        CHECK(!r.HoldCreate(dev, 1, t0 + seconds(16)));
+        r.SetWeights(3);
+        CHECK(r.HoldCreate(dev, 1, t0 + seconds(17)));
+        r.Release(b);
+        // a plugin that frees its weights with the feature never holds
+        Router q;
+        q.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+        q.SetWatcher(Watcher, AddRef);
+        q.SetPlugin(PluginStub<1>::Make(true, false));
+        q.SetState(true, true, L"x");
+        q.SetWeights(1);
+        void* c = CreateOn(q, 1, dev);
+        q.SetWeights(2);
+        CHECK(!q.HoldCreate(dev, 1, t0));
+        q.Release(c);
     }
     // Tickets: made by one plugin, freed by that plugin's function even after another one is current
     {
@@ -308,7 +396,7 @@ int main()
         CHECK(g_fwdCreates == 1 && !r.Owns(f));
         r.SetState(true, true, L"C:\\pack\\nvfp4");
         void* g = CreateOn(r, 1, dev);
-        CHECK(g_engineCreates == 1 && r.Owns(g) && r.EngineFeatures() == 1 && r.FeaturesOnDevice(dev) == 1);
+        CHECK(g_engineCreates == 1 && r.Owns(g) && r.EngineFeatures() == 1 && r.FeaturesOnDevice(dev, 0) == 1);
         // the old Base feature still goes to the forwarder
         CHECK(Eval(r, f) == 1 && g_fwdEvals == 1);
         r.Release(f);
@@ -329,7 +417,7 @@ int main()
         CHECK(g_configuredWeights == 10 && g_configuredDir == L"C:\\pack\\nvfp4");
         CHECK(g_addRefs == 1); // one reference per device, not per feature
         void* a2 = CreateOn(r, 1, dev);
-        CHECK(g_addRefs == 1 && r.FeaturesOnDevice(dev) == 2);
+        CHECK(g_addRefs == 1 && r.FeaturesOnDevice(dev, 0) == 2);
         r.Release(a);
         r.Release(a2);
         r.Release(b);
@@ -345,7 +433,7 @@ int main()
         Setup(r);
         void* a = CreateOn(r, 1, dev);
         const auto taken = r.TakeDevices(); // what a park does while pass 1 is alive
-        CHECK(taken.size() == 1 && r.FeaturesOnDevice(dev) == 1);
+        CHECK(taken.size() == 1 && r.FeaturesOnDevice(dev, 0) == 1);
         CHECK(r.TakeIdleDevices().empty());
         CHECK(r.GiveBackDevice(taken[0])); // the router owns the reference again
         CHECK(r.TakeIdleDevices().empty()); // a feature still lives there
