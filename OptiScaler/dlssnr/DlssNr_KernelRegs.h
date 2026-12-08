@@ -6,8 +6,7 @@
 //  - a custom set's folder: reading and writing its recipe ("My <set>"),
 //  - the rows of the Parts card (what each part's kernels use, from the set's report and the compile cache),
 //  - the safe start (DlssNr_SafeStart.h): a custom set or an engine set (NVFP4, INT8, FP8) that did not get through its
-//  first 300
-//    frames last time is not applied.
+//    first 300 frames last time is not applied.
 //
 // Everything is edited only while Neural Rendering is off and used when it is turned on again; there is no apply
 // button. A change to the recipe is read by the forwarder at the next create.

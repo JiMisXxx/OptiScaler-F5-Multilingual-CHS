@@ -1,11 +1,13 @@
-nr_engine_nvfp4: the NVFP4, INT8 and FP8 Neural Rendering engines as a plugin DLL
+nr_engine_nvfp4 / nr_engine_fp8: the NVFP4, INT8 and FP8 Neural Rendering engines as plugin DLLs
 ==========================================================================================================
 
 What it is
-  A third party's host (wilsjo/, GPL-3.0, copied unmodified, v0.10.3.1, see wilsjo/SOURCE.txt) plus our shim (shim.cpp,
+  A third party's host (wilsjo/ and wilsjo_0103/, GPL-3.0, copied unmodified, see their SOURCE.txt) plus our shim (shim.cpp,
   vit_reuse.h). The host records one whole Model A pass on the caller's command list from kernels and weights the player
-  supplies. Three kinds, picked by nr_engine_set_kind (no call means NVFP4); one build serves all of them, the engine sets
-  carry a copy of the DLL under a name per kind:
+  supplies. Two builds of the same shim:
+    nr_engine_nvfp4.vcxproj  host v0.10.1 (wilsjo/): NVFP4 and INT8. Every NVFP4 / INT8 set has its own copy of this DLL.
+    nr_engine_fp8.vcxproj    host v0.10.3.1 (wilsjo_0103/ in front of the unchanged files of wilsjo/): FP8.
+  A plugin refuses a kind it is not built for (nr_engine_set_kind returns 0 and dlssnr_call_error says why).
     NVFP4  "nvfp4" pack folder (host4, swin4, split4, vit4, prepost4, modelA, ffn_v2.cubin, net4_set10/11.txt). RTX 50 only.
            Has the ViT bottleneck reuse (nr_engine_set_reuse); it works through that host's 4-bit pass hook.
     INT8   "int8" pack folder (modelA_i8.plan, int8_set<N>.bin/.txt). RTX 30 and newer. No reuse: every frame runs whole.
@@ -16,7 +18,9 @@ What it is
 Exports (C, __cdecl)
   dlssnr_call_create / dlssnr_call_evaluate_v2 / dlssnr_call_release / dlssnr_call_error
       the forwarder's own shapes (OptiScaler/dlssnr/forwarder/dlssnr_forwarder.cpp), so the pipeline calls them the same way
-  nr_engine_set_kind(kind)                  0 NVFP4, 1 INT8, 2 FP8; once, before the first create (refused after that)
+  nr_engine_set_kind(kind)                  0 NVFP4, 1 INT8, 2 FP8: the kind of this DLL, told before the first create. Returns 0
+                                            for a kind the build does not run, or a different kind once a feature exists.
+                                            Not called = NVFP4 (the first packs).
   nr_engine_configure(packDir, weightSet)   pack folder and weight set for the next create (NVFP4 0/10/11, INT8 1-4,
                                             FP8 5, 6)
   nr_engine_owns(feature)                   1 when this DLL made the feature (route evaluate / release by it)
@@ -30,7 +34,9 @@ Exports (C, __cdecl)
 
 Build (not part of OptiScaler.sln yet)
   MSBuild OptiScaler\dlssnr\engine_nvfp4\nr_engine_nvfp4.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=<repo root>\
-  -> x64\Release\nr_engine_nvfp4\nr_engine_nvfp4.dll
+  -> x64\Release\nr_engine_nvfp4\nr_engine_nvfp4.dll   (NVFP4 and INT8)
+  MSBuild OptiScaler\dlssnr\engine_nvfp4\nr_engine_fp8.vcxproj, same switches
+  -> x64\Release\nr_engine_fp8\nr_engine_fp8.dll   (FP8)
 
 GPU test (needs a GPU the kind supports and the pack folder; checks D3D12 debug layer errors and video memory)
   --kind nvfp4|int8|fp8 picks the engine; --mode run times GPU evaluations and prints the output CRC32 (--in a DX10 RGBA8
