@@ -95,6 +95,8 @@ void RenderMenu(::Config* config, float menuResScale, MenuPages::Page page);
 // Whether the Kernels page shows in the navigation: the forwarder has the kernel set exports and there is a set (or
 // one is chosen). Reads the folder at most every two seconds.
 bool KernelsPageVisible(::Config* config);
+// The Model weights card is on the Kernels page (true) or on the Passes page (false)
+bool WeightsCardOnKernelsPage(::Config* config);
 
 // The F5LUT page's card (the LUT stack graded after NR, or on the upscaler's output with NR off).
 void RenderF5LutCard(::Config* config, float menuResScale);

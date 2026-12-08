@@ -3124,7 +3124,7 @@ void LatchKernelSet(const Config& cfg)
     if ((latch.switched || latch.setChanged) && g_nr.failed)
         DlssNr::RetryAfterFailure();
     // The engine set (if the latched one is): read its manifest and check its files off the render thread. Does nothing
-    // when the latched set has not moved.
+    // when the latched set has not moved and the weights name still means the same weights.
     // (the name can still be empty at the first read: asked again until it is there; only a kernel or engine set
     // needs it, so a player without one never asks)
     static bool adapterKnown = false;
@@ -3142,7 +3142,7 @@ void LatchKernelSet(const Config& cfg)
     // engine the driver's own entry point before its files are checked
     DlssNr::Engine::SetDriverQuery((void*) NvApiHooks::o_NvAPI_QueryInterface);
     DlssNr::Engine::OnLatch(DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()),
-                            DlssNr::KernelSet::Root());
+                            DlssNr::KernelSet::Root(), cfg.DlssNrWeightsSetA.value_or_default());
 }
 
 // Several views found. The single view's model is kept: the game may switch back (an outside camera).
