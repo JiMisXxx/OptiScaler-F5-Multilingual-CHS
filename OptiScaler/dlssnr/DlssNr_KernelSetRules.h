@@ -110,10 +110,19 @@ inline bool PageVisible(bool exportsAvailable, size_t listedSets, const std::str
     return exportsAvailable && listedSets > 0;
 }
 
-// The Model weights card has one home: the Kernels page when that page shows, else the Passes page (a player without
-// kernel sets, an older forwarder or native Vulkan still has to be able to choose weights).
-inline bool WeightsCardOnKernelsPage(bool pageVisible) { return pageVisible; }
-inline bool WeightsCardOnPassesPage(bool pageVisible) { return !pageVisible; }
+// The Model weights card has one home: the Kernels page when that page shows and has a set that moves it (`usableSets`:
+// the ordinary sets and the Base pack, not the engine sets that every release carries), or a set is already chosen;
+// else the Passes page. A page that only holds engine sets that are not chosen (their folder may be missing, the GPU
+// may be refused) is there to say why; the weights card stays where a player without kernel sets, with an older
+// forwarder or on native Vulkan finds it.
+inline bool WeightsCardOnKernelsPage(bool pageVisible, size_t usableSets, const std::string& configured)
+{
+    return pageVisible && (usableSets > 0 || !IsBase(configured));
+}
+inline bool WeightsCardOnPassesPage(bool pageVisible, size_t usableSets, const std::string& configured)
+{
+    return !WeightsCardOnKernelsPage(pageVisible, usableSets, configured);
+}
 
 // The set Neural Rendering is latched to. It follows the setting whenever the switch is off or was flipped since the
 // last look (also when it went off and on again within one frame), and stays put while it is on.

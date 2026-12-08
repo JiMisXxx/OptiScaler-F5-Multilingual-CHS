@@ -11,6 +11,7 @@
 #include "DlssNr_StreamlinePicture.h"
 #include "DlssNr_SuperiorScaling.h"
 #include "ModelTap.h"
+#include <map>
 #include <shaders/dlssnr/DlssNr_SkinMask.h>
 #include <shaders/dlssnr/DlssNr_RegionLook.h>
 #include <shaders/dlssnr/DlssNr_SkinScatter.h>
@@ -817,15 +818,24 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
 // (the navigation asks every frame whether the Kernels page shows).
 static std::chrono::steady_clock::time_point g_folderScannedAt {}; // reset: scan at once (a set was just written)
 static size_t g_pageSets = 0;   // what the page counts as sets: the listed ones and the Base pack (host_kernels)
+static size_t g_usableSets = 0; // of those, the ones that move the weights card: ordinary sets and the Base pack
 static bool g_hostPack = false; // the folder called Base is the pack of the DLL's own kernels (host_kernels)
+// The engine sets that are listed but cannot be chosen, by folder name: their folder (files_from) is missing or another
+// version. Looked at by names and sizes only, together with the folder scan.
+static std::map<std::string, std::string> g_greyedSets;
+static std::string
+    g_scanWeights; // the Preset A weights name the files are looked at for (which weights files are needed)
+static std::string g_scannedWeights;
 static std::vector<std::string> KernelSetFolders()
 {
     static std::vector<std::string> names;
     auto& scannedAt = g_folderScannedAt;
     const auto now = std::chrono::steady_clock::now();
-    if (scannedAt != std::chrono::steady_clock::time_point {} && now - scannedAt < std::chrono::seconds(2))
+    if (scannedAt != std::chrono::steady_clock::time_point {} && now - scannedAt < std::chrono::seconds(2) &&
+        g_scannedWeights == g_scanWeights)
         return names;
     scannedAt = now;
+    g_scannedWeights = g_scanWeights;
     std::vector<DlssNr::KernelSetRules::Folder> found;
     std::error_code ec;
     // No throwing iteration: a folder that vanishes or cannot be read mid-scan ends the scan
@@ -848,19 +858,45 @@ static std::vector<std::string> KernelSetFolders()
     names = DlssNr::KernelSetRules::List(found);
     g_pageSets = DlssNr::KernelSetRules::PageSetCount(found);
     g_hostPack = DlssNr::KernelSetRules::HasHostPack(found);
+    // Engine sets whose folder is missing or another version are greyed. Only the sets that were there before the
+    // engine sets (ordinary sets, the Base pack) count for where the weights card is: the engine sets come with every
+    // release, and a player who has not chosen one finds the card where it always was.
+    g_greyedSets.clear();
+    g_usableSets = DlssNr::KernelSetRules::HasHostPack(found) ? 1 : 0;
+    for (const auto& name : names)
+    {
+        const auto info = DlssNr::Engine::Inspect(DlssNr::KernelSet::Root(), name, g_scanWeights);
+        if (info.greyed)
+            g_greyedSets[name] = info.filesLine;
+        if (!info.engine)
+            ++g_usableSets;
+    }
     return names;
 }
+
+// The Preset A weights name tells which weights files a set needs, so the scan is given it
+static void NoteScanWeights(Config* config) { g_scanWeights = config->DlssNrWeightsSetA.value_or_default(); }
 
 bool DlssNr::KernelsPageVisible(::Config* config)
 {
     const std::string configured = config->DlssNrKernelSet.value_or_default();
     DlssNr::KernelSet::NoteBaseFolder(configured);
+    NoteScanWeights(config);
     KernelSetFolders();
     const size_t listed = g_pageSets;
     // No sets and none chosen: nothing to show, and the forwarder is not looked at
     if (listed == 0 && DlssNr::KernelSetRules::IsBase(configured))
         return false;
     return DlssNr::KernelSetRules::PageVisible(DlssNr::KernelSet::ProbeForwarder(), listed, configured);
+}
+
+// Where the Model weights card is: on the Kernels page when it has a set to run (or one is chosen), else on the Passes
+// page
+bool DlssNr::WeightsCardOnKernelsPage(::Config* config)
+{
+    const bool visible = KernelsPageVisible(config); // also scans the folders
+    return DlssNr::KernelSetRules::WeightsCardOnKernelsPage(visible, g_usableSets,
+                                                            config->DlssNrKernelSet.value_or_default());
 }
 
 // The adapter's name without the vendor's words, as the status line has it ("RTX 3070")
@@ -1192,6 +1228,7 @@ static void RenderKernelsPage(Config* config, float menuResScale)
         const std::string chosen = DlssNr::KernelSetRules::Effective(configured);
         const bool nrOn = config->DlssNrEnabled.value_or_default();
         static const std::string base = "Base (the DLL's own)";
+        NoteScanWeights(config);
         const auto sets = KernelSetFolders();
         const std::string listed = DlssNr::KernelSetRules::Listed(sets, chosen);
         std::string shown = chosen.empty() ? base : chosen;
@@ -1206,21 +1243,49 @@ static void RenderKernelsPage(Config* config, float menuResScale)
             if (ImGui::Selectable(base.c_str(), chosen.empty()))
                 config->DlssNrKernelSet = std::string();
             for (const auto& name : sets)
-                if (ImGui::Selectable(name.c_str(), !listed.empty() && name == listed))
+            {
+                // A set whose folder is missing or another version stays in the list, greyed, and says why
+                const auto grey = g_greyedSets.find(name);
+                const bool greyed = grey != g_greyedSets.end();
+                if (ImGui::Selectable(name.c_str(), !listed.empty() && name == listed,
+                                      greyed ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None))
                 {
                     if (name == listed)
                         DlssNr::KernelSet::Retry(); // the same set chosen again reads a refused one afresh
                     config->DlssNrKernelSet = name;
                 }
+                if (greyed && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("%s", grey->second.c_str());
+            }
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
+        // The reasons, one line for the sets that share it (the dropdown is closed most of the time)
+        {
+            std::vector<std::pair<std::string, std::string>> reasons; // reason -> the sets it holds for
+            for (const auto& name : sets)
+            {
+                const auto grey = g_greyedSets.find(name);
+                if (grey == g_greyedSets.end())
+                    continue;
+                auto at = std::find_if(reasons.begin(), reasons.end(),
+                                       [&](const auto& r) { return r.first == grey->second; });
+                if (at == reasons.end())
+                    reasons.emplace_back(grey->second, name);
+                else
+                    at->second += ", " + name;
+            }
+            for (const auto& r : reasons)
+                ImGui::TextDisabled("%s: %s", r.second.c_str(), r.first.c_str());
+        }
         HelpMarker(
             "Which kernels and weights Neural Rendering runs. Base: the DLL's own. A kernel set is a folder in "
             "OptiScaler\\nr_kernels, run in memory on the model DLL (nvngx_dlssnr.dll); the file on disk is never "
             "changed. It can only be changed while Neural Rendering is off and is used when it is turned on "
             "(a short hitch); every pass uses the same set. The model DLL is patched in memory, so do not use a kernel "
-            "set in online games with anti-cheat.");
+            "set in online games with anti-cheat. The NVFP4, INT8 and FP8 sets run wilsjo2's engine: they need the "
+            "nvfp4 folder from his OptiScaler NR v0.10.3.2 in the OptiScaler folder (nothing is read until you choose "
+            "one).");
         if (nrOn)
             ImGui::TextDisabled("Turn off Neural Rendering to change the kernel set.");
 
@@ -1333,9 +1398,11 @@ static void RenderKernelsPage(Config* config, float menuResScale)
 
         // The model weights, shared by every pass. A weights set works on a kernel set when it holds a file for
         // that kernel set's layout; the note comes from what the forwarder really served, not from the folder.
+        // (a page that only holds sets that cannot run leaves the card on the Passes page, where it always was)
+        const bool weightsHere = DlssNr::WeightsCardOnKernelsPage(config);
         for (const bool modelA : { true, false })
         {
-            if (engineChosen && modelA)
+            if (!weightsHere || (engineChosen && modelA))
                 continue; // the combo above lists this set's own names
             const auto& chosenOption = modelA ? config->DlssNrWeightsSetA : config->DlssNrWeightsSetB;
             const bool setOwnWeights = !chosenOption.value_or_default().empty() && status.severity == Severity::Good &&
@@ -1360,7 +1427,7 @@ static void RenderKernelsPage(Config* config, float menuResScale)
                                 snap.builtWith + " (" + why + "): its own weights run");
             }
         }
-        if (const char* warning = ModelWeightsCardWarning(config); warning != nullptr)
+        if (const char* warning = weightsHere ? ModelWeightsCardWarning(config) : nullptr; warning != nullptr)
             line(amber, warning);
         // The set is in force only for the instant OptiScaler builds its own feature; nothing of ours sees a game that
         // builds its own Neural Rendering from the same DLL on another thread, so the page says so instead of guarding
@@ -6135,7 +6202,7 @@ static void RenderPassesPage(Config* config, float menuResScale)
                    "the game.");
     }
 
-    if (DlssNr::KernelSetRules::WeightsCardOnPassesPage(DlssNr::KernelsPageVisible(config)))
+    if (!DlssNr::WeightsCardOnKernelsPage(config))
         ModelWeightsCard(config, menuResScale);
 
     // Pass 2 and Pass 3 only while they run, as the passes after them; their settings are kept while hidden.
