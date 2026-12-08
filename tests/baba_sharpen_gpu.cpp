@@ -304,16 +304,16 @@ struct Gpu
     ComPtr<ID3D11ComputeShader> cs;
 
     // tapLimit: the BABA_TAP_LIMIT value as shader text, nullptr keeps the shader's own default
-    bool Init(const char* tapLimit = nullptr, const char* path = kShaderPath, const char* optiModel = nullptr)
+    bool Init(const char* tapLimit = nullptr)
     {
         if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev,
                                      nullptr, &ctx)))
             return false;
 
-        std::string src = ReadFile(path);
+        std::string src = ReadFile(kShaderPath);
         ComPtr<ID3DBlob> blob, err;
-        D3D_SHADER_MACRO macros[] = { { optiModel ? "OPTI_MODEL" : "BABA_TAP_LIMIT", optiModel ? optiModel : tapLimit }, { nullptr, nullptr } };
-        if (FAILED(D3DCompile(src.data(), src.size(), path, (tapLimit || optiModel) ? macros : nullptr, nullptr, "CSMain", "cs_5_0",
+        D3D_SHADER_MACRO macros[] = { { "BABA_TAP_LIMIT", tapLimit }, { nullptr, nullptr } };
+        if (FAILED(D3DCompile(src.data(), src.size(), kShaderPath, tapLimit ? macros : nullptr, nullptr, "CSMain", "cs_5_0",
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)))
         {
             printf("compile failed: %s\n", err ? (const char*) err->GetBufferPointer() : "?");
@@ -448,27 +448,6 @@ int main()
     }
 
     int fails = 0;
-
-    // Exercise the three DX11 OptiSharpen presets on odd dimensions, including tile borders.
-    for (int preset = 0; preset < 3; ++preset)
-    {
-        Gpu opti;
-        const char* path = preset == 2 ? "OptiScaler/shaders/rcas/precompile/optisharpen_v4s3.hlsl"
-                                       : "OptiScaler/shaders/rcas/precompile/optisharpen.hlsl";
-        if (!opti.Init(nullptr, path, preset == 1 ? "1" : "0"))
-            return 1;
-        auto input = MakePicture(33, 17, -0.05f, 2.0f, 19);
-        auto constants = Base(33, 17);
-        constants.Sharpness = 0.0f;
-        bool ok = opti.Run(input, 33, 17, constants) == input;
-        constants.Sharpness = 1.0f;
-        auto output = opti.Run(input, 33, 17, constants);
-        ok = ok && output.size() == input.size() && output != input;
-        for (size_t i = 0; i < output.size(); ++i)
-            ok = ok && std::isfinite(output[i]) && (i % 4 != 3 || output[i] == input[i]);
-        printf("%s OptiSharpen preset %d\n", ok ? "PASS" : "FAIL", preset);
-        fails += !ok;
-    }
 
     // sdr
     struct Case

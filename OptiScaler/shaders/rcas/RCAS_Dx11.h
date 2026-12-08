@@ -14,8 +14,8 @@ class RCAS_Dx11 : public RCAS_Common, public Shader_Dx11
     ID3D11ComputeShader* _computeShaderDASDA = nullptr;
     ID3D11ComputeShader* _computeShaderBaba = nullptr;
     bool _babaFallbackLogged = false;
-    ID3D11ComputeShader* _computeShaderOpti[kOptiDx11ModelCount] = {};
-    bool _optiShaderAttempted[kOptiDx11ModelCount] = {};
+    ID3D11ComputeShader* _computeShaderOpti[2] = {};
+    bool _optiShaderAttempted[2] = {};
     bool _optiFallbackLogged = false;
     ID3D11ShaderResourceView* _srvMotionVectors = nullptr;
     ID3D11ShaderResourceView* _srvDepth = nullptr;

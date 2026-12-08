@@ -70,18 +70,6 @@ RWTexture2D<float4> Dest : register(u0);
 
 static const float3 kLumaCoeff = float3(0.2126, 0.7152, 0.0722);
 
-// OptiSharpen horizontal-pair + FSR4 <= 16 KB occupancy LDS tiles:
-// 18x18 de-interleaved RGB (3.88 KB) + 18x18 linearized depth (1.30 KB) = 5.18 KB total
-groupshared float s_daR[18][18];
-groupshared float s_daG[18][18];
-groupshared float s_daB[18][18];
-groupshared float s_daDepth[18][18];
-
-float3 LoadDaTileColor(int2 s)
-{
-    return float3(s_daR[s.y][s.x], s_daG[s.y][s.x], s_daB[s.y][s.x]);
-}
-
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
@@ -330,45 +318,14 @@ float Max3(float3 v)
 // -----------------------------------------------------------------------------
 
 [numthreads(16, 16, 1)]
-void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID, uint GI : SV_GroupIndex)
+void CSMain(uint3 DTid : SV_DispatchThreadID)
 {
-    int2 groupOrigin = int2(Gid.xy) * 16 - 1;
-
-    // OptiSharpen horizontal-pair cooperative load: 18x18 = 324 texels -> 162 pairs in one non-divergent pass.
-    // Shares color + linearized depth across all 5 cross taps (~75% fewer texture loads & depth divisions).
-    if (GI < 162)
-    {
-        uint idx = GI * 2;
-        uint ly = idx / 18;
-        uint lx = idx - ly * 18;
-        int2 p0 = groupOrigin + int2((int) lx, (int) ly);
-        int2 p1 = groupOrigin + int2((int) lx + 1, (int) ly);
-
-        float3 c0 = SafeLoadColor(p0);
-        float3 c1 = SafeLoadColor(p1);
-        float d0 = SafeLoadDepthLinearFromOutputPixel(p0);
-        float d1 = SafeLoadDepthLinearFromOutputPixel(p1);
-
-        s_daR[ly][lx] = c0.r;
-        s_daG[ly][lx] = c0.g;
-        s_daB[ly][lx] = c0.b;
-        s_daDepth[ly][lx] = d0;
-
-        s_daR[ly][lx + 1] = c1.r;
-        s_daG[ly][lx + 1] = c1.g;
-        s_daB[ly][lx + 1] = c1.b;
-        s_daDepth[ly][lx + 1] = d1;
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
     int2 p = int2(DTid.xy);
 
     if (p.x >= DisplayWidth || p.y >= DisplayHeight)
         return;
 
-    int2 s = int2(GTid.xy) + 1;
-    float3 c = LoadDaTileColor(s);
+    float3 c = SafeLoadColor(p);
     float adaptiveSharpness = ComputeAdaptiveSharpness(p);
 
     if (adaptiveSharpness <= 0.0)
@@ -386,32 +343,28 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
     }
 
     // -------------------------------------------------------------------------
-    // Shared center/cross data from LDS tiles
+    // Shared center/cross data
     // -------------------------------------------------------------------------
 
-    float centerDepth = s_daDepth[s.y][s.x];
+    float centerDepth = SafeLoadDepthLinearFromOutputPixel(p);
     float centerLuma = dot(c, kLumaCoeff);
 
-    float3 colorUp = LoadDaTileColor(s + int2(0, -1));
-    float3 colorLeft = LoadDaTileColor(s + int2(-1, 0));
-    float3 colorRight = LoadDaTileColor(s + int2(1, 0));
-    float3 colorDown = LoadDaTileColor(s + int2(0, 1));
+    int2 pUp = p + int2(0, -1);
+    int2 pLeft = p + int2(-1, 0);
+    int2 pRight = p + int2(1, 0);
+    int2 pDown = p + int2(0, 1);
 
-    // Skip uniform, nonnegative neighborhoods
-    float3 rawMinC = min(c, min(min(colorUp, colorLeft), min(colorRight, colorDown)));
-    float3 rawMaxC = max(c, max(max(colorUp, colorLeft), max(colorRight, colorDown)));
-    float3 rawDiffC = rawMaxC - rawMinC;
-    bool isFlatPatch = (Debug == 0 && all(rawMinC >= 0.0) && all(rawDiffC == 0.0));
-    if (isFlatPatch)
-    {
-        Dest[p] = float4(ClampOutput > 0 ? saturate(c) : c, 1.0);
-        return;
-    }
+    // Cached cross-neighbor colors. These replace repeated loads in edge/luma/RCAS paths.
+    float3 colorUp = SafeLoadColor(pUp);
+    float3 colorLeft = SafeLoadColor(pLeft);
+    float3 colorRight = SafeLoadColor(pRight);
+    float3 colorDown = SafeLoadColor(pDown);
 
-    float depthUp = s_daDepth[s.y - 1][s.x];
-    float depthLeft = s_daDepth[s.y][s.x - 1];
-    float depthRight = s_daDepth[s.y][s.x + 1];
-    float depthDown = s_daDepth[s.y + 1][s.x];
+    // Cached cross-neighbor depths. These replace repeated depth loads and linearization.
+    float depthUp = SafeLoadDepthLinearFromOutputPixel(pUp);
+    float depthLeft = SafeLoadDepthLinearFromOutputPixel(pLeft);
+    float depthRight = SafeLoadDepthLinearFromOutputPixel(pRight);
+    float depthDown = SafeLoadDepthLinearFromOutputPixel(pDown);
 
     // Cached lumas derived from cached colors.
     float lumaUp = dot(colorUp, kLumaCoeff);
@@ -480,12 +433,11 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
 
     localScale = max(localScale, 1.0);
 
-    float invLocalScale = rcp(localScale);
-    float3 en = max(e * invLocalScale, 0.0);
-    float3 bn = max(b * invLocalScale, 0.0);
-    float3 dn = max(d * invLocalScale, 0.0);
-    float3 fn = max(f * invLocalScale, 0.0);
-    float3 hn = max(h * invLocalScale, 0.0);
+    float3 en = max(e / localScale, 0.0);
+    float3 bn = max(b / localScale, 0.0);
+    float3 dn = max(d / localScale, 0.0);
+    float3 fn = max(f / localScale, 0.0);
+    float3 hn = max(h / localScale, 0.0);
 
     // RCAS min/max ring.
     float3 minRGB = min(min(bn, dn), min(fn, hn));

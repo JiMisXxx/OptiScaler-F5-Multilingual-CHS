@@ -1,8 +1,8 @@
 #pragma once
-#include <string>
 
-static std::string dasDASharpenCode =
-R"(
+#include "SysUtils.h"
+
+static std::string dasDASharpenCode = R"(
 #ifdef VK_MODE
 cbuffer Params : register(b0, space0)
 #else
@@ -66,15 +66,7 @@ RWTexture2D<float4> Dest : register(u0);
 static const float3 kLumaCoeff = float3(0.2126, 0.7152, 0.0722);
 
 // 16x16 thread group + 1-pixel border on each side for 3x3 color taps.
-// De-interleaved R/G/B LDS planes (FSR4 occupancy optimization: 3.88 KB vs 5.18 KB, zero bank conflicts)
-groupshared float s_colorR[18][18];
-groupshared float s_colorG[18][18];
-groupshared float s_colorB[18][18];
-
-float3 LoadDasTileColor(int2 s)
-{
-    return float3(s_colorR[s.y][s.x], s_colorG[s.y][s.x], s_colorB[s.y][s.x]);
-}
+groupshared float4 s_color[18][18];
 
 // -----------------------------------------------------------------------------
 // Helpers
@@ -360,8 +352,7 @@ float3 ApplyDirectionalSharpen(float3 centerColor, float3 upColor, float3 leftCo
     float localRange3x3 = maxY - minY;
     float relativeRange = localRange3x3 / max(cY, 1e-4);
 
-)"
-R"(    // Direction candidates.
+    // Direction candidates.
     float hY = (lY + rY) * 0.5;
     float vY = (uY + dY) * 0.5;
     float diagAY = (ulY + drY) * 0.5;
@@ -520,6 +511,8 @@ R"(    // Direction candidates.
     return max(ApplyLumaRatio(centerColor, max(rawCenterY, 1e-6), targetY), 0.0);
 }
 
+)"
+                                      R"(
 // -----------------------------------------------------------------------------
 // Main
 // -----------------------------------------------------------------------------
@@ -538,22 +531,13 @@ void CSMain(uint3 DTid : SV_DispatchThreadID,
     // one element, and the first 68 threads load one additional element.
     // Do not early-return before the group barrier; edge/out-of-dispatch threads
     // still participate and simply load clamped border pixels.
-    // OptiSharpen horizontal-pair cooperative load: 18x18 = 324 texels -> 162 pairs in one non-divergent pass
-    if (GI < 162)
+    for (uint i = GI; i < 324; i += 256)
     {
-        uint idx = GI * 2;
-        uint ly = idx / 18;
-        uint lx = idx - ly * 18;
-        int2 p0 = ClampCoord(groupBase + int2((int) lx - 1, (int) ly - 1));
-        int2 p1 = ClampCoord(groupBase + int2((int) lx, (int) ly - 1));
-        float3 c0 = Source.Load(int3(p0, 0)).rgb;
-        float3 c1 = Source.Load(int3(p1, 0)).rgb;
-        s_colorR[ly][lx] = c0.r;
-        s_colorG[ly][lx] = c0.g;
-        s_colorB[ly][lx] = c0.b;
-        s_colorR[ly][lx + 1] = c1.r;
-        s_colorG[ly][lx + 1] = c1.g;
-        s_colorB[ly][lx + 1] = c1.b;
+        uint lx = i % 18;
+        uint ly = i / 18;
+
+        int2 loadCoord = groupBase + int2(lx, ly) - int2(1, 1);
+        s_color[ly][lx] = float4(SafeLoadColor(loadCoord), 0.0);
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -561,7 +545,7 @@ void CSMain(uint3 DTid : SV_DispatchThreadID,
     if (p.x >= DisplayWidth || p.y >= DisplayHeight)
         return;
 
-    float3 centerColor = LoadDasTileColor(int2(lp.x + 1, lp.y + 1));
+    float3 centerColor = s_color[lp.y + 1][lp.x + 1].rgb;
     float adaptiveSharpness = ComputeAdaptiveSharpness(p);
 
     if (adaptiveSharpness <= 0.0)
@@ -581,15 +565,15 @@ void CSMain(uint3 DTid : SV_DispatchThreadID,
     float centerLuma = Luma(centerColor);
 
     // 9 color taps from LDS tile.
-    float3 colorUpRaw = LoadDasTileColor(int2(lp.x + 1, lp.y));
-    float3 colorLeftRaw = LoadDasTileColor(int2(lp.x, lp.y + 1));
-    float3 colorRightRaw = LoadDasTileColor(int2(lp.x + 2, lp.y + 1));
-    float3 colorDownRaw = LoadDasTileColor(int2(lp.x + 1, lp.y + 2));
+    float3 colorUpRaw = s_color[lp.y][lp.x + 1].rgb;
+    float3 colorLeftRaw = s_color[lp.y + 1][lp.x].rgb;
+    float3 colorRightRaw = s_color[lp.y + 1][lp.x + 2].rgb;
+    float3 colorDownRaw = s_color[lp.y + 2][lp.x + 1].rgb;
 
-    float3 colorUpLeftRaw = LoadDasTileColor(int2(lp.x, lp.y));
-    float3 colorUpRightRaw = LoadDasTileColor(int2(lp.x + 2, lp.y));
-    float3 colorDownLeftRaw = LoadDasTileColor(int2(lp.x, lp.y + 2));
-    float3 colorDownRightRaw = LoadDasTileColor(int2(lp.x + 2, lp.y + 2));
+    float3 colorUpLeftRaw = s_color[lp.y][lp.x].rgb;
+    float3 colorUpRightRaw = s_color[lp.y][lp.x + 2].rgb;
+    float3 colorDownLeftRaw = s_color[lp.y + 2][lp.x].rgb;
+    float3 colorDownRightRaw = s_color[lp.y + 2][lp.x + 2].rgb;
 
     float lumaUp = Luma(colorUpRaw);
     float lumaLeft = Luma(colorLeftRaw);
@@ -642,8 +626,7 @@ void CSMain(uint3 DTid : SV_DispatchThreadID,
     // No diagonal depth loads.
     float wUpLeft = min(wUp, wLeft);
     float wUpRight = min(wUp, wRight);
-)"
-R"(    float wDownLeft = min(wDown, wLeft);
+    float wDownLeft = min(wDown, wLeft);
     float wDownRight = min(wDown, wRight);
 
     float haloUpLeft = max(haloUp, haloLeft);

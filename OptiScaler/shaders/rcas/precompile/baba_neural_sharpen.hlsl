@@ -29,14 +29,6 @@
 #define BABA_TAP_LIMIT 4.0
 #endif
 
-// Optional compile-time model specialization (OptiSharpen & FSR4 zconst technique):
-// compile with -D BABA_MODEL=0 (Model A) or -D BABA_MODEL=1 (Model B) to eliminate runtime branching
-#ifdef BABA_MODEL
-#define BABA_MODEL_SEL BABA_MODEL
-#else
-#define BABA_MODEL_SEL Model
-#endif
-
 #ifdef VK_MODE
 cbuffer Params : register(b0, space0)
 #else
@@ -449,18 +441,12 @@ float RunNetFlatB(float mean)
 
 // -----------------------------------------------------------------------------
 
-// 16x16 threads + 1 pixel border on each side for the 3x3 taps (1.30 KB LDS)
 #define GROUP_SIZE 16
 #define TILE_SIZE (GROUP_SIZE + 2)
-groupshared float s_babaLuma[TILE_SIZE][TILE_SIZE];
 
-// OptiSharpen per-texel TileLuma sentinel: validates finiteness once per loaded texel instead of 9x per pixel
-// Non-finite texels are stored as -1e30 so a single minTap < -1e29 check catches any Inf/NaN in the 3x3 window
-float SafeTileLuma(float3 rgb)
-{
-    float l = GetLuma(rgb);
-    return IsFinite(l) ? l : -1e30;
-}
+groupshared float TileLuma[TILE_SIZE * TILE_SIZE];
+
+float TileAt(int2 local) { return TileLuma[local.y * TILE_SIZE + local.x]; }
 
 [numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
 void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : SV_GroupIndex)
@@ -469,18 +455,10 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
     const int2 tileOrigin = int2(Gid.xy) * GROUP_SIZE - 1;
     const int2 maxPixel = int2(DisplayWidth - 1, DisplayHeight - 1);
 
-    // OptiSharpen horizontal-pair cooperative load: 18x18 = 324 texels -> 162 pairs in one non-divergent pass
-    if (GI < (TILE_SIZE * TILE_SIZE) / 2)
+    for (uint i = GI; i < TILE_SIZE * TILE_SIZE; i += GROUP_SIZE * GROUP_SIZE)
     {
-        uint idx = GI * 2;
-        uint ly = idx / TILE_SIZE;
-        uint lx = idx - ly * TILE_SIZE;
-        int2 src0 = clamp(tileOrigin + int2((int) lx, (int) ly), int2(0, 0), maxPixel);
-        int2 src1 = clamp(tileOrigin + int2((int) lx + 1, (int) ly), int2(0, 0), maxPixel);
-        float3 c0 = Source.Load(int3(src0, 0)).rgb;
-        float3 c1 = Source.Load(int3(src1, 0)).rgb;
-        s_babaLuma[ly][lx] = SafeTileLuma(c0);
-        s_babaLuma[ly][lx + 1] = SafeTileLuma(c1);
+        int2 src = clamp(tileOrigin + int2(i % TILE_SIZE, i / TILE_SIZE), int2(0, 0), maxPixel);
+        TileLuma[i] = GetLuma(Source.Load(int3(src, 0)).rgb);
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -508,28 +486,19 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
     const int2 local = int2(DTid.xy) - tileOrigin;
     float taps[9];
-    taps[0] = s_babaLuma[local.y - 1][local.x - 1];
-    taps[1] = s_babaLuma[local.y - 1][local.x];
-    taps[2] = s_babaLuma[local.y - 1][local.x + 1];
-    taps[3] = s_babaLuma[local.y][local.x - 1];
-    taps[4] = s_babaLuma[local.y][local.x];
-    taps[5] = s_babaLuma[local.y][local.x + 1];
-    taps[6] = s_babaLuma[local.y + 1][local.x - 1];
-    taps[7] = s_babaLuma[local.y + 1][local.x];
-    taps[8] = s_babaLuma[local.y + 1][local.x + 1];
-
-    // Single-check non-finite guard + flat-patch early skip (OptiSharpen techniques)
-    float minTap = min(min(min(taps[0], taps[1]), min(taps[2], taps[3])),
-                       min(taps[4], min(min(taps[5], taps[6]), min(taps[7], taps[8]))));
-    float maxTap = max(max(max(taps[0], taps[1]), max(taps[2], taps[3])),
-                       max(taps[4], max(max(taps[5], taps[6]), max(taps[7], taps[8]))));
+    [unroll] for (int t = 0; t < 9; t++)
+        taps[t] = TileAt(local + int2(t % 3 - 1, t / 3 - 1));
 
     // The pixel's own luma, and the scale that brings the neighbourhood to 0..1 (1 when it is already there)
     const float lumaLinear = taps[4];
+    bool finite = true;
 
-    // An Inf or NaN sentinel (-1e30) or a completely flat 3x3 patch skips the neural network bit-exactly
-    bool skipNet = (minTap < -1e29 || (ViewMode == 0 && (maxTap - minTap) <= 1e-6));
-    if (skipNet)
+    [unroll] for (int f = 0; f < 9; f++)
+        finite = finite && IsFinite(taps[f]);
+
+    // An Inf or NaN would set the scale of the whole neighbourhood: the pixel stays as it is. The luma of an Inf or
+    // NaN colour is not finite either, so the luma tile is enough to see it
+    if (!finite)
     {
         float3 passthrough = c;
 
@@ -567,20 +536,13 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : 
 
     mean /= 9.0;
 
+    // A real branch: with ?: the fxc builds (D3D12 and D3D11) run both networks for every pixel
     float rawResidual;
-#ifdef BABA_MODEL
-    #if BABA_MODEL == 0
-    rawResidual = RunNetA(taps) - RunNetFlatA(mean);
-    #else
-    rawResidual = RunNetB(taps) - RunNetFlatB(mean);
-    #endif
-#else
-    [branch]
-    if (BABA_MODEL_SEL == 0)
+
+    [branch] if (Model == 0)
         rawResidual = RunNetA(taps) - RunNetFlatA(mean);
     else
         rawResidual = RunNetB(taps) - RunNetFlatB(mean);
-#endif
     float normalizedResidual = saturate(abs(rawResidual) * 2.63); // 2.63 ~ 1/0.38
 
     if (ViewMode == 2)

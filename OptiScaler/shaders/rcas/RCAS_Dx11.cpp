@@ -3,13 +3,12 @@
 #include "RCAS_Dx11.h"
 #include "../Shader_Common.h"
 
-#include <sharpen-bytecode/RCAS_Shader_Dx11.h>
-#include <sharpen-bytecode/da_das_sharpen_Shader_Dx11.h>
-#include <sharpen-bytecode/da_rcas_sharpen_Shader_Dx11.h>
-#include <sharpen-bytecode/baba_neural_sharpen_Shader_Dx11.h>
-#include <sharpen-bytecode/optisharpen_natural_Shader_Dx11.h>
-#include <sharpen-bytecode/optisharpen_crisp_Shader_Dx11.h>
-#include <sharpen-bytecode/optisharpen_v4s3_Shader_Dx11.h>
+#include "precompile/RCAS_Shader_Dx11.h"
+#include "precompile/da_das_sharpen_Shader_Dx11.h"
+#include "precompile/da_rcas_sharpen_Shader_Dx11.h"
+#include "precompile/baba_neural_sharpen_Shader_Dx11.h"
+#include "precompile/opti_sharpen_fp32_natural_Shader_Dx11.h"
+#include "precompile/opti_sharpen_fp32_crisp_Shader_Dx11.h"
 
 #include <Config.h>
 
@@ -282,7 +281,7 @@ bool RCAS_Dx11::DispatchBaba(ID3D11Device* InDevice, ID3D11DeviceContext* InCont
 
 ID3D11ComputeShader* RCAS_Dx11::EnsureOptiShader(ID3D11Device* InDevice, int InModel)
 {
-    int model = std::clamp(InModel, 0, kOptiDx11ModelCount - 1);
+    int model = InModel & 1;
     if (_computeShaderOpti[model] != nullptr)
         return _computeShaderOpti[model];
     if (_optiShaderAttempted[model] || InDevice == nullptr)
@@ -290,21 +289,11 @@ ID3D11ComputeShader* RCAS_Dx11::EnsureOptiShader(ID3D11Device* InDevice, int InM
 
     _optiShaderAttempted[model] = true;
 
-    const unsigned char* bytecode = optisharpen_natural_dx11_cso;
-    size_t bytecodeSize = sizeof(optisharpen_natural_dx11_cso);
-    if (model == 1)
-    {
-        bytecode = optisharpen_crisp_dx11_cso;
-        bytecodeSize = sizeof(optisharpen_crisp_dx11_cso);
-    }
-    else if (model == 2)
-    {
-        bytecode = optisharpen_v4s3_dx11_cso;
-        bytecodeSize = sizeof(optisharpen_v4s3_dx11_cso);
-    }
+    const unsigned char* bytecode = (model == 1) ? opti_sharpen_fp32_crisp_cso : opti_sharpen_fp32_natural_cso;
+    size_t bytecodeSize = (model == 1) ? sizeof(opti_sharpen_fp32_crisp_cso) : sizeof(opti_sharpen_fp32_natural_cso);
 
-    HRESULT result =
-        CreateComputeShader(InDevice, _computeShaderOpti[model], reinterpret_cast<const void*>(bytecode), bytecodeSize, nullptr);
+    HRESULT result = CreateComputeShader(InDevice, _computeShaderOpti[model], reinterpret_cast<const void*>(bytecode),
+                                         bytecodeSize, nullptr);
     if (FAILED(result))
     {
         LOG_ERROR("[{0}] CreateComputeShader error for OptiSharpen ({1}): {2:X}", _name, OptiVariantName(model),
@@ -382,6 +371,8 @@ bool RCAS_Dx11::Dispatch(ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
 
     LOG_DEBUG("[{0}] Start!", _name);
 
+    ScopedGpuTime_Dx11 scopedGpuTime(GpuTime.get(), InContext);
+
     _device = InDevice;
 
     auto sharpnessShader = Config::Instance()->SharpnessShader.value_or_default();
@@ -403,16 +394,11 @@ bool RCAS_Dx11::Dispatch(ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
         sharpnessShader = SharpenShader::RCAS;
     }
 
-    if (ShouldSkipNoOpSharpen(sharpnessShader, InConstants, InResource == OutResource))
-        return true;
-
-    ScopedGpuTime_Dx11 scopedGpuTime(GpuTime.get(), InContext);
-
     ID3D11ComputeShader* optiShader = nullptr;
     if (sharpnessShader == SharpenShader::OptiSharpen)
     {
-        int slot = OptiDx11SlotForVariant(Config::Instance()->OptiSharpenModel.value_or_default());
-        optiShader = EnsureOptiShader(InDevice, slot);
+        int model = std::clamp(Config::Instance()->OptiSharpenModel.value_or_default(), 0, 3) & 1;
+        optiShader = EnsureOptiShader(InDevice, model);
         if (optiShader == nullptr)
         {
             if (!_optiFallbackLogged)
@@ -523,8 +509,8 @@ RCAS_Dx11::~RCAS_Dx11()
     SAFE_RELEASE(_computeShaderDA);
     SAFE_RELEASE(_computeShaderDASDA);
     SAFE_RELEASE(_computeShaderBaba);
-    for (int i = 0; i < kOptiDx11ModelCount; i++)
-        SAFE_RELEASE(_computeShaderOpti[i]);
+    SAFE_RELEASE(_computeShaderOpti[0]);
+    SAFE_RELEASE(_computeShaderOpti[1]);
     SAFE_RELEASE(_srvMotionVectors);
     SAFE_RELEASE(_srvDepth);
 

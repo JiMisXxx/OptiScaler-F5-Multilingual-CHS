@@ -1,14 +1,10 @@
 #pragma once
-#include <string>
+
+#include "SysUtils.h"
 
 static std::string rcasCode = R"(
 // Based on this Reshade shader
 // https://github.com/RdenBlaauwen/RCAS-for-ReShade
-//
-// Speed optimizations ported from OptiSharpen & FSR4 shader performance overrides:
-//  - Horizontal-pair cooperative 18x18 LDS tile load (162 pairs in one non-divergent pass, both loads in flight)
-//  - De-interleaved R/G/B LDS planes (3.88 KB total, zero bank conflicts, <= 16 KB for 16 waves/SIMD occupancy)
-//  - Single rcp(localScale) instead of 5 vector divisions + bit-exact flat-patch early skip
 
 #ifdef VK_MODE
 cbuffer Params : register(b0, space0)
@@ -50,48 +46,15 @@ Texture2D<float2> Motion : register(t1);
 #endif
 RWTexture2D<float3> Dest : register(u0);
 
-// 16x16 thread group + 1-pixel border, de-interleaved R/G/B (3.88 KB LDS, <= 16 KB occupancy budget)
-groupshared float s_rcasR[18][18];
-groupshared float s_rcasG[18][18];
-groupshared float s_rcasB[18][18];
-
-float3 LoadTileColor(int2 s)
-{
-    return float3(s_rcasR[s.y][s.x], s_rcasG[s.y][s.x], s_rcasB[s.y][s.x]);
-}
-
 [numthreads(16, 16, 1)]
-void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID, uint GI : SV_GroupIndex)
+void CSMain(uint3 DTid : SV_DispatchThreadID)
 {
-    int2 maxPixel = int2(DisplayWidth - 1, DisplayHeight - 1);
-    int2 groupOrigin = int2(Gid.xy) * 16 - 1;
-
-    // OptiSharpen horizontal-pair cooperative tile load: 18x18 = 324 texels -> 162 pairs in one non-divergent pass
-    if (GI < 162)
-    {
-        uint idx = GI * 2;
-        uint ly = idx / 18;
-        uint lx = idx - ly * 18;
-        int2 p0 = clamp(groupOrigin + int2((int) lx, (int) ly), int2(0, 0), maxPixel);
-        int2 p1 = clamp(groupOrigin + int2((int) lx + 1, (int) ly), int2(0, 0), maxPixel);
-        float3 c0 = Source.Load(int3(p0, 0)).rgb;
-        float3 c1 = Source.Load(int3(p1, 0)).rgb;
-        s_rcasR[ly][lx] = c0.r;
-        s_rcasG[ly][lx] = c0.g;
-        s_rcasB[ly][lx] = c0.b;
-        s_rcasR[ly][lx + 1] = c1.r;
-        s_rcasG[ly][lx + 1] = c1.g;
-        s_rcasB[ly][lx + 1] = c1.b;
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
     // Guard against oversized dispatch
     if ((int) DTid.x >= DisplayWidth || (int) DTid.y >= DisplayHeight)
         return;
 
     int2 pixel = int2(DTid.xy);
-    int2 s = int2(GTid.xy) + 1;
+    int2 maxPixel = int2(DisplayWidth - 1, DisplayHeight - 1);
 
     float setSharpness = Sharpness;
 
@@ -134,7 +97,7 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
         setSharpness = clamp(setSharpness, 0.0, 1.0);
     }
 
-    float3 e = LoadTileColor(s);
+    float3 e = Source.Load(int3(pixel, 0)).rgb;
 
     // Skip sharpening if set value == 0
     if (setSharpness == 0.0)
@@ -146,36 +109,43 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
         return;
     }
 
-    // Shared cross-neighbor taps from LDS tile (zero redundant texture fetches)
-    float3 b = LoadTileColor(s + int2(0, -1));
-    float3 d = LoadTileColor(s + int2(-1, 0));
-    float3 f = LoadTileColor(s + int2(1, 0));
-    float3 h = LoadTileColor(s + int2(0, 1));
+    // Clamp neighbor accesses at image borders
+    int2 coordB = int2(pixel.x, max(pixel.y - 1, 0));
+    int2 coordD = int2(max(pixel.x - 1, 0), pixel.y);
+    int2 coordF = int2(min(pixel.x + 1, maxPixel.x), pixel.y);
+    int2 coordH = int2(pixel.x, min(pixel.y + 1, maxPixel.y));
 
-    // Skip uniform, nonnegative neighborhoods
-    float3 rawMin = min(e, min(min(b, d), min(f, h)));
-    float3 rawMax = max(e, max(max(b, d), max(f, h)));
-    float3 rawDiff = rawMax - rawMin;
-    bool isFlatPatch = (Debug == 0 && all(rawMin >= 0.0) && all(rawDiff == 0.0));
-    if (isFlatPatch)
-    {
-        Dest[pixel] = e;
-        return;
-    }
+    float3 b = Source.Load(int3(coordB, 0)).rgb;
+    float3 d = Source.Load(int3(coordD, 0)).rgb;
+    float3 f = Source.Load(int3(coordF, 0)).rgb;
+    float3 h = Source.Load(int3(coordH, 0)).rgb;
 
     // Only normalize HDR neighborhoods down; do not scale dark/LDR pixels up.
-    float localScale = max(max(rawMax.r, max(rawMax.g, rawMax.b)), 1.0);
-    float invScale = rcp(localScale);
+    float localScale = max(
+        max(e.r, max(e.g, e.b)),
+        max(
+            max(b.r, max(b.g, b.b)),
+            max(
+                max(d.r, max(d.g, d.b)),
+                max(
+                    max(f.r, max(f.g, f.b)),
+                    max(h.r, max(h.g, h.b))
+                )
+            )
+        )
+    );
+    
+    localScale = max(localScale, 1.0);
 
-    float3 en = max(e * invScale, 0.0);
-    float3 bn = max(b * invScale, 0.0);
-    float3 dn = max(d * invScale, 0.0);
-    float3 fn = max(f * invScale, 0.0);
-    float3 hn = max(h * invScale, 0.0);
+    float3 en = max(e / localScale, 0.0);
+    float3 bn = max(b / localScale, 0.0);
+    float3 dn = max(d / localScale, 0.0);
+    float3 fn = max(f / localScale, 0.0);
+    float3 hn = max(h / localScale, 0.0);
 
     // Min and max of normalized ring
     float3 minRGB = min(min(bn, dn), min(fn, hn));
-    float3 maxRGB = max(max(bn, dn), max(fn, hn));
+    float3 maxRGB = max(max(bn, dn), max(fn, hn));    
 
     float2 peakC = float2(1.0, -4.0);
 
@@ -193,13 +163,14 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
         amp = rsqrt(max(amp, 1e-5));
 
         float peak = -3.0 * Contrast + 8.0;
-        float contrastFactor = rcp(max(amp.g * peak, 1.0));
+        float contrastFactor = 1.0 / max(amp.g * peak, 1.0);
 
         lobe *= lerp(1.0, contrastFactor, saturate(Contrast));
     }
 
     float rcpL = rcp(4.0 * lobe + 1.0);
     float3 output = (((bn + dn + fn + hn) * lobe + en) * rcpL) * localScale;
+    output = max(output, 0.0);
 
     if (Debug > 0 && DynamicSharpenEnabled > 0)
     {
@@ -211,5 +182,4 @@ void CSMain(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
 
     Dest[pixel] = output;
 }
-
 )";

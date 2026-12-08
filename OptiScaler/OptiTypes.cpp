@@ -208,7 +208,7 @@ std::string SharpnessShaderToCode(SharpenShader sharpenShader)
     case SharpenShader::BabaNeural:
         return "baba";
     case SharpenShader::OptiSharpen:
-        return "optisharpen";
+        return "opti";
     default:
         return "";
     }
@@ -222,6 +222,7 @@ SharpenShader CodeToSharpnessShader(const std::string& code)
         { "da", SharpenShader::DepthAware },
         { "lcda", SharpenShader::LocalContrastDepthAware },
         { "baba", SharpenShader::BabaNeural },
+        { "opti", SharpenShader::OptiSharpen },
         { "optisharpen", SharpenShader::OptiSharpen },
     };
 

@@ -2,16 +2,14 @@
 
 #include "RCAS_Dx12.h"
 
-#include <sharpen-bytecode/RCAS_Shader.h>
-#include <sharpen-bytecode/da_das_sharpen_Shader.h>
-#include <sharpen-bytecode/da_rcas_sharpen_Shader.h>
-#include <sharpen-bytecode/baba_neural_sharpen_Shader.h>
-#include <sharpen-bytecode/optisharpen_natural_Shader.h>
-#include <sharpen-bytecode/optisharpen_crisp_Shader.h>
-#include <sharpen-bytecode/optisharpen_natural_fp16_Shader.h>
-#include <sharpen-bytecode/optisharpen_crisp_fp16_Shader.h>
-#include <sharpen-bytecode/optisharpen_v4s3_Shader.h>
-#include <sharpen-bytecode/optisharpen_v4s3_fp16_Shader.h>
+#include "precompile/RCAS_Shader.h"
+#include "precompile/da_das_sharpen_Shader.h"
+#include "precompile/da_rcas_sharpen_Shader.h"
+#include "precompile/baba_neural_sharpen_Shader.h"
+#include "precompile/opti_sharpen_fp32_natural_Shader.h"
+#include "precompile/opti_sharpen_fp32_crisp_Shader.h"
+#include "precompile/opti_sharpen_fp16p_natural_Shader.h"
+#include "precompile/opti_sharpen_fp16p_crisp_Shader.h"
 
 #include <Config.h>
 
@@ -150,7 +148,7 @@ bool RCAS_Dx12::DispatchBaba(ID3D12GraphicsCommandList* InCmdList, ID3D12Resourc
 
 ID3D12PipelineState* RCAS_Dx12::EnsureOptiPipeline(int InVariant)
 {
-    int variant = std::clamp(InVariant, 0, kOptiVariantCount - 1);
+    int variant = std::clamp(InVariant, 0, 3);
     if (_pipelineStateOpti[variant] != nullptr)
         return _pipelineStateOpti[variant];
     if (_optiPipelineAttempted[variant] || _device == nullptr)
@@ -158,33 +156,25 @@ ID3D12PipelineState* RCAS_Dx12::EnsureOptiPipeline(int InVariant)
 
     _optiPipelineAttempted[variant] = true;
 
-    const unsigned char* bytecode = optisharpen_natural_cso;
-    size_t bytecodeSize = sizeof(optisharpen_natural_cso);
+    const unsigned char* bytecode = opti_sharpen_fp32_natural_cso;
+    size_t bytecodeSize = sizeof(opti_sharpen_fp32_natural_cso);
     switch (variant)
     {
     case 0:
-        bytecode = optisharpen_natural_cso;
-        bytecodeSize = sizeof(optisharpen_natural_cso);
+        bytecode = opti_sharpen_fp32_natural_cso;
+        bytecodeSize = sizeof(opti_sharpen_fp32_natural_cso);
         break;
     case 1:
-        bytecode = optisharpen_crisp_cso;
-        bytecodeSize = sizeof(optisharpen_crisp_cso);
+        bytecode = opti_sharpen_fp32_crisp_cso;
+        bytecodeSize = sizeof(opti_sharpen_fp32_crisp_cso);
         break;
     case 2:
-        bytecode = optisharpen_natural_fp16_cso;
-        bytecodeSize = sizeof(optisharpen_natural_fp16_cso);
+        bytecode = opti_sharpen_fp16p_natural_cso;
+        bytecodeSize = sizeof(opti_sharpen_fp16p_natural_cso);
         break;
     case 3:
-        bytecode = optisharpen_crisp_fp16_cso;
-        bytecodeSize = sizeof(optisharpen_crisp_fp16_cso);
-        break;
-    case 4:
-        bytecode = optisharpen_v4s3_cso;
-        bytecodeSize = sizeof(optisharpen_v4s3_cso);
-        break;
-    case 5:
-        bytecode = optisharpen_v4s3_fp16_cso;
-        bytecodeSize = sizeof(optisharpen_v4s3_fp16_cso);
+        bytecode = opti_sharpen_fp16p_crisp_cso;
+        bytecodeSize = sizeof(opti_sharpen_fp16p_crisp_cso);
         break;
     default:
         break;
@@ -273,6 +263,12 @@ bool RCAS_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* I
 
     LOG_DEBUG("[{0}] Start!", _name);
 
+    ScopedGpuTime_Dx12 scopedGpuTime(GpuTime.get(), InCmdList);
+
+    _counter++;
+    _counter = _counter % RCAS_NUM_OF_HEAPS;
+    FrameDescriptorHeap& currentHeap = _frameHeaps[_counter];
+
     auto sharpnessShader = Config::Instance()->SharpnessShader.value_or_default();
 
     // Depth aware shaders fall back to plain RCAS without depth
@@ -292,26 +288,13 @@ bool RCAS_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* I
         sharpnessShader = SharpenShader::RCAS;
     }
 
-    if (ShouldSkipNoOpSharpen(sharpnessShader, InConstants, InResource == OutResource))
-        return true;
-
-    ScopedGpuTime_Dx12 scopedGpuTime(GpuTime.get(), InCmdList);
-
-    _counter++;
-    _counter = _counter % RCAS_NUM_OF_HEAPS;
-    FrameDescriptorHeap& currentHeap = _frameHeaps[_counter];
-
     ID3D12PipelineState* optiPipeline = nullptr;
     if (sharpnessShader == SharpenShader::OptiSharpen)
     {
-        int variant = std::clamp(Config::Instance()->OptiSharpenModel.value_or_default(), 0, kOptiVariantCount - 1);
+        int variant = std::clamp(Config::Instance()->OptiSharpenModel.value_or_default(), 0, 3);
         optiPipeline = EnsureOptiPipeline(variant);
-        if (optiPipeline == nullptr)
-        {
-            int fb = OptiFp32FallbackVariant(variant);
-            if (fb >= 0)
-                optiPipeline = EnsureOptiPipeline(fb);
-        }
+        if (optiPipeline == nullptr && variant >= 2)
+            optiPipeline = EnsureOptiPipeline(variant & 1);
         if (optiPipeline == nullptr)
         {
             if (!_optiFallbackLogged)
@@ -409,7 +392,7 @@ RCAS_Dx12::~RCAS_Dx12()
     DeferredRelease::Release(_pipelineStateDA);
     DeferredRelease::Release(_pipelineStateDASDA);
     DeferredRelease::Release(_pipelineStateBaba);
-    for (int i = 0; i < kOptiVariantCount; i++)
+    for (int i = 0; i < 4; i++)
         DeferredRelease::Release(_pipelineStateOpti[i]);
 
     for (int i = 0; i < RCAS_NUM_OF_HEAPS; i++)

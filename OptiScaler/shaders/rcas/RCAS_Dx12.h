@@ -20,8 +20,8 @@ class RCAS_Dx12 : public Shader_Dx12, public RCAS_Common
     ID3D12PipelineState* _pipelineStateDASDA = nullptr;
     ID3D12PipelineState* _pipelineStateBaba = nullptr;
     bool _babaFallbackLogged = false;
-    ID3D12PipelineState* _pipelineStateOpti[kOptiVariantCount] = {};
-    bool _optiPipelineAttempted[kOptiVariantCount] = {};
+    ID3D12PipelineState* _pipelineStateOpti[4] = {};
+    bool _optiPipelineAttempted[4] = {};
     bool _optiFallbackLogged = false;
 
     uint32_t InNumThreadsX = 16;

@@ -7785,9 +7785,8 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 Config::Instance()->SharpnessShader = SharpenShader::OptiSharpen;
             }
 
-            ShowHelpMarker("OptiSharpen: Small neural network trained for OptiScaler.\n"
-                           "Only changes the luma, works the same in SDR, scRGB, and HDR\n"
-                           "(Natural D10, Crisp D10 p50, Natural V4s3, fp32 and fp16 packed)");
+            ShowHelpMarker("A small neural network trained for OptiScaler\n"
+                           "Sharpens brightness only and works the same in SDR and HDR");
 
             ImGui::Spacing();
 
@@ -7837,18 +7836,17 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ScopedIndent indent {};
                     ImGui::Spacing();
 
-                    const char* optiModels[] = { "Natural D10 (fp32)", "Crisp D10 p50 (fp32)",
-                                                 "Natural D10 (fp16 packed)", "Crisp D10 p50 (fp16 packed)",
-                                                 "Natural V4s3 (fp32)", "Natural V4s3 (fp16 packed)" };
-                    int optiModel = std::clamp(config->OptiSharpenModel.value_or_default(), 0, 5);
+                    const char* optiModels[] = { "Natural (fp32)", "Crisp (fp32)", "Natural (fp16 packed)",
+                                                 "Crisp (fp16 packed)" };
+                    int optiModel = std::clamp(config->OptiSharpenModel.value_or_default(), 0, 3);
 
                     if (ImGui::Combo("Model", &optiModel, optiModels, IM_ARRAYSIZE(optiModels)))
                         config->OptiSharpenModel = optiModel;
 
-                    ShowHelpMarker("Natural D10 (default): Natural sharpening\n"
-                                   "Crisp D10 p50: Stronger\n"
-                                   "Natural V4s3: Natural, trained on FSR 4 output (test model)\n"
-                                   "Packed fp16 on DX12/Vulkan. DX11 uses the matching fp32 model.");
+                    ShowHelpMarker("Natural: balanced detail\n"
+                                   "Crisp: stronger fine detail\n\n"
+                                   "fp16 packed: the same preset in half precision, faster on DX12 and Vulkan\n"
+                                   "DX11 always runs fp32");
 
                     const char* optiViews[] = { "Normal", "Sharpening map", "Change magnitude" };
                     int optiView = std::clamp(config->OptiSharpenDebugView.value_or_default(), 0, 2);
