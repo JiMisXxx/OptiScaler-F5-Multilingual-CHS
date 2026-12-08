@@ -2,10 +2,11 @@ Source of the files in this folder
 ==================================
 
 Repository : https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass
-Version    : v0.10.1
-Commit     : cb6b60770b7b08d4d3d7cb38bf72dde92653c81c  (what the public tag v0.10.1 points to)
+Version    : v0.10.3.1
+Commit     : 85976938f922879bd1cd43c7087497d48550454f  (what the public tag v0.10.3.1 points to)
 Licence    : GNU General Public License v3.0 (LICENSE here is that repository's own file; ours is GPL-3.0 too)
-Copied     : 2026-12-07, byte for byte (no edits). Every file's git blob id below equals the blob id at that commit
+Copied     : 2026-12-07 (v0.10.1) and 2026-12-08 (NrHost.cpp, NrHost.h, NrHostPlan.h replaced by the v0.10.3.1 ones), byte for
+             byte (no edits). Every file's git blob id below equals the blob id at that commit
              (checked with the GitHub API). This folder has `* -text` in .gitattributes so line endings stay as they are.
 
 Where each file lives in that repository
@@ -20,9 +21,9 @@ git blob ids (git hash-object --no-filters):
   a196255ba693a54533c972059893dde1c7cccded  NrFfnV2.cpp
   deda2cafb17945ef5f1e72ba5e429cb9e085987c  NrFfnV2.h
   d282f2b71ab32f47e19a305885ac2ba2158deb95  NrFourBitPlan.h
-  9c4427ed8e48c571a2d1826b67db6f4befa59b43  NrHost.cpp
-  586fd799a157ed6a25f7cf06708a1ee6ed8fea8a  NrHost.h
-  f61c5d198217bef65122c742c7c8f574df81e58c  NrHostPlan.h
+  75a71d252fadbc700f913248fb964c05ba75d293  NrHost.cpp
+  d6ee0c66ac7aca937a91353dab6069af7862ba2a  NrHost.h
+  2254ca00ec74cdedc6e67af3118e818ed1744498  NrHostPlan.h
   4d258a1566b3e8bd448e906000063544e075bd84  NrLayerDevice.h
   6acf5be585ad610a8bb1f2d90eabd52afbde3276  NrNet4.cpp
   3ba55d0645639866317156194e7d3f0e8d7a6afe  NrNet4.h
@@ -34,3 +35,6 @@ git blob ids (git hash-object --no-filters):
 
 Updating to a newer version of that repository: replace these files with the new ones, update this file, rebuild, run the
 bench. The shim (../shim.cpp) is ours and must not need edits to these files; if it does, stop and report.
+
+Why v0.10.3.1: its host runs the INT8, FP8 and NVFP4 plans (Int8Options, Fp8Options) and picks the sm89 kernels on RTX 40
+when a pack has them, per file back to sm86. The other eleven files here have the same blob ids at v0.10.1 and v0.10.3.1.
