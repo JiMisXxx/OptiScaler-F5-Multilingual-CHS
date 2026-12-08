@@ -2,14 +2,14 @@
 # The files are not in this folder: they are in the "nvfp4" folder of wilsjo2's OptiScaler NR v0.10.3.2, which goes into the
 # OptiScaler folder. Only the files the chosen weights need are checked (size and CRC32) once per session
 # before the plugin is loaded.
-format=1
+format=2
 name=NVFP4 (RTX 50)
 engine=nvfp4
 engine_dll=nr_engine.dll
 files_from=nvfp4
 host_version=v0.10.3.2
 gpu=sm120
-source=wilsjo2's OptiScaler NR v0.10.3.2 (GPL-3.0)
+source=files of wilsjo2's OptiScaler NR v0.10.3.2 release
 weights.Original=0
 weights.2xPass=10
 weights.3xPass=11
@@ -35,11 +35,11 @@ file.19=host4/prepost_manifest.txt|300|B2AE9CB2
 file.20=host4/repack_manifest.txt|266|03078F35
 file.21=modelA/ffn08_k4peek.cubin|140128|D17D3A5E
 file.22=modelA/ffn_v2.txt|999|18D87B9E
-file.23=modelA/ffn_v2_set10.bin|37765120|A4520E27|w=10
-file.24=modelA/ffn_v2_set11.bin|37765120|76E0F5AA|w=11
+file.23=modelA/ffn_v2_set10.bin|37765120|A4520E27
+file.24=modelA/ffn_v2_set11.bin|37765120|76E0F5AA
 file.25=modelA/ffn_v2_trained.bin|37765120|66343C9E
-file.26=net4_set10.txt|1|32D70693|w=10
-file.27=net4_set11.txt|1|32D70693|w=11
+file.26=net4_set10.txt|1|32D70693
+file.27=net4_set11.txt|1|32D70693
 file.28=prepost4/prepost4.bin|45312|2AA7C0ED
 file.29=prepost4/prepost4.txt|650|0A4BE05E
 file.30=prepost4/prepost4_post.cubin|155320|519BDF18
@@ -63,8 +63,8 @@ file.47=split4/split4_proj.cubin|35304|B52D57CD
 file.48=split4/split4_proj_small08.cubin|34272|D7F79A4B
 file.49=split4/split4_qkv.cubin|125344|69546F0C
 file.50=split4/split4_qkv_small08.cubin|126960|59009F9F
-file.51=split4/split4_set10.bin|19286528|140009BF|w=10
-file.52=split4/split4_set11.bin|19286528|D3DF2C5D|w=11
+file.51=split4/split4_set10.bin|19286528|140009BF
+file.52=split4/split4_set11.bin|19286528|D3DF2C5D
 file.53=split4/split4_trained.bin|19286528|C1C10CB0
 file.54=swin4/swin4.txt|2905|FBB7197D
 file.55=swin4/swin4_128_ds.cubin|122296|88AA3904
@@ -107,20 +107,20 @@ file.91=swin4/swin4_64_inpview.cubin|108624|F8B6C6DE
 file.92=swin4/swin4_64_outview.cubin|109320|1A2B0046
 file.93=swin4/swin4_64_plain.cubin|105408|D91B680C
 file.94=swin4/swin4_64_upsample.cubin|113936|A71C1CF5
-file.95=swin4/swin4_set10.bin|8903936|17F128CB|w=10
-file.96=swin4/swin4_set10.txt|1581|D5983CFB|w=10
-file.97=swin4/swin4_set10_fp8.bin|14462144|D00CACEA|w=10
-file.98=swin4/swin4_set11.bin|8903936|6FFF1B18|w=11
-file.99=swin4/swin4_set11.txt|1581|D5983CFB|w=11
-file.100=swin4/swin4_set11_fp8.bin|14462144|21304537|w=11
+file.95=swin4/swin4_set10.bin|8903936|17F128CB
+file.96=swin4/swin4_set10.txt|1581|D5983CFB
+file.97=swin4/swin4_set10_fp8.bin|14462144|D00CACEA
+file.98=swin4/swin4_set11.bin|8903936|6FFF1B18
+file.99=swin4/swin4_set11.txt|1581|D5983CFB
+file.100=swin4/swin4_set11_fp8.bin|14462144|21304537
 file.101=swin4/swin4_trained.bin|8903936|C3363D17
 file.102=swin4/swin4_trained.txt|1581|D5983CFB
 file.103=swin4/swin4_trained_fp8.bin|14462144|0053E085
 file.104=vit4/vit4.cubin|645392|5C1F1EEC
 file.105=vit4/vit4.txt|5304|EF31A0E5
 file.106=vit4/vit4_attention_warp09.cubin|665920|4DCF3703
-file.107=vit4/vit4_set10.bin|18896128|C0E55369|w=10
-file.108=vit4/vit4_set11.bin|18896128|73B8A043|w=11
+file.107=vit4/vit4_set10.bin|18896128|C0E55369
+file.108=vit4/vit4_set11.bin|18896128|73B8A043
 file.109=vit4/vit4_small09.cubin|286792|D850AAC6
 file.110=vit4/vit4_trained.bin|18896128|BF58A108
 file.111=vit4/vit_pool.cubin|18608|914D92DC

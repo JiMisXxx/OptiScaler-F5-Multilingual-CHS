@@ -19,13 +19,16 @@ import sys
 import zlib
 
 SETS = [
-    # folder name, set name, engine, weights, pack folder inside the nvfp4 folder, gpu text
+    # (set folder name, engine, weights the combo lists, prefix of the set's own pack folder inside the nvfp4 folder,
+    #  gpu text, what the set is for)
     ("NVFP4 (RTX 50)", "nvfp4", [("Original", 0), ("2xPass", 10), ("3xPass", 11)], "", "sm120",
      "the 4-bit host runs Model A for Preset A passes (RTX 50 only)"),
-    ("INT8 (RTX 30+)", "int8", [("Original", 1), ("2xPass", 2)], "int8/", "sm86 (RTX 30/40), sm120 (RTX 50)",
-     "the INT8 host runs Model A for Preset A passes (RTX 30 or newer; not tested on RTX 30)"),
-    ("FP8 (RTX 30+)", "fp8", [("2xPass", 5), ("3xPass", 6)], "fp8/", "sm89 (RTX 40, sm86 per file fallback), sm120 (RTX 50)",
-     "the FP8 host runs Model A for Preset A passes (RTX 30 or newer)"),
+    ("INT8 (RTX 30+)", "int8", [("Original", 1), ("2xPass", 2)], "int8/",
+     "RTX 30 sm86, RTX 40 sm89 (the shared helper file falls back to sm86), RTX 50 sm120",
+     "the INT8 host runs Model A for Preset A passes (RTX 30 or newer; not tested on RTX 30 or RTX 40)"),
+    ("FP8 (RTX 30+)", "fp8", [("2xPass", 5), ("3xPass", 6)], "fp8/",
+     "RTX 30 sm86, RTX 40 sm89 (per file fallback to sm86), RTX 50 sm120",
+     "the FP8 host runs Model A for Preset A passes (RTX 30 or newer; not tested on RTX 30 or RTX 40)"),
 ]
 OTHER_PACKS = ("int8/", "fp8/")
 
@@ -73,14 +76,14 @@ def build(folder, host_version, entry):
         % host_version,
         "# OptiScaler folder. Only the files the chosen weights need are checked (size and CRC32) once per session",
         "# before the plugin is loaded.",
-        "format=1",
+        "format=2",
         "name=%s" % set_name,
         "engine=%s" % kind,
         "engine_dll=nr_engine.dll",
         "files_from=nvfp4",
         "host_version=%s" % host_version,
         "gpu=%s" % gpu,
-        "source=wilsjo2's OptiScaler NR %s (GPL-3.0)" % host_version,
+        "source=files of wilsjo2's OptiScaler NR %s release" % host_version,
     ]
     for name, number in weights:
         lines.append("weights.%s=%d" % (name, number))
@@ -89,6 +92,8 @@ def build(folder, host_version, entry):
         tag = weights_tag(rel)
         if tag is not None and tag not in wanted:
             continue  # a weights file of a name this set does not offer
+        if kind == "nvfp4":
+            tag = None  # NVFP4 loads every weights set it finds at its first create: all of them are checked
         path = os.path.join(folder, rel)
         n += 1
         line = "file.%d=%s|%d|%08X" % (n, rel, os.path.getsize(path), crc32_of(path))
@@ -115,7 +120,8 @@ def main():
         target = os.path.join(args.out, entry[0], "set.txt")
         if args.check:
             have = open(target, "rb").read().decode("utf-8") if os.path.isfile(target) else None
-            same = have == text
+            # line endings do not count (a checkout may have changed them)
+            same = have is not None and have.replace("\r\n", "\n") == text.replace("\r\n", "\n")
             print("%-18s %s" % (entry[0], "same" if same else "DIFFERENT"))
             differ = differ or not same
         else:

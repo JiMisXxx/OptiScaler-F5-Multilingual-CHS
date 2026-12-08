@@ -1,15 +1,15 @@
-# Engine set: the INT8 host runs Model A for Preset A passes (RTX 30 or newer; not tested on RTX 30).
+# Engine set: the INT8 host runs Model A for Preset A passes (RTX 30 or newer; not tested on RTX 30 or RTX 40).
 # The files are not in this folder: they are in the "nvfp4" folder of wilsjo2's OptiScaler NR v0.10.3.2, which goes into the
 # OptiScaler folder. Only the files the chosen weights need are checked (size and CRC32) once per session
 # before the plugin is loaded.
-format=1
+format=2
 name=INT8 (RTX 30+)
 engine=int8
 engine_dll=nr_engine.dll
 files_from=nvfp4
 host_version=v0.10.3.2
-gpu=sm86 (RTX 30/40), sm120 (RTX 50)
-source=wilsjo2's OptiScaler NR v0.10.3.2 (GPL-3.0)
+gpu=RTX 30 sm86, RTX 40 sm89 (the shared helper file falls back to sm86), RTX 50 sm120
+source=files of wilsjo2's OptiScaler NR v0.10.3.2 release
 weights.Original=1
 weights.2xPass=2
 file.1=int8/amp_helpers_base.sm120.cubin|22104|681EB36A
