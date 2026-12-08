@@ -43,6 +43,7 @@ jobs:
           x64/Release/OptiScaler.dll
           x64/Release/OptiScaler.pdb
           x64/Release/a/*.dll
+          x64/Release/nr_engine/nr_engine.dll
         retention-days: 14
         if-no-files-found: error
 

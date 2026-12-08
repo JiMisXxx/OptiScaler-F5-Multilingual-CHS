@@ -104,7 +104,9 @@ nr_view_swap_smoke
 nr_kernel_fail_files_smoke
 nr_kernel_weights_pick_smoke
 nr_engine_rules_smoke
+nr_engine_lists_smoke
 nr_engine_router_smoke
+nr_engine_state_smoke
 opti_sharpen_gpu
 overlay_sensor_parsers_smoke
 path_under_smoke

@@ -307,7 +307,15 @@ int main()
     {
         const Manifest unk = ParseManifest("format=1\nname=x\nengine=int4\nengine_dll=a.dll\nweights.A=0\nfile.1=a.dll|1|0\n");
         CHECK(!unk.valid && unk.needsNewer);
-        CHECK(ParseManifest("format=2\nengine=nvfp4\n").needsNewer);
+        CHECK(ParseManifest("format=3\nengine=nvfp4\n").needsNewer);
+        // format 2 (files_from sets) and format 1 both load; an OptiScaler from before format 2 says "needs a newer
+        // one"
+        CHECK(!ParseManifest("format=2\nengine=nvfp4\n").needsNewer);
+        {
+            const char* two = "format=2\nname=S (RTX 50)\nengine=int8\nengine_dll=nr_engine.dll\nfiles_from=nvfp4\n"
+                              "host_version=v0.10.3.2\nweights.Original=1\nfile.1=int8/a.bin|1|0\n";
+            CHECK(ParseManifest(two).valid);
+        }
         CHECK(!ParseManifest("format=1\nname=x\nengine=nvfp4\nengine_dll=..\\a.dll\nweights.A=0\nfile.1=a.dll|1|0\n").needsNewer);
         CHECK(!ParseManifest("not a manifest").needsNewer);
         EngineInput e;
@@ -422,6 +430,225 @@ int main()
         std::error_code ec;
         std::filesystem::remove(file, ec);
         CHECK(!CheckFile(file, entry, cancel)); // missing
+    }
+
+    // Folder sets: set.txt says files_from=<folder> and host_version=<release>; the files live in that folder of the
+    // OptiScaler folder (wilsjo2's nvfp4 folder), the plugin DLL in the set's own folder
+    {
+        namespace fs = std::filesystem;
+        const std::string head = "format=1\nname=INT8 (RTX 30+)\nengine=int8\nengine_dll=nr_engine.dll\n"
+                                 "files_from=nvfp4\nhost_version=v0.10.3.2\nweights.Original=1\nweights.2xPass=2\n";
+        const std::string files = "file.1=int8/modelA_i8.plan|10|0\nfile.2=int8/int8_set1.bin|20|1|w=1\n"
+                                  "file.3=int8/int8_set2.bin|30|2|w=2\nfile.4=int8/shared.txt|5|3|w=1,2\n";
+        const Manifest f = ParseManifest(head + files);
+        CHECK(f.valid && f.filesFrom == "nvfp4" && f.hostVersion == "v0.10.3.2" && f.files.size() == 4);
+        const std::vector<int> one { 1 }, oneTwo { 1, 2 };
+        CHECK(f.files[0].weights.empty() && f.files[1].weights == one && f.files[3].weights == oneTwo);
+        // the plugin DLL is the set's own file: it is not in the list
+        CHECK(std::none_of(f.files.begin(), f.files.end(), [](const File& x) { return x.path == "nr_engine.dll"; }));
+
+        // Which files a weights name needs: the untagged ones and the ones tagged with its number
+        auto names = [](const std::vector<File>& v)
+        {
+            std::string s;
+            for (const File& x : v)
+                s += x.path.substr(x.path.rfind('/') + 1) + ",";
+            return s;
+        };
+        CHECK(names(NeededFiles(f, 1)) == "modelA_i8.plan,int8_set1.bin,shared.txt,");
+        CHECK(names(NeededFiles(f, 2)) == "modelA_i8.plan,int8_set2.bin,shared.txt,");
+        CHECK(NeededFiles(f, 99).size() == 1); // a number nothing is tagged with: the untagged ones only
+        unsigned long long total = 0;
+        for (const File& x : NeededFiles(f, 2))
+            total += x.size;
+        CHECK(total == 45);
+
+        // The folder name is one plain name: no path, no drive, no "..", host_version needed with it
+        for (const char* bad : { "a/b", "a\\b", "..", ".", "C:", "C:\\x", "\\\\server\\share", "../nvfp4", "nv:fp4",
+                                 "nvfp4.", "nv fp4 .." })
+        {
+            std::string t = head;
+            t.replace(t.find("files_from=nvfp4"), 16, std::string("files_from=") + bad);
+            CHECK(!ParseManifest(t + files).valid);
+        }
+        {
+            std::string t = head;
+            t.replace(t.find("files_from=nvfp4\n"), 17, "files_from=\n");
+            CHECK(!ParseManifest(t + files).valid); // empty value
+            t = head;
+            t.erase(t.find("host_version=v0.10.3.2\n"), 23);
+            CHECK(!ParseManifest(t + files).valid); // a folder set must name the host it was made for
+            t = head;
+            t.replace(t.find("v0.10.3.2"), 9, "v0/../3");
+            CHECK(!ParseManifest(t + files).valid);
+        }
+        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=x\n").valid);  // tag is not numbers
+        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=14\n").valid); // above the weights limit
+        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=\n").valid);
+        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|q=1\n").valid); // unknown tag
+        CHECK(!ParseManifest(head + "file.1=../a|1|0\n").valid);       // a path out of the folder
+        CHECK(!ParseManifest(head + "file.1=C:/a|1|0\n").valid);
+        // An old pack with its own files keeps parsing as before: no files_from, DLL listed
+        const Manifest old = ParseManifest(kGood);
+        CHECK(old.valid && old.filesFrom.empty() && old.hostVersion.empty());
+        CHECK(NeededFiles(old, 10).size() == 2);
+        CHECK(ParseManifest(std::string(kGood) + "host_version=v0.10.3.2\n").valid); // allowed with own files
+        // Without files_from the DLL must be listed (the rule of the old packs)
+        CHECK(
+            !ParseManifest("format=1\nname=x\nengine=int8\nengine_dll=nr_engine.dll\nweights.A=1\nfile.1=int8/a|1|0\n")
+                 .valid);
+
+        // The state of the folder, by looking at names and sizes only
+        const fs::path os = fs::temp_directory_path() / "nr_engine_folder_sets";
+        std::error_code ec;
+        fs::remove_all(os, ec);
+        fs::create_directories(os, ec);
+        const auto put = [&](const char* rel, size_t size)
+        {
+            fs::create_directories((os / "nvfp4" / rel).parent_path(), ec);
+            std::ofstream out(os / "nvfp4" / rel, std::ios::binary);
+            out << std::string(size, 'x');
+        };
+        CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::MissingFolder);
+        fs::create_directories(os / "nvfp4", ec);
+        CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::OtherVersion); // folder there, files not
+        put("int8/modelA_i8.plan", 10);
+        put("int8/int8_set1.bin", 20);
+        put("int8/shared.txt", 5);
+        CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::Ok);
+        CHECK(ProbeFilesFrom(os, f, 2).state == FilesState::OtherVersion); // set 2's file is missing
+        CHECK(ProbeFilesFrom(os, f, 2).file == "int8_set2.bin");
+        put("int8/int8_set2.bin", 31); // wrong size
+        CHECK(ProbeFilesFrom(os, f, 2).state == FilesState::OtherVersion);
+        CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::Ok); // set 1 does not look at set 2's file
+        put("int8/int8_set2.bin", 30);
+        CHECK(ProbeFilesFrom(os, f, 2).state == FilesState::Ok);
+        // A folder that is a file, and a set with its own files
+        fs::remove_all(os / "nvfp4", ec);
+        {
+            std::ofstream out(os / "nvfp4", std::ios::binary);
+            out << "x";
+        }
+        CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::MissingFolder);
+        CHECK(ProbeFilesFrom(os, old, 10).state == FilesState::Ok); // old pack: nothing outside the set is needed
+        fs::remove_all(os, ec);
+
+        // Where the files, the plugin and the pack are
+        {
+            const fs::path setDir = "C:/game/OptiScaler/nr_kernels/INT8 (RTX 30+)", osDir = "C:/game/OptiScaler";
+            const SetPaths i8 = PathsFor(f, setDir, osDir);
+            CHECK(i8.filesRoot == osDir / "nvfp4" && i8.pack == osDir / "nvfp4" / "int8" &&
+                  i8.dll == setDir / "nr_engine.dll");
+            Manifest fp4 = f;
+            fp4.kind = Kind::Nvfp4;
+            CHECK(PathsFor(fp4, setDir, osDir).pack == osDir / "nvfp4"); // the NVFP4 pack is the folder itself
+            const SetPaths own = PathsFor(old, setDir, osDir); // old pack: its own folder, pack named like the kind
+            CHECK(own.filesRoot == setDir && own.pack == setDir / "nvfp4" && own.dll == setDir / "nr_engine_nvfp4.dll");
+        }
+
+        // The words
+        CHECK(FilesFromLine(f, FilesState::MissingFolder) ==
+              "Needs wilsjo2's OptiScaler NR v0.10.3.2: copy only its OptiScaler\\nvfp4 folder into your OptiScaler "
+              "folder");
+        CHECK(FilesFromLine(f, FilesState::OtherVersion) ==
+              "The nvfp4 folder is another version: this set needs wilsjo2's OptiScaler NR v0.10.3.2 (copy only its "
+              "OptiScaler\\nvfp4 folder)");
+        CHECK(FilesFromLine(f, FilesState::Ok).empty() && FilesFromLine(old, FilesState::MissingFolder).empty());
+        EngineInput e;
+        e.kind = Kind::Int8;
+        e.filesRefusal = FilesFromLine(f, FilesState::MissingFolder);
+        e.filesFrom = "nvfp4";
+        e.hostVersion = "v0.10.3.2";
+        CHECK(StatusFor(e).text == e.filesRefusal + ". Base is running." && StatusFor(e).severity == 2 &&
+              StatusFor(e).retry);
+        e.filesRefusal.clear();
+        e.damagedFile = "int8_set1.bin";
+        CHECK(StatusFor(e).text ==
+              "Base is running: int8_set1.bin is not the one this set expects (another version, or "
+              "damaged). Put the nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 there again (copy only that "
+              "folder)");
+        e.filesFrom.clear();
+        CHECK(StatusFor(e).text == "Base is running: int8_set1.bin is damaged. Copy the nr_kernels folder again");
+
+        // The plugin answers which host release it was built from
+        static const char* version = "v0.10.3.2";
+        const auto answer = []() -> const char* { return version; };
+        CHECK(CheckHostVersion("v0.10.3.2", +answer, "nr_engine.dll").empty());
+        CHECK(CheckHostVersion("", nullptr, "nr_engine.dll").empty()); // a list that names no host: nothing to compare
+        version = "v0.10.1";
+        CHECK(CheckHostVersion("v0.10.3.2", +answer, "nr_engine.dll") ==
+              "nr_engine.dll is not the build this set was made for. Copy the nr_kernels folder again");
+        // A plugin from before the handshake (no export) with a list that names a host: refused the same way
+        CHECK(CheckHostVersion("v0.10.3.2", nullptr, "nr_engine.dll") ==
+              "nr_engine.dll is not the build this set was made for. Copy the nr_kernels folder again");
+        version = nullptr;
+        CHECK(!CheckHostVersion("v0.10.3.2", +answer, "nr_engine.dll").empty());
+
+        // D5: the stamp covers the files given; another weights name has another stamp, and a file of another weights
+        // that changes does not move it
+        put("int8/modelA_i8.plan", 10);
+        put("int8/int8_set1.bin", 20);
+        put("int8/int8_set2.bin", 30);
+        put("int8/shared.txt", 5);
+        const std::string s1 = FolderStamp(os / "nvfp4", NeededFiles(f, 1), "text", "w=1");
+        const std::string s2 = FolderStamp(os / "nvfp4", NeededFiles(f, 2), "text", "w=2");
+        CHECK(!s1.empty() && !s2.empty() && s1 != s2);
+        fs::last_write_time(os / "nvfp4/int8/int8_set2.bin",
+                            fs::last_write_time(os / "nvfp4/int8/int8_set2.bin") + std::chrono::hours(2));
+        CHECK(FolderStamp(os / "nvfp4", NeededFiles(f, 1), "text", "w=1") == s1);
+        CHECK(FolderStamp(os / "nvfp4", NeededFiles(f, 2), "text", "w=2") != s2);
+        fs::remove_all(os, ec);
+    }
+
+    // The INT8 list offers Original and 2xPass. The names of the old pack ("Original Alt", "2xPass Alt") that a player
+    // may have saved are not in it: the default runs and one line says so
+    {
+        const Manifest i8 =
+            ParseManifest("format=1\nname=INT8 (RTX 30+)\nengine=int8\nengine_dll=nr_engine.dll\n"
+                          "files_from=nvfp4\nhost_version=v0.10.3.2\nweights.Original=1\nweights.2xPass=2\n"
+                          "file.1=int8/a.plan|1|0\n");
+        CHECK(i8.valid && i8.weights.size() == 2);
+        for (const char* saved : { "Original Alt", "2xPass Alt" })
+        {
+            CHECK(WeightsListed(i8, saved).empty() && WeightsNumber(i8, saved) == 1);
+            CHECK(WeightsShown(i8, saved) == std::string(saved) + " (not offered by this set)");
+            const auto lines = WeightsLines(i8, saved, 1);
+            CHECK(lines.size() == 1 && lines[0] == std::string("The saved weights \"") + saved +
+                                                       "\" are not in this set: Original runs instead.");
+        }
+        CHECK(WeightsNumber(i8, "2xpass") == 2 && WeightsNumber(i8, "") == 1);
+    }
+
+    // The card's own words, used as the grey reason of a set and in the status line
+    CHECK(GpuLine(Kind::Nvfp4, "RTX 40") == "NVFP4 needs an RTX 50 GPU (this is RTX 40)");
+    CHECK(GpuLine(Kind::Int8, "RTX 20") == "INT8 needs an RTX 30 or newer GPU (this is RTX 20)");
+
+    // A folder name outside the system code page must not throw in the stamp or the log text (render thread)
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / L"nr_engine_stamp_\u65e5\u672c\u8a9e_\u0416";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        {
+            std::ofstream out(dir / L"a.bin", std::ios::binary);
+            out << "12345";
+        }
+        std::vector<File> files { { "a.bin", 5, 0 } };
+        bool threw = false;
+        std::string stamp, text;
+        try
+        {
+            stamp = FolderStamp(dir, files, "manifest");
+            text = PathText(dir);
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+        CHECK(!threw && !stamp.empty() && text.find("nr_engine_stamp_") != std::string::npos);
+        CHECK(stamp == FolderStamp(dir, files, "manifest"));
+        std::filesystem::remove_all(dir, ec);
     }
 
     // ReasonText: only missing entry points mean an old driver; a failed NVAPI call is its own text

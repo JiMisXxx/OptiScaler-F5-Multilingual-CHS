@@ -25,9 +25,10 @@ namespace DlssNr::EngineRules
 {
 struct File
 {
-    std::string path; // relative to the set's folder, forward slashes
+    std::string path; // relative to the set's folder (or to the files_from folder), forward slashes
     unsigned long long size = 0;
     uint32_t crc = 0;
+    std::vector<int> weights; // needed only by these weights numbers; empty = every weights name needs it
 };
 
 // What an engine set computes in. The pack folder inside the set is named like the kind.
@@ -70,6 +71,9 @@ struct Manifest
     Kind kind = Kind::Nvfp4;
     std::string dll;    // plain file name of the plugin, one of the listed files
     std::string source;
+    std::string
+        filesFrom; // a plain folder name in the OptiScaler folder that holds the set's files; empty = the set's own
+    std::string hostVersion; // the host release the set's list and plugin were made for ("v0.10.3.2")
     std::vector<std::pair<std::string, int>>
         weights; // the names the weights combo lists, and the set number each means
     std::vector<File> files;
@@ -149,6 +153,27 @@ inline bool ParseUnsigned(std::string_view text, unsigned long long& out, int ba
     return r.ec == std::errc() && r.ptr == text.data() + text.size();
 }
 
+// The "w=1,2" tag of a file line: the weights numbers (0 to 13, the same limit as the weights lines) that need the file
+inline bool ParseWeightsTag(std::string_view tag, std::vector<int>& out)
+{
+    tag = Trim(tag);
+    if (tag.rfind("w=", 0) != 0)
+        return false;
+    tag.remove_prefix(2);
+    size_t at = 0;
+    while (true)
+    {
+        const size_t comma = tag.find(',', at);
+        unsigned long long n = 0;
+        if (!ParseUnsigned(tag.substr(at, comma == std::string_view::npos ? comma : comma - at), n) || n > 13)
+            return false;
+        out.push_back((int) n);
+        if (comma == std::string_view::npos)
+            return true;
+        at = comma + 1;
+    }
+}
+
 // True when the manifest asks for an engine (the forwarder never sees such a set)
 inline bool IsEngineManifest(std::string_view text)
 {
@@ -169,9 +194,13 @@ inline bool IsEngineManifest(std::string_view text)
 }
 
 // set.txt of an engine set: key=value lines, '#' starts a comment line.
-//   format=1  name=...  engine=nvfp4|int8|fp8  engine_dll=<plugin DLL file name>  source=...
+//   format=1 or 2  name=...  engine=nvfp4|int8|fp8  engine_dll=<plugin DLL file name>  source=...
 //   weights.<Name>=<set number>     the names the weights combo lists while this set is chosen
-//   file.<n>=<relative path>|<size>|<CRC32 in hex>   every file of the set, the plugin DLL included
+//   file.<n>=<relative path>|<size>|<CRC32 in hex>[|w=<n>,<n>]
+//       every file of the set, the plugin DLL included. w= says which weights numbers need the file (none: all).
+//   files_from=<folder>  host_version=<release>   the files are not in the set's folder but in this one folder of the
+//       OptiScaler folder (a third party's, put there by the player); the plugin DLL stays in the set's folder and is
+//       not listed. The DLL must answer the same host release (nr_engine_host_version).
 inline Manifest ParseManifest(std::string_view text)
 {
     Manifest m;
@@ -200,13 +229,16 @@ inline Manifest ParseManifest(std::string_view text)
         if (key == "format")
         {
             unsigned long long v = 0;
-            if (!ParseUnsigned(value, v) || v != 1)
+            // 1 = the set holds its own files, 2 = the files are in a folder of the OptiScaler folder (files_from). An
+            // OptiScaler from before files_from answers format 2 with "needs a newer OptiScaler" instead of calling the
+            // set damaged; both are read here.
+            if (!ParseUnsigned(value, v) || (v != 1 && v != 2))
             {
                 fail("unknown manifest format");
-                m.needsNewer = v > 1; // a later format of the same file: an older OptiScaler cannot read it
+                m.needsNewer = v > 2; // a later format of the same file: an older OptiScaler cannot read it
                 return m;
             }
-            format = 1;
+            format = (int) v;
         }
         else if (key == "name")
             m.name = value;
@@ -216,6 +248,18 @@ inline Manifest ParseManifest(std::string_view text)
             m.dll = value;
         else if (key == "source")
             m.source = value;
+        else if (key == "files_from")
+        {
+            if (!PlainName(value))
+                return fail("the files_from folder is not a plain folder name");
+            m.filesFrom = value;
+        }
+        else if (key == "host_version")
+        {
+            if (!PlainName(value))
+                return fail("the host_version is not usable");
+            m.hostVersion = value;
+        }
         else if (key.rfind("weights.", 0) == 0)
         {
             const std::string label = key.substr(8);
@@ -230,18 +274,24 @@ inline Manifest ParseManifest(std::string_view text)
             const size_t bar2 = bar1 == std::string::npos ? bar1 : value.find('|', bar1 + 1);
             if (bar2 == std::string::npos)
                 return fail("a file line that is not usable");
+            const size_t bar3 = value.find('|', bar2 + 1);
             File f;
             f.path = SafeRelativePath(value.substr(0, bar1));
             unsigned long long crc = 0;
             if (f.path.empty() || !ParseUnsigned(value.substr(bar1 + 1, bar2 - bar1 - 1), f.size) ||
-                !ParseUnsigned(value.substr(bar2 + 1), crc, 16) || crc > 0xFFFFFFFFull)
+                !ParseUnsigned(bar3 == std::string::npos ? value.substr(bar2 + 1)
+                                                         : value.substr(bar2 + 1, bar3 - bar2 - 1),
+                               crc, 16) ||
+                crc > 0xFFFFFFFFull)
                 return fail("a file line that is not usable");
             f.crc = (uint32_t) crc;
+            if (bar3 != std::string::npos && !ParseWeightsTag(value.substr(bar3 + 1), f.weights))
+                return fail("a file line that is not usable");
             m.files.push_back(std::move(f));
         }
         // other keys (format notes, gpu, ...) are for people
     }
-    if (format != 1)
+    if (format == 0)
         return fail("no manifest format");
     if (!KindFromName(m.engine, m.kind))
     {
@@ -259,7 +309,10 @@ inline Manifest ParseManifest(std::string_view text)
         for (size_t j = i + 1; j < m.weights.size(); ++j)
             if (EqualsNoCase(m.weights[i].first, m.weights[j].first))
                 return fail("a weights name twice");
-    bool dllListed = false;
+    // A set with its files in another folder names the host release it was made for and does not list its own plugin
+    if (!m.filesFrom.empty() && m.hostVersion.empty())
+        return fail("files_from without host_version");
+    bool dllListed = !m.filesFrom.empty();
     for (size_t i = 0; i < m.files.size(); ++i)
     {
         dllListed = dllListed || EqualsNoCase(m.files[i].path, m.dll);
@@ -370,11 +423,103 @@ inline std::vector<std::string> WeightsLines(const Manifest& m, const std::strin
     return lines;
 }
 
+// The files a weights number needs: the untagged ones and the ones tagged with it. Only these are looked at and read
+// for a weights name (the INT8 weights files are 300 MB each; a player runs one).
+inline std::vector<File> NeededFiles(const Manifest& m, int weightsNumber)
+{
+    std::vector<File> needed;
+    for (const File& f : m.files)
+        if (f.weights.empty() || std::find(f.weights.begin(), f.weights.end(), weightsNumber) != f.weights.end())
+            needed.push_back(f);
+    return needed;
+}
+
+// The folder a set's files_from names, as the files look from outside (names and sizes only, no content read)
+enum class FilesState
+{
+    Ok = 0,
+    MissingFolder = 1, // the folder is not in the OptiScaler folder
+    OtherVersion = 2   // it is there, but a needed file is missing or has another size
+};
+
+struct FilesProbe
+{
+    FilesState state = FilesState::Ok;
+    std::string file; // the first needed file that is not as listed (OtherVersion)
+};
+
+// `osFolder` is the OptiScaler folder. A set with its own files (no files_from) is always Ok here: its files are
+// checked by content when it is chosen.
+inline FilesProbe ProbeFilesFrom(const std::filesystem::path& osFolder, const Manifest& m, int weightsNumber)
+{
+    FilesProbe probe;
+    if (m.filesFrom.empty())
+        return probe;
+    std::error_code ec;
+    const std::filesystem::path dir = osFolder / std::filesystem::path(m.filesFrom);
+    if (!std::filesystem::is_directory(dir, ec))
+    {
+        probe.state = FilesState::MissingFolder;
+        return probe;
+    }
+    for (const File& f : NeededFiles(m, weightsNumber))
+    {
+        std::error_code ec2;
+        const auto size = std::filesystem::file_size(dir / std::filesystem::path(f.path).make_preferred(), ec2);
+        if (ec2 || size != f.size)
+        {
+            probe.state = FilesState::OtherVersion;
+            probe.file =
+                f.path.substr(f.path.find_last_of('/') == std::string::npos ? 0 : f.path.find_last_of('/') + 1);
+            return probe;
+        }
+    }
+    return probe;
+}
+
+// Where a set's files, its plugin and the pack folder it hands the plugin are. A set with its own files keeps them in a
+// folder named like its kind; one with files_from reads the folder of the OptiScaler folder (the NVFP4 pack is that
+// folder itself, INT8 and FP8 keep theirs in a folder named like the kind inside it).
+struct SetPaths
+{
+    std::filesystem::path filesRoot; // the files of the list are relative to this
+    std::filesystem::path dll;       // the plugin, always in the set's own folder
+    std::filesystem::path pack;
+};
+
+inline SetPaths PathsFor(const Manifest& m, const std::filesystem::path& setDir, const std::filesystem::path& osFolder)
+{
+    SetPaths p;
+    const bool own = m.filesFrom.empty();
+    p.filesRoot = own ? setDir : osFolder / std::filesystem::path(m.filesFrom);
+    p.dll = setDir / m.dll;
+    p.pack = (own || m.kind != Kind::Nvfp4) ? p.filesRoot / KindName(m.kind) : p.filesRoot;
+    return p;
+}
+
+inline std::string HostRelease(const Manifest& m) { return "wilsjo2's OptiScaler NR " + m.hostVersion; }
+
+// What the Kernels page says about a folder set whose folder is not right (empty when it is, or for a set with its own
+// files)
+inline std::string FilesFromLine(const Manifest& m, FilesState state)
+{
+    if (m.filesFrom.empty() || state == FilesState::Ok)
+        return {};
+    // His zip also holds OptiScaler.dll, OptiScaler.ini and libxess_fg.dll: unzipped over the game it would replace
+    // this build, so the line says to copy the one folder only
+    if (state == FilesState::MissingFolder)
+        return "Needs " + HostRelease(m) + ": copy only its OptiScaler\\" + m.filesFrom +
+               " folder into your OptiScaler folder";
+    return "The " + m.filesFrom + " folder is another version: this set needs " + HostRelease(m) +
+           " (copy only its OptiScaler\\" + m.filesFrom + " folder)";
+}
+
 // Why the engine cannot run on this GPU, by its name and vendor ("RTX 20", "RTX 30", "RTX 40", "GTX", "a non-NVIDIA
-// GPU"), or empty when it may. NVFP4 needs an RTX 50; INT8 and FP8 run on RTX 30, 40 and 50 (code for compute
-// capability 8.6 runs on 30 and 40, 12.0 on 50). A vendor id of 0 means unknown. A name this does not know is tried
-// (workstation cards such as "RTX A4000" are Ampere). Turing cards named "Quadro RTX nnnn" and "TITAN RTX" are RTX 20,
-// the mobile "RTX 2050" is Ampere (RTX 30), and "RTX 2000 Ada" style names are Ada (RTX 40).
+// GPU"), or empty when it may. NVFP4 needs an RTX 50; INT8 and FP8 run on RTX 30, 40 and 50 (the lists name the code:
+// sm86 for RTX 30, sm89 for RTX 40, where the shared helper file falls back to sm86, sm120 for RTX 50). A vendor id of
+// 0 means unknown. A name this does not know is tried (workstation cards such as "RTX A4000" are Ampere). Turing cards
+// named "Quadro RTX nnnn" and "TITAN RTX" are RTX 20, the mobile "RTX 2050" is Ampere (RTX 30), and "RTX 2000 Ada"
+// style names are Ada (RTX 40).
 inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::Nvfp4, unsigned vendorId = 0)
 {
     if (vendorId != 0 && vendorId != 0x10DE)
@@ -404,6 +549,12 @@ inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::
     return {};
 }
 
+// The card reason of a set that can never run on this GPU, as the Kernels page says it (grey reason and status line)
+inline std::string GpuLine(Kind kind, const std::string& refusal)
+{
+    return std::string(KindLabel(kind)) + " needs " + KindGpuNeed(kind) + " (this is " + refusal + ")";
+}
+
 // The plugin of a set was loaded: does it know its kind? `setKind` is its nr_engine_set_kind (null = the plugin has
 // none: an NVFP4 plugin from before the kinds), `error` its last error text. Returns the reason in plain words, empty
 // when the plugin can run this kind. Never reads the system's last error.
@@ -418,6 +569,20 @@ inline std::string CheckPluginKind(Kind kind, int (*setKind)(int), const char* (
     const char* text = error ? error() : nullptr;
     return dllName +
            (text != nullptr && *text != 0 ? std::string(": ") + text : std::string(" cannot run ") + KindLabel(kind));
+}
+
+// The plugin of a set that names a host release must answer the same one: a list from one release with a plugin from
+// another (a zip copied over an older pack by halves) is refused: the plugin is loaded to ask, then not used. `version`
+// is its nr_engine_host_version (null = the plugin has none). Empty = fine, also for a set that names no release (the
+// packs with their own files).
+inline std::string CheckHostVersion(const std::string& wanted, const char* (*version)(), const std::string& dllName)
+{
+    if (wanted.empty())
+        return {};
+    const char* have = version ? version() : nullptr;
+    if (have != nullptr && wanted == have)
+        return {};
+    return dllName + " is not the build this set was made for. Copy the nr_kernels folder again";
 }
 
 // What the engine plugin or the host says when a feature could not be made, in plain words (after "Base is running: ")
@@ -594,15 +759,33 @@ inline bool CheckFile(const std::filesystem::path& file, const File& entry, std:
     return !cancel && (crc ^ 0xFFFFFFFFu) == entry.crc;
 }
 
+// A path as UTF-8 text for stamps and log lines. path::string() throws for a folder name outside the system code page,
+// and these run on the render thread and on the check's worker thread.
+inline std::string PathText(const std::filesystem::path& p)
+{
+    try
+    {
+        const auto u8 = p.generic_u8string();
+        return std::string(u8.begin(), u8.end());
+    }
+    catch (...)
+    {
+        return "(a folder whose name cannot be written out)";
+    }
+}
+
 // A set that was checked this session is not read again at every switch: what identifies it is the folder, the
 // manifest's text and every listed file's size and write time. Any difference, or a file that cannot be looked at,
 // gives no stamp (empty) and the whole set is read.
-inline std::string FolderStamp(const std::filesystem::path& dir, const Manifest& m, const std::string& manifestText)
+// `files` are the ones the chosen weights name needs; `tag` tells weights names apart (the same folder and manifest,
+// other files).
+inline std::string FolderStamp(const std::filesystem::path& dir, const std::vector<File>& files,
+                               const std::string& manifestText, const std::string& tag = std::string())
 {
     uint32_t crc = 0xFFFFFFFFu;
     crc = Crc32Update(crc, reinterpret_cast<const uint8_t*>(manifestText.data()), manifestText.size()) ^ 0xFFFFFFFFu;
-    std::string stamp = dir.generic_string() + "|" + std::to_string(crc);
-    for (const File& f : m.files)
+    std::string stamp = PathText(dir) + "|" + std::to_string(crc) + "|" + tag;
+    for (const File& f : files)
     {
         std::error_code ec;
         const auto path = dir / std::filesystem::path(f.path).make_preferred();
@@ -615,6 +798,11 @@ inline std::string FolderStamp(const std::filesystem::path& dir, const Manifest&
         stamp += "|" + std::to_string((long long) time.time_since_epoch().count());
     }
     return stamp;
+}
+
+inline std::string FolderStamp(const std::filesystem::path& dir, const Manifest& m, const std::string& manifestText)
+{
+    return FolderStamp(dir, m.files, manifestText);
 }
 
 class VerifiedSets
@@ -648,7 +836,7 @@ class VerifiedSets
 struct EngineInput
 {
     Kind kind = Kind::Nvfp4;
-    std::string dllName = "nr_engine_nvfp4.dll"; // the set's plugin, for "is missing or would not load"
+    std::string dllName = "nr_engine.dll";       // the set's plugin, for "is missing or would not load"
     std::string name;                            // the latched set, "NVFP4 (RTX 50)"
     bool manifestOk = true;
     bool manifestNewer = false; // the manifest asks for something only a newer OptiScaler runs
@@ -658,6 +846,9 @@ struct EngineInput
     unsigned long long checkedBytes = 0;
     unsigned long long totalBytes = 0;
     std::string damagedFile;  // the first file that does not match the manifest
+    std::string filesFrom;    // the set's files_from folder ("" = its own files)
+    std::string hostVersion;  // the host release the set was made for
+    std::string filesRefusal; // FilesFromLine: the folder is missing or another version ("" = fine)
     bool dllFailed = false;   // the plugin is missing or would not load
     std::string dllReason;    // why, when the plugin said (too old for the kind, ...); empty = the generic words
     std::string createReason; // the plugin's reason when the last create failed
@@ -692,13 +883,18 @@ inline EngineStatus StatusFor(const EngineInput& in)
         return { "Base is running: the set's files are damaged. Copy the nr_kernels folder again", 2, true };
     }
     if (!in.gpuRefusal.empty())
-        return { std::string("Base is running: ") + KindLabel(in.kind) + " needs " + KindGpuNeed(in.kind) +
-                     " (this is " + in.gpuRefusal + ")",
-                 2, false };
+        return { "Base is running: " + GpuLine(in.kind, in.gpuRefusal), 2, false };
+    if (!in.filesRefusal.empty())
+        return { in.filesRefusal + ". Base is running.", 2, true };
     if (in.checking)
         return { "Checking files: " + std::to_string(in.checkedBytes >> 20) + " of " +
                      std::to_string((in.totalBytes + (1u << 20) - 1) >> 20) + " MB",
                  0, false };
+    if (!in.damagedFile.empty() && !in.filesFrom.empty())
+        return { "Base is running: " + in.damagedFile +
+                     " is not the one this set expects (another version, or damaged). Put the " + in.filesFrom +
+                     " folder from wilsjo2's OptiScaler NR " + in.hostVersion + " there again (copy only that folder)",
+                 2, true };
     if (!in.damagedFile.empty())
         return { "Base is running: " + in.damagedFile + " is damaged. Copy the nr_kernels folder again", 2, true };
     if (in.dllFailed && !in.dllReason.empty())

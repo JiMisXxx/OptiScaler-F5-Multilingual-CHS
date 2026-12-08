@@ -158,8 +158,8 @@ jobs:
         "F5LOW_KIT_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
     - name: Package via package_release.ps1
-      # The Build step above already built both projects in OptiScaler.sln (OptiScaler and
-      # dlssnr_forwarder), and the forwarder's own OutDir lands in the same shared x64\Release\a\
+      # The Build step above already built every project in OptiScaler.sln (OptiScaler, the
+      # dlssnr_forwarder and the nr_engine plugin), and the forwarder's own OutDir lands in the same shared x64\Release\a\
       # folder package_release.ps1 falls back to -- so -SkipBuild is correct here, not a shortcut
       # taken for speed. This is what gets the nightly the same file allowlist, forwarder-export
       # check, and ini safety checks every tagged F5 release gets, instead of a raw copy of the

@@ -110,10 +110,30 @@ inline bool PageVisible(bool exportsAvailable, size_t listedSets, const std::str
     return exportsAvailable && listedSets > 0;
 }
 
-// The Model weights card has one home: the Kernels page when that page shows, else the Passes page (a player without
-// kernel sets, an older forwarder or native Vulkan still has to be able to choose weights).
-inline bool WeightsCardOnKernelsPage(bool pageVisible) { return pageVisible; }
-inline bool WeightsCardOnPassesPage(bool pageVisible) { return !pageVisible; }
+// The same with the engine sets told apart: they run on their own plugin and need none of the forwarder's exports, so a
+// page that has one shows without asking the forwarder (which would load its DLL for every player, as every release
+// carries three engine sets). `probe` asks the forwarder and is only called when an ordinary set could use the answer.
+template <class Probe>
+inline bool PageVisibleFor(size_t engineSets, size_t ordinarySets, const std::string& configured, Probe probe)
+{
+    if (!IsBase(configured) || engineSets > 0)
+        return true;
+    return ordinarySets > 0 && probe();
+}
+
+// The Model weights card has one home: the Kernels page when that page shows and has a set that moves it (`usableSets`:
+// the ordinary sets and the Base pack, not the engine sets that every release carries), or a set is already chosen;
+// else the Passes page. A page that only holds engine sets that are not chosen (their folder may be missing, the GPU
+// may be refused) is there to say why; the weights card stays where a player without kernel sets, with an older
+// forwarder or on native Vulkan finds it.
+inline bool WeightsCardOnKernelsPage(bool pageVisible, size_t usableSets, const std::string& configured)
+{
+    return pageVisible && (usableSets > 0 || !IsBase(configured));
+}
+inline bool WeightsCardOnPassesPage(bool pageVisible, size_t usableSets, const std::string& configured)
+{
+    return !WeightsCardOnKernelsPage(pageVisible, usableSets, configured);
+}
 
 // The set Neural Rendering is latched to. It follows the setting whenever the switch is off or was flipped since the
 // last look (also when it went off and on again within one frame), and stays put while it is on.
@@ -265,6 +285,7 @@ struct StatusInput
     EngineRules::EngineInput engine; // what the engine set reports, used when engineSet
     bool heldBack = false;           // a dead session did not get through this set's safe start: Base runs
     bool hostForwarderOld = false;   // the forwarder cannot run "My Base" (no host_kernels export)
+    std::string greyReason; // the chosen engine set is greyed in the list (card or folder): why, in the page's words
 };
 
 // What the Parts card says about the forwarder's last answer (dlssnr_kernels_regs_status): 1 building, 2 the edited
@@ -310,6 +331,9 @@ inline Status StatusFor(const StatusInput& in)
     {
         if (want.empty())
             return { "Base: the DLL's own kernels", Severity::Normal };
+        // A set that cannot run here (its folder is missing, the card is too old) must not be offered as one to turn on
+        if (!in.greyReason.empty())
+            return { "Chosen: " + want + ". " + in.greyReason + ". Base runs instead.", Severity::Warning };
         return { "Chosen: " + want + ". Turn on Neural Rendering to use it.", Severity::Normal };
     }
     const std::string latched = Effective(in.latched);
