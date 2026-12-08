@@ -9,6 +9,10 @@
 //            evaluation, the last output (--out raw RGB floats) and its CRC32 (run it in several processes to see that
 //            the output does not change). --kind 0|1|2 tells a plugin NVFP4 / INT8 / FP8 (nr_engine_set_kind).
 //   multi    --plugins "dll|pack|kind|set;..." several plugin DLLs (one copy each) alive in one process.
+//   sets     --os <OptiScaler folder> --sets "NVFP4 (RTX 50)=Original;INT8 (RTX 30+)=2xPass" the set folders of a
+//   package through
+//            the loader's own rules (folder state, the files the weights need, plugin kind and host release); one set
+//            runs like run, several stay alive together like multi. Prints the status line the page would show.
 // build (from the repo root, vcvars64 on): cl /O2 /MD /EHsc /std:c++20 /utf-8 /IOptiScaler\dlssnr /Iexternal\nvapi
 //   OptiScaler\dlssnr\engine_nvfp4\tests\life.cpp d3d12.lib dxgi.lib dxguid.lib
 #define NOMINMAX
@@ -18,13 +22,18 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#include "DlssNr_EngineRules.h"
 
 using Microsoft::WRL::ComPtr;
 #define CHECK(x)                                                                                                       \
@@ -1759,11 +1768,145 @@ static int ModeMulti(Gpu& g, const std::wstring& specs, UINT w, UINT h, int roun
     return (!fails && !bad && worst <= 16.0) ? 0 : 1;
 }
 
+// ---- sets: a packaged set folder through the same rules the loader uses (DlssNr_EngineRules.h): the manifest, the
+// folder state, the files the weights name needs (size and CRC32), the plugin (kind and host release), the pack folder.
+// The line it prints is the page's status line. One set: one picture through it (like run). Several: all their plugin
+// copies alive together for --rounds rounds (like multi).
+struct PreparedSet
+{
+    std::wstring dll, pack;
+    int kind = 0, number = 0;
+};
+
+static bool PrepareSet(const std::filesystem::path& os, const std::string& name, const std::string& weights,
+                       const std::string& gpuName, PreparedSet& out)
+{
+    using namespace DlssNr::EngineRules;
+    const auto dir = os / L"nr_kernels" / std::filesystem::path(name);
+    std::ifstream in(dir / L"set.txt", std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const Manifest m = ParseManifest(text);
+    EngineInput st;
+    st.name = m.name;
+    st.kind = m.kind;
+    st.dllName = m.dll.empty() ? st.dllName : m.dll;
+    st.gpuName = gpuName;
+    auto say = [&](const char* how)
+    {
+        const EngineStatus s = StatusFor(st);
+        printf("sets: %-18s weights %-8s %s: %s\n", name.c_str(), weights.c_str(), how, s.text.c_str());
+    };
+    if (!m.valid)
+    {
+        st.manifestOk = false;
+        st.manifestNewer = m.needsNewer;
+        say("refused");
+        return false;
+    }
+    st.gpuRefusal = GpuRefusal(gpuName, m.kind, 0x10DE);
+    st.filesFrom = m.filesFrom;
+    st.hostVersion = m.hostVersion;
+    out.number = WeightsNumber(m, weights);
+    out.kind = (int) m.kind;
+    const auto probe = ProbeFilesFrom(os, m, out.number);
+    st.filesRefusal = FilesFromLine(m, probe.state);
+    const SetPaths paths = PathsFor(m, dir, os);
+    out.dll = paths.dll.wstring();
+    out.pack = paths.pack.wstring();
+    if (!st.gpuRefusal.empty() || !st.filesRefusal.empty())
+    {
+        say("refused");
+        return false;
+    }
+    const auto files = NeededFiles(m, out.number);
+    std::atomic<bool> cancel { false };
+    const auto t0 = GetTickCount64();
+    unsigned long long bytes = 0;
+    for (const File& f : files)
+    {
+        bytes += f.size;
+        if (!CheckFile(paths.filesRoot / std::filesystem::path(f.path).make_preferred(), f, cancel))
+        {
+            st.damagedFile =
+                f.path.substr(f.path.find_last_of('/') == std::string::npos ? 0 : f.path.find_last_of('/') + 1);
+            say("refused");
+            return false;
+        }
+    }
+    printf("sets: %-18s %zu files, %.0f MB checked in %.1f s\n", name.c_str(), files.size(), bytes / 1048576.0,
+           (GetTickCount64() - t0) / 1000.0);
+    HMODULE dll = LoadLibraryExW(out.dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!dll)
+    {
+        st.dllFailed = true;
+        say("refused");
+        return false;
+    }
+    auto P = [&](const char* n) { return (void*) GetProcAddress(dll, n); };
+    auto error = (const char* (*) ()) P("dlssnr_call_error");
+    st.dllReason = CheckPluginKind(m.kind, (int (*)(int)) P("nr_engine_set_kind"), error, m.dll);
+    if (st.dllReason.empty())
+        st.dllReason = CheckHostVersion(m.hostVersion, (const char* (*) ()) P("nr_engine_host_version"), m.dll);
+    st.dllFailed = !st.dllReason.empty();
+    st.featureBuilt = st.engineRunning = true;
+    say(st.dllFailed ? "refused" : "ready");
+    return !st.dllFailed;
+}
+
+static int ModeSets(Gpu& g, const std::wstring& osFolder, const std::wstring& sets, UINT w, UINT h, int rounds,
+                    int frames, const std::wstring& dds, const std::wstring& outFile, const std::wstring& csv)
+{
+    DXGI_ADAPTER_DESC1 d;
+    ComPtr<IDXGIAdapter1> a;
+    g.adapter.As(&a);
+    a->GetDesc1(&d);
+    std::string gpu;
+    for (const wchar_t* c = d.Description; *c; ++c)
+        gpu.push_back((char) *c);
+    std::vector<PreparedSet> prepared;
+    std::wstring spec;
+    size_t at = 0;
+    while (at < sets.size())
+    {
+        size_t end = sets.find(L';', at);
+        if (end == std::wstring::npos)
+            end = sets.size();
+        std::wstring item = sets.substr(at, end - at);
+        at = end + 1;
+        const size_t eq = item.find(L'=');
+        std::string name, weights;
+        for (wchar_t c : item.substr(0, eq))
+            name.push_back((char) c);
+        if (eq != std::wstring::npos)
+            for (wchar_t c : item.substr(eq + 1))
+                weights.push_back((char) c);
+        PreparedSet p;
+        if (!PrepareSet(osFolder, name, weights, gpu, p))
+            return 3;
+        spec += (spec.empty() ? L"" : L";") + p.dll + L"|" + p.pack + L"|" + std::to_wstring(p.kind) + L"|" +
+                std::to_wstring(p.number);
+        prepared.push_back(p);
+    }
+    if (prepared.size() > 1)
+        return ModeMulti(g, spec, w, h, rounds, frames);
+    if (prepared.empty())
+        return 1;
+    if (!Eng::Load(prepared[0].dll.c_str()))
+        return 3;
+    Eng::setLog(LogLine);
+    if (!Eng::setKind || !Eng::setKind(prepared[0].kind))
+    {
+        fprintf(stderr, "the plugin refused its kind: %s\n", Eng::error());
+        return 3;
+    }
+    return ModeRun(g, prepared[0].pack.c_str(), prepared[0].number, w, h, frames, dds, outFile, csv);
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     std::wstring engine, pack, mode = L"life";
     int set = 0, rounds = 10, frames = 16, reuse = 2, kind = 0;
-    std::wstring dds, outFile, csv, plugins;
+    std::wstring dds, outFile, csv, plugins, osFolder, sets;
     UINT w = 2560, h = 1440;
     bool debug = true;
     for (int i = 1; i < argc; ++i)
@@ -1796,12 +1939,16 @@ int wmain(int argc, wchar_t** argv)
             csv = nx();
         else if (a == L"--plugins")
             plugins = nx();
+        else if (a == L"--os")
+            osFolder = nx();
+        else if (a == L"--sets")
+            sets = nx();
         else if (a == L"--nodebug")
             debug = false;
         else if (a == L"--verbose")
             gVerbose = true;
     }
-    if ((engine.empty() || pack.empty()) && mode != L"multi")
+    if ((engine.empty() || pack.empty()) && mode != L"multi" && mode != L"sets")
     {
         fprintf(
             stderr,
@@ -1819,6 +1966,12 @@ int wmain(int argc, wchar_t** argv)
         g.adapter.As(&a);
         a->GetDesc1(&d);
         wprintf(L"adapter: %s, debug layer %s\n", d.Description, debug ? L"on" : L"off");
+    }
+    if (mode == L"sets")
+    {
+        const int rcSets = ModeSets(g, osFolder, sets, w, h, rounds, frames, dds, outFile, csv);
+        fflush(stdout);
+        ExitProcess(rcSets);
     }
     if (mode == L"multi")
     {
