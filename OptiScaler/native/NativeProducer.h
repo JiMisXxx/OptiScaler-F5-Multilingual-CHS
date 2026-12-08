@@ -118,7 +118,7 @@ class NativeProducer
         long deviceRemoved = 0;          // the device's removed reason at that moment (0: not removed)
     };
 
-    NativeProducer();
+    NativeProducer() = default;
     ~NativeProducer();
 
     NativeProducer(const NativeProducer&) = delete;

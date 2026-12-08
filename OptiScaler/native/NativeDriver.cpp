@@ -29,7 +29,8 @@ namespace
 constexpr float kPreviewMaxSpeed = 24.0f; // pixels per frame that show as full brightness
 } // namespace
 
-NativeDriver::~NativeDriver() = default;
+// Only runs at exit (the drivers are statics): the look's pass is leaked, not torn down under the loader lock
+NativeDriver::~NativeDriver() { _fakeHdr.release(); }
 
 NativeDriver::NativeDriver(const char* tag, const char* readyNote, bool opticalForGame)
     : _tag(tag), _readyNote(readyNote), _opticalForGame(opticalForGame)
@@ -259,9 +260,10 @@ NativeDriver::RunResult NativeDriver::RunFrame(IFrameSource& source, bool flowPr
     options.apply = !forGame && (useVirtualUpscaler || Config::Instance()->DlssNrNativeInput.value_or_default());
     options.guidesOnly = forGame;
 
-    // The look on the finished picture belongs to the producer only when it presents it: MotionSource=optical
-    // (guides only) and the virtual upscaler leave it to the upscaler's pipeline, which applies it there
-    if (FakeHdrOnProducerPicture(options.apply, useVirtualUpscaler))
+    // The look on the finished picture, whichever consumer runs on it. The virtual upscaler's backend usually does not
+    // evaluate the picture (VirtualUpscalerMode.h) and would take PQ for display values, so its own pass is off
+    // (FakeHdrHostedOutside). MotionSource=optical (guides only) leaves the look to the game's upscaler call.
+    if (options.apply)
         options.fakeHdr = [this](ID3D12GraphicsCommandList* list, ID3D12Resource* picture,
                                  D3D12_RESOURCE_STATES pictureState, ColorSpace space)
         { return ApplyFakeHdr(list, picture, pictureState, space); };
@@ -538,7 +540,10 @@ bool NativeDriver::ApplyFakeHdr(ID3D12GraphicsCommandList* list, ID3D12Resource*
     {
         static bool said = false;
         if (!std::exchange(said, true))
-            LOG_WARN("[FakeHDR] native F5Low: could not prepare the intermediate buffer, the look is skipped");
+            LOG_WARN("[FakeHDR] native F5Low: could not prepare the intermediate buffer, the look is turned off");
+
+        // Not tried again every frame (a picture format that cannot be a UAV fails each time)
+        Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
         return false;
     }
 

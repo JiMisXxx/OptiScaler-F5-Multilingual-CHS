@@ -296,7 +296,7 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
 
     // The look runs on the D3D11 side, after the upscale is copied back: not twice, and not on the shared output
     if (initialised)
-        dx12Feature->FakeHdrHostedByBridge = true;
+        dx12Feature->FakeHdrHostedOutside = true;
 
     SetInit(initialised);
 
@@ -706,26 +706,28 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default() &&
             cache.ParamOutput[resourceFrame] != nullptr)
         {
-            // The game's pre-exposure sets the look's white on a linear HDR frame (none with auto exposure)
-            float preExposure = 1.0f;
-            if (IsHdr() && !AutoExposure())
-                InParameters->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &preExposure);
-
             auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
                                                  Config::Instance()->FakeHdrRadius1.value_or_default(),
                                                  Config::Instance()->FakeHdrRadius2.value_or_default());
             settings.LinearInput = IsHdr();
-            if (settings.LinearInput && preExposure > 0.0f)
-                settings.LinearWhite = preExposure;
 
             auto gameOutput = cache.ParamOutput[resourceFrame];
             if (FakeHdr->CreateBufferResource(Device, gameOutput) && FakeHdr->CanRender())
             {
-                const FakeHdrRegion region { outputRect.X, outputRect.Y, outputRect.Width, outputRect.Height };
-                const D3D11_BOX box {
-                    outputRect.X, outputRect.Y, 0, outputRect.X + outputRect.Width, outputRect.Y + outputRect.Height, 1
-                };
-                InDeviceContext->CopySubresourceRegion(FakeHdr->Buffer(), 0, 0, 0, 0, gameOutput, 0, &box);
+                // A view that does not fit the texture is the whole texture, as for the copy back: a box outside it
+                // copies nothing, and the look would run on an empty buffer
+                FakeHdrRegion region {};
+
+                if (SubrectFits(SubrectSlot::Output, outputRect, dx11Out.SourceDesc.Width, dx11Out.SourceDesc.Height))
+                {
+                    region = { outputRect.X, outputRect.Y, outputRect.Width, outputRect.Height };
+                    const D3D11_BOX box { region.X, region.Y, 0, region.X + region.Width, region.Y + region.Height, 1 };
+                    InDeviceContext->CopySubresourceRegion(FakeHdr->Buffer(), 0, 0, 0, 0, gameOutput, 0, &box);
+                }
+                else
+                {
+                    InDeviceContext->CopySubresourceRegion(FakeHdr->Buffer(), 0, 0, 0, 0, gameOutput, 0, nullptr);
+                }
 
                 if (!FakeHdr->Dispatch(InDeviceContext, (ID3D11Texture2D*) FakeHdr->Buffer(),
                                        (ID3D11Texture2D*) gameOutput, settings, region))

@@ -2248,7 +2248,8 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
 
     // Only the view's rectangle: the game image can hold more than this view (dynamic resolution in a
     // larger target, side by side views), and the rest must keep the game's pixels. The intermediate
-    // is the size of the view and holds it at its own origin; the dispatch writes back where it sits.
+    // holds the view at its own origin; the dispatch writes back where it sits. It is the size of the whole image, so
+    // views of different sizes do not make it again every time.
     const VkImageUsageFlags intermediateUsage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
@@ -2258,7 +2259,7 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
     const FakeHdrRegion region { InView ? InView->X : 0u, InView ? InView->Y : 0u, InView ? InView->Width : vkOut.Width,
                                  InView ? InView->Height : vkOut.Height };
 
-    if (!FakeHdr->CreateImageResource(VulkanDevice, VulkanPhysicalDevice, extent.width, extent.height, vkOut.Format,
+    if (!FakeHdr->CreateImageResource(VulkanDevice, VulkanPhysicalDevice, vkOut.Width, vkOut.Height, vkOut.Format,
                                       intermediateUsage))
     {
         LOG_ERROR("[FakeHDR] could not create the intermediate image on the Vulkan bridge");
@@ -2285,8 +2286,8 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
     vkCmdPipelineBarrier(InCmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
                          0, nullptr, 2, barriers);
 
-    // The game's output is read as a transfer source here: a game image without that usage would skip the
-    // look (a validation-layer run would say so; none of the tested games missed it)
+    // The game's output is read as a transfer source here. An image made without that usage makes this copy invalid,
+    // and nothing here can tell (a validation-layer run would; the tested games were fine)
     VkImageSubresourceLayers layers { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     VkImageCopy copyRegion {};
     copyRegion.srcSubresource = layers;
@@ -2330,17 +2331,10 @@ void IFeature_VkwDx12::ApplyFakeHdr(VkCommandBuffer InCmdBuffer, const Subrect* 
     FakeHdr->SetImageLayout(InCmdBuffer, input.Image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             range);
 
-    // The game's pre-exposure sets the look's white on a linear HDR frame (none with auto exposure)
-    float preExposure = 1.0f;
-    if (IsHdr() && !AutoExposure())
-        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &preExposure);
-
     auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
                                          Config::Instance()->FakeHdrRadius1.value_or_default(),
                                          Config::Instance()->FakeHdrRadius2.value_or_default());
     settings.LinearInput = IsHdr();
-    if (settings.LinearInput && preExposure > 0.0f)
-        settings.LinearWhite = preExposure;
 
     if (!FakeHdr->Dispatch(InCmdBuffer, input, output, settings, region))
         Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
@@ -2445,7 +2439,7 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
 
     // The look runs on the Vulkan side, after the upscale is copied back: not twice, and not on the shared output
     if (initialised)
-        dx12Feature->FakeHdrHostedByBridge = true;
+        dx12Feature->FakeHdrHostedOutside = true;
 
     SetInit(initialised);
 

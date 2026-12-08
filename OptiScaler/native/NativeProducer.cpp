@@ -1,8 +1,4 @@
 // Not built with the precompiled header: no game headers in here, so tests/nr_native_producer_gpu.cpp compiles it alone.
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-
 #include "GpuMarker.h"
 #include "NativeProducer.h"
 
@@ -11,8 +7,6 @@
 
 namespace native
 {
-
-NativeProducer::NativeProducer() = default;
 
 NativeProducer::~NativeProducer()
 {

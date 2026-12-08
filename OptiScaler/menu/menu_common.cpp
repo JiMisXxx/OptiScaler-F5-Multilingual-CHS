@@ -7682,12 +7682,13 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
         // FAKE HDR ─────────────────
         ImGui::SeparatorText("Fake HDR");
 
-        if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Enabled", &fakeHdr))
+        if (bool fakeHdr = config->FakeHdrEnabled.value_or_default(); ImGui::Checkbox("Enabled##fakehdr", &fakeHdr))
             config->FakeHdrEnabled = fakeHdr;
 
         ShowHelpMarker("A look for SDR screens: a soft contrast curve plus a small local bloom,\n"
                        "from the classic FakeHDR ReShade shader.\n\n"
-                       "Runs before the F5LUT grade, after sharpening.\n"
+                       "With a w/ Dx12 upscaler in a D3D11 or Vulkan game it runs last,\n"
+                       "after F5LUT and Neural Rendering. Elsewhere: after sharpening, before F5LUT.\n"
                        "Also works when the game renders in linear HDR: the look is applied\n"
                        "in display space and highlights above white are preserved.\n\n"
                        "On the native path an HDR10 (PQ) picture is skipped: the look expects\n"

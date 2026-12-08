@@ -11,9 +11,9 @@ struct FakeHdrSettings
     float Radius1 = 0.79f;
     float Radius2 = 0.87f;
     bool LinearInput = false; // the game renders in linear light even when the display is SDR
-    // Display white in the picture's linear units. 1.0 takes the picture as it is; the game's DLSS
-    // pre-exposure (F5Lut_Common.h's white point, when it hands one) puts the look's white at the
-    // game's own. Highlights above it are carried through unchanged.
+    // Display white in the picture's linear units; highlights above it are carried through unchanged. Every route
+    // leaves it at 1.0. The game's pre-exposure alone is not it: F5Lut_Common.h's white point is pre-exposure divided
+    // by the game's exposure texture, which this pass does not read.
     float LinearWhite = 1.0f;
 };
 

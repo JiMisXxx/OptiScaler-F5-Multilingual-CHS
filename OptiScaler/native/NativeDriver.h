@@ -72,12 +72,6 @@ class NativeDriver
     NativeDriver& operator=(const NativeDriver&) = delete;
     ~NativeDriver();
 
-    // Whether the Fake HDR look belongs to the native producer's picture this frame: only when the producer's
-    // consumer presents it (apply) and no virtual upscaler will run the upscaler pipeline's own pass on the
-    // upscaled output. MotionSource=optical (guides only) and the virtual upscaler leave the look to the
-    // upscaler's pipeline (tests/fakehdr_rules_smoke.cpp).
-    static bool FakeHdrOnProducerPicture(bool apply, bool virtualUpscaler) { return apply && !virtualUpscaler; }
-
     // The first thing a present does: false while [DlssNr] NativeMotion is off and MotionSource=optical does not want
     // the flow (the virtual upscaler is released and the status goes back to Off).
     bool Enabled();

@@ -662,19 +662,12 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     // With sharpening deferred to Neural Rendering's pass ([Sharpness] AfterNeuralRendering) the look runs
     // before that sharpening: the deferred run is the last step on the picture, so the order is look, grade,
     // sharpen (without the deferral it is sharpen, look, grade).
-    if (FakeHdr != nullptr && !FakeHdrHostedByBridge && Config::Instance()->FakeHdrEnabled.value_or_default())
+    if (FakeHdr != nullptr && !FakeHdrHostedOutside && Config::Instance()->FakeHdrEnabled.value_or_default())
     {
-        // The game's pre-exposure sets the look's white on a linear HDR frame (none with auto exposure)
-        float preExposure = 1.0f;
-        if (IsHdr() && !AutoExposure())
-            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &preExposure);
-
         auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
                                              Config::Instance()->FakeHdrRadius1.value_or_default(),
                                              Config::Instance()->FakeHdrRadius2.value_or_default());
         settings.LinearInput = IsHdr();
-        if (settings.LinearInput && preExposure > 0.0f)
-            settings.LinearWhite = preExposure;
 
         pipeline.push_back(
             { // Setup
