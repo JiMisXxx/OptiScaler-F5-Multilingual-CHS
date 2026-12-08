@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <!--
-    The NVFP4 and INT8 Neural Rendering engine plugin (the FP8 one is nr_engine_fp8.vcxproj: the same shim, a newer host):
-    shim.cpp is ours, wilsjo/ is a third party's host (v0.10.1) copied unmodified (GPL-3.0, see wilsjo/SOURCE.txt).
-    Self-contained: no precompiled header, no OptiScaler headers, static runtime.
-    Build on its own:  MSBuild nr_engine_nvfp4.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=<repo root>\
-    Not part of OptiScaler.sln yet.
+    The NVFP4, INT8 and FP8 Neural Rendering engine plugin, one DLL for all three (each set folder gets its own copy
+    of it under the name its set.txt gives, see package_release.ps1). shim.cpp is ours, wilsjo/ is a third party's
+    host (v0.10.3.2) copied unmodified (GPL-3.0, see wilsjo/SOURCE.txt). Self-contained: no precompiled header, no
+    OptiScaler headers, static runtime. Part of OptiScaler.sln. On its own:
+      MSBuild nr_engine.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=<repo root>\
   -->
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -20,7 +20,7 @@
   <PropertyGroup Label="Globals">
     <VCProjectVersion>17.0</VCProjectVersion>
     <ProjectGuid>{3a9e4f2c-8b17-4d65-a0c3-6e5d1f7b9c24}</ProjectGuid>
-    <RootNamespace>nr_engine_nvfp4</RootNamespace>
+    <RootNamespace>nr_engine</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -37,10 +37,10 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <TargetName>nr_engine_nvfp4</TargetName>
+    <TargetName>nr_engine</TargetName>
     <TargetExt>.dll</TargetExt>
-    <OutDir>$(SolutionDir)x64\$(Configuration)\nr_engine_nvfp4\</OutDir>
-    <IntDir>$(SolutionDir)x64\$(Configuration)\nr_engine_nvfp4_obj\</IntDir>
+    <OutDir>$(SolutionDir)x64\$(Configuration)\nr_engine\</OutDir>
+    <IntDir>$(SolutionDir)x64\$(Configuration)\nr_engine_obj\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
