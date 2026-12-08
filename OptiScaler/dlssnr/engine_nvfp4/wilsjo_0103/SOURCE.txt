@@ -1,0 +1,27 @@
+Source of the files in this folder
+==================================
+
+Repository : https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass
+Version    : v0.10.3.1
+Commit     : 85976938f922879bd1cd43c7087497d48550454f  (what the public tag v0.10.3.1 points to)
+Licence    : GNU General Public License v3.0 (the LICENSE in ../wilsjo/ is that repository's own file)
+Copied     : 2026-12-08, byte for byte (no edits). Every file's git blob id below equals the blob id at that commit
+             (checked with the GitHub API). This folder has `* -text` in .gitattributes so line endings stay as they are.
+
+Only the three files that differ from v0.10.1 are here. The other eleven files have the same blob ids in both versions
+and are used from ../wilsjo/. The FP8 plugin (nr_engine_fp8.vcxproj) puts this folder first on its include path; the NVFP4
+and INT8 plugin (nr_engine_nvfp4.vcxproj) is built from v0.10.1's three files in ../wilsjo/.
+
+Why two versions: this host adds the FP8 plan (Fp8Options) and picks the sm89 kernels on RTX 40 when a pack has them, per
+file back to sm86. Its NrHost.cpp and NrHostPlan.h are byte-identical to v0.10.2, the version an INT8 report (#151) was made
+on, so INT8 and NVFP4 stay on the v0.10.1 host their output was checked on.
+
+Where each file lives in that repository
+  standalone/NrCapture/nvfp4/<name>
+
+git blob ids (git hash-object --no-filters):
+  75a71d252fadbc700f913248fb964c05ba75d293  NrHost.cpp
+  d6ee0c66ac7aca937a91353dab6069af7862ba2a  NrHost.h
+  2254ca00ec74cdedc6e67af3118e818ed1744498  NrHostPlan.h
+
+Updating: replace these files with the new version's, update this file, rebuild the FP8 plugin, run the bench.

@@ -94,7 +94,16 @@ nr_vit_reuse_smoke
 nr_vk_copy_rule_smoke
 nr_vk_hidden_surface_rule_smoke
 nr_watched_lists_smoke
+nr_weights_diff_smoke cabinet.lib
 nr_weights_per_model_smoke
+nr_kernel_set_smoke
+nr_kernel_regs_smoke
+nr_safe_start_smoke
+nr_view_swap_smoke
+nr_kernel_fail_files_smoke
+nr_kernel_weights_pick_smoke
+nr_engine_rules_smoke
+nr_engine_router_smoke
 overlay_sensor_parsers_smoke
 path_under_smoke
 plugins_view_smoke

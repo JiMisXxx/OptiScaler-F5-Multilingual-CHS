@@ -155,6 +155,21 @@ int main()
     expect(Decide(Good()) == Why::None, "the good case runs");
     {
         Facts f = Good();
+        f.engineRunsPass = true;
+        expect(Decide(f) == Why::NvfpEngine, "an engine set on a pass the look needs turns it off");
+
+        const auto only = [](unsigned on) { return [on](unsigned pass) { return pass == on; }; };
+        expect(EngineBlocks(1, 1, only(0)), "engine on pass 1, look on pass 1");
+        expect(EngineBlocks(2, 2, only(0)), "engine on pass 1: no skin readout, also for a look on pass 2");
+        expect(!EngineBlocks(1, 2, only(1)), "engine on pass 2 only, look on pass 1: runs");
+        expect(EngineBlocks(2, 2, only(1)), "engine on the chosen later pass");
+        expect(EngineBlocks(kPassEvery, 3, only(2)), "every pass follows: any engine pass blocks");
+        expect(EngineBlocks(kPassLast, 3, only(2)) && !EngineBlocks(kPassLast, 3, only(1)), "last pass");
+        expect(!EngineBlocks(1, 1, only(1)), "a pass that does not run does not count");
+    }
+
+    {
+        Facts f = Good();
         f.mode = kModeOff;
         expect(Decide(f) == Why::Off, "mode 0 is off");
         f.mode = 7;

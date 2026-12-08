@@ -15,10 +15,12 @@ inline constexpr std::string_view kResourceA = "WEIGHTS_HT";
 inline constexpr std::string_view kResourceAAlt = "WEIGHTS_PL"; // some modified DLSS-NR DLLs name Model A this way
 inline constexpr std::string_view kResourceB = "WEIGHTS_CC_SMALL_FP8";
 
-// Which model's weights a set folder holds, from its file names (<RESOURCE>.<CRC>.bin)
+// Which model's weights a set folder holds, from its file names (<RESOURCE>.<CRC>.bin or .diff). aBin / bBin: a full
+// file is there; a model with only a difference file (a, no aBin) needs a forwarder that reads those.
 struct Models
 {
     bool a = false, b = false;
+    bool aBin = false, bBin = false;
 };
 
 inline bool StartsWithNoCase(std::string_view text, std::string_view prefix)
@@ -28,15 +30,22 @@ inline bool StartsWithNoCase(std::string_view text, std::string_view prefix)
                       { return std::tolower((unsigned char) l) == std::tolower((unsigned char) r); });
 }
 
-// A set folder's files are <RESOURCE>.<CRC32>.bin, where RESOURCE is the model DLL's resource name exactly:
+// A set folder's files are <RESOURCE>.<CRC32>.bin (or .diff), where RESOURCE is the model DLL's resource name exactly:
 // WEIGHTS_HT or WEIGHTS_PL (some modified DLSS-NR DLLs) = Model A, WEIGHTS_CC_SMALL_FP8 = Model B. The forwarder
 // matches the resource name exactly too.
 inline void NoteFile(Models& m, std::string_view file)
 {
+    const bool bin = file.size() >= 4 && StartsWithNoCase(file.substr(file.size() - 4), ".bin");
     if (StartsWithNoCase(file, "WEIGHTS_HT.") || StartsWithNoCase(file, "WEIGHTS_PL."))
+    {
         m.a = true;
+        m.aBin = m.aBin || bin;
+    }
     else if (StartsWithNoCase(file, "WEIGHTS_CC_SMALL_FP8."))
+    {
         m.b = true;
+        m.bBin = m.bBin || bin;
+    }
 }
 
 struct Set

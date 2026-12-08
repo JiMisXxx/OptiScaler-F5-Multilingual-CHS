@@ -203,6 +203,19 @@ struct Multipliers
     float maxGap = kMaxGapDefault;
 };
 
+// An engine set (NVFP4, INT8, FP8) keeps the look off when it runs pass 1 (the skin scores are read from the DLL's
+// pass 1) or any pass that follows the regions: the engine ignores the control texture, so a pass built at the cap
+// would run at the cap over the whole picture. engineRuns(pass) says whether the engine runs that pass (from 0).
+template <typename EngineRunsFn>
+inline bool EngineBlocks(uint32_t passSetting, unsigned requestedPasses, EngineRunsFn engineRuns)
+{
+    const unsigned n = std::clamp(requestedPasses, 1u, (unsigned) kMaxPasses);
+    for (unsigned pass = 0; pass < n; ++pass)
+        if ((pass == 0 || PassFollows(pass, passSetting, n)) && engineRuns(pass))
+            return true;
+    return false;
+}
+
 struct Plan
 {
     unsigned textureCount = 0;
@@ -361,6 +374,7 @@ enum class Why : uint32_t
     TooManyLooks,   // the passes that follow the regions need more than kMaxTextures different textures
     GameMask,       // the game supplied its own ControlMask: never replaced
     PassFailed,     // the texture or its pass could not be made
+    NvfpEngine,     // an engine set (NVFP4, INT8 or FP8) runs pass 1 or a pass that follows (EngineBlocks)
 };
 
 struct Facts
@@ -374,6 +388,7 @@ struct Facts
     bool tooManyLooks = false; // MakePlan refused: more than kMaxTextures different looks
     bool gameMask = false; // the call carries a ControlMask the game made
     bool passFailed = false;
+    bool engineRunsPass = false; // EngineBlocks
 };
 
 inline Why Decide(const Facts& f)
@@ -392,6 +407,8 @@ inline Why Decide(const Facts& f)
         return Why::Port;
     if (!f.forwarderExport)
         return Why::NoExport;
+    if (f.engineRunsPass)
+        return Why::NvfpEngine; // decided before the model is built: the engine ignores the control texture
     if (f.tooManyLooks)
         return Why::TooManyLooks;
     if (f.passFailed)
@@ -442,6 +459,9 @@ inline const char* WhyText(Why why, DlssNrSkinMask::ReaderState reader = DlssNrS
         return "off (the game supplies its own control mask, which is never replaced)";
     case Why::PassFailed:
         return "off (the control texture could not be made)";
+    case Why::NvfpEngine:
+        return "off (the engine set (NVFP4, INT8 or FP8) runs pass 1 or the chosen pass: no skin readout, no control "
+               "mask)";
     }
     return "off";
 }

@@ -43,7 +43,21 @@
 //   Hooking again would stack a second detour behind that one, and a call would loop forever; it must be left alone
 //   (a "hooked by something else" line) and a call must return.
 // Needs [Log] LogLevel=0 (trace) for the "Hooking" lines.
+// The sl.interposer cases (one hook per process, from the load and the safety net at once) are further down, with
+// their own command line.
 #include <windows.h>
+#ifdef SL_DLLMAIN_HELPER
+// The helper DLL of the "dllmain" interposer case: loads the library named in SL_HELPER_LOAD from its DllMain
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
+{
+    wchar_t path[MAX_PATH];
+
+    if (reason == DLL_PROCESS_ATTACH && GetEnvironmentVariableW(L"SL_HELPER_LOAD", path, MAX_PATH) != 0)
+        LoadLibraryW(path);
+
+    return TRUE;
+}
+#else
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -303,10 +317,301 @@ static bool LogContainsTransactionRaceFailure(const std::filesystem::path& logPa
     return sawRaceFailure;
 }
 
+// ---- sl.interposer.dll hooked once (one fresh process per round) ----
+// hookInterposer is reached from two places: the load of sl.interposer itself, and the safety net that every other
+// library load runs (CheckModulesInMemory: "sl.interposer is in memory and not hooked yet, hook it"). When a thread
+// loads another library while the first one is still inside hookInterposer, both hooked the module: a second
+// "Streamline version" line, a detour on top of our own, and the first slEvaluateFeature looped for good.
+// Rounds (every one a new process, killed when it does not finish):
+//   race:    one thread loads sl.interposer, another keeps loading an unrelated library, released together. One hook.
+//   dllmain: the load comes from inside another library's DllMain (loader lock held) while the other thread keeps
+//            loading libraries. One hook, and no deadlock (the hook never waits for the loader under its lock).
+//   reload:  loaded, freed until it unloads, loaded again: the fresh image is hooked again (two hooks, one per image).
+// After the load slEvaluateFeature is called with no slInit before it: Streamline answers with an error result, and the
+// call must return (a detour looping into itself does not).
+//   streamline_detours_race_stress.exe --interposer-rounds <OptiScaler DLL> <Streamline dir> <race|dllmain|reload>
+//                                      <rounds> [helper DLL]
+// The helper DLL (dllmain only) is this file built with /LD /DSL_DLLMAIN_HELPER: cl /LD /DSL_DLLMAIN_HELPER
+// tests\streamline_detours_race_stress.cpp /Fe:sl_dllmain_helper.dll
+static int CountContaining(const std::vector<std::string>& lines, const std::string& text)
+{
+    int count = 0;
+
+    for (const auto& line : lines)
+        count += line.find(text) != std::string::npos;
+
+    return count;
+}
+
+// slEvaluateFeature(feature, frame token, inputs, count, command buffer) as the loaded interposer exports it. A null
+// frame token is passed straight on by our hook, so the call reaches Streamline's own "not initialized" answer.
+static bool EvaluateReturnsInTime(HMODULE interposer, int* result)
+{
+    using Evaluate = int (*)(uint32_t, const void*, const void**, uint32_t, void*);
+    const auto evaluate = reinterpret_cast<Evaluate>(GetProcAddress(interposer, "slEvaluateFeature"));
+
+    if (evaluate == nullptr)
+        return false;
+
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto value = std::make_shared<std::atomic<int>>(-1);
+    std::thread call(
+        [evaluate, done, value]
+        {
+            *value = evaluate(0, nullptr, nullptr, 0, nullptr);
+            *done = true;
+        });
+
+    for (int i = 0; i < 50 && !*done; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    if (!*done)
+    {
+        call.detach();
+        return false;
+    }
+
+    call.join();
+    *result = *value;
+    return true;
+}
+
+// FreeLibrary calls it takes to unload sl.interposer.dll after one LoadLibraryW through our hook: the load's own and
+// one more that OptiScaler holds (the code before this fix needed the same two). A pin let go late or never would add one.
+static const int kNeededFrees = 2;
+
+// 0 pass, 1 fail. Prints only what failed.
+static int InterposerRound(const std::filesystem::path& dllPath, const std::filesystem::path& pluginDir,
+                           const std::wstring& mode, const std::filesystem::path& helperPath)
+{
+    std::thread(
+        []
+        {
+            std::this_thread::sleep_for(std::chrono::seconds(25));
+            std::puts("FAIL: no progress for 25 s (a deadlock, or a call looping between two detours)");
+            std::fflush(stdout);
+            ExitProcess(2);
+        })
+        .detach();
+
+    Require(LoadLibraryW(dllPath.c_str()) != nullptr, "Load OptiScaler");
+    const auto interposerPath = pluginDir / L"sl.interposer.dll";
+    Require(std::filesystem::exists(interposerPath), "sl.interposer.dll in the Streamline folder");
+
+    std::atomic<int> ready { 0 };
+    std::atomic<bool> loadDone { false };
+
+    // The other loader: an unrelated library again and again, which runs the safety net each time
+    std::thread other;
+    if (mode != L"reload")
+    {
+        other = std::thread(
+            [&]
+            {
+                ++ready;
+                while (ready.load() < 2)
+                    std::this_thread::yield();
+
+                while (!loadDone.load())
+                {
+                    if (const auto module = LoadLibraryW(L"dbghelp.dll"))
+                        FreeLibrary(module);
+                }
+            });
+    }
+    else
+    {
+        ++ready;
+    }
+
+    ++ready;
+    while (ready.load() < 2)
+        std::this_thread::yield();
+
+    HMODULE interposer = nullptr;
+
+    if (mode == L"dllmain")
+    {
+        Require(std::filesystem::exists(helperPath), "the DllMain helper DLL");
+        SetEnvironmentVariableW(L"SL_HELPER_LOAD", interposerPath.c_str());
+        Require(LoadLibraryW(helperPath.c_str()) != nullptr, "Load the DllMain helper");
+        interposer = GetModuleHandleW(L"sl.interposer.dll");
+    }
+    else
+    {
+        interposer = LoadLibraryW(interposerPath.c_str());
+    }
+
+    // The load that returns has hooked: the thread that arrived second waited for the first one's detours instead of
+    // skipping, so slInit already starts with our jump (Detours writes a 5-byte E9 jump). Checked before the other
+    // thread is joined, which is when a skipping thread would have let the game call an unhooked slInit.
+    bool failed = false;
+    {
+        const auto* slInit = interposer != nullptr ? reinterpret_cast<const uint8_t*>(GetProcAddress(interposer, "slInit"))
+                                                    : nullptr;
+
+        if (mode != L"reload" && (slInit == nullptr || slInit[0] != 0xE9))
+        {
+            std::puts("FAIL: slInit is not hooked yet when the load returned");
+            failed = true;
+        }
+    }
+
+    loadDone = true;
+
+    if (other.joinable())
+        other.join();
+
+    Require(interposer != nullptr, "sl.interposer.dll is loaded");
+
+    int result = -1;
+    int expectedHooks = 1;
+
+    if (!EvaluateReturnsInTime(interposer, &result))
+    {
+        std::puts("FAIL: slEvaluateFeature did not return (stacked detours?)");
+        failed = true;
+    }
+    else if (result == 0)
+    {
+        std::puts("FAIL: slEvaluateFeature without slInit answered eOk, expected an error result");
+        failed = true;
+    }
+
+    if (mode == L"reload")
+    {
+        // How many frees it takes to unload it: one per reference the load left. Printed (kNeededFrees is what the
+        // unmodified code needs), a pin of ours never let go would be one more.
+        int frees = 0;
+        for (; frees < 100000 && GetModuleHandleW(L"sl.interposer.dll") != nullptr; ++frees)
+            FreeLibrary(GetModuleHandleW(L"sl.interposer.dll"));
+
+        std::printf("INFO: %d FreeLibrary call(s) unloaded sl.interposer.dll\n", frees);
+
+        if (frees != kNeededFrees)
+        {
+            std::puts("FAIL: a different number of FreeLibrary calls than the unmodified code needs (a leaked reference?)");
+            failed = true;
+        }
+
+        Require(GetModuleHandleW(L"sl.interposer.dll") == nullptr, "Unload sl.interposer.dll");
+        interposer = LoadLibraryW(interposerPath.c_str());
+        Require(interposer != nullptr, "Load sl.interposer.dll again");
+        expectedHooks = 2;
+
+        if (!EvaluateReturnsInTime(interposer, &result) || result == 0)
+        {
+            std::puts("FAIL: slEvaluateFeature after the reload did not return an error result");
+            failed = true;
+        }
+    }
+
+    const auto logPath = dllPath.parent_path() / L"OptiScaler.log";
+    WaitForLogToSettle(logPath);
+    const auto lines = ReadLog(logPath);
+    const int versions = CountContaining(lines, "Streamline version:");
+    const int hooks = CountContaining(lines, "Hooking v");
+
+    if (CountContaining(lines, "Failed to hook sl.interposer") != 0)
+    {
+        std::puts("FAIL: \"Failed to hook sl.interposer\" in the log");
+        failed = true;
+    }
+
+    // Our hook ran: it is the one that logs a null frame token before passing the call on
+    if (CountContaining(lines, "null frame token from the game") == 0)
+    {
+        std::puts("FAIL: the slEvaluateFeature call did not go through our hook (no null frame token line)");
+        failed = true;
+    }
+
+    if (versions != expectedHooks || hooks != expectedHooks)
+    {
+        std::printf("FAIL: %ls: %d \"Streamline version\" line(s) and %d \"Hooking\" line(s), expected %d of each\n",
+                    mode.c_str(), versions, hooks, expectedHooks);
+        failed = true;
+    }
+
+    return failed ? 1 : 0;
+}
+
+static int InterposerRounds(int argc, wchar_t** argv)
+{
+    Require(argc >= 6, "Expected --interposer-rounds <OptiScaler DLL> <Streamline dir> <mode> <rounds> [helper DLL]");
+    const std::filesystem::path dllPath(argv[2]);
+    const std::wstring mode = argv[4];
+    const int rounds = std::stoi(argv[5]);
+    const std::wstring helper = argc >= 7 ? argv[6] : L"";
+
+    wchar_t self[MAX_PATH] {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+
+    int passed = 0, failed = 0, hung = 0;
+
+    for (int round = 0; round < rounds; ++round)
+    {
+        std::error_code ignored;
+        std::filesystem::remove(dllPath.parent_path() / L"OptiScaler.log", ignored);
+
+        std::wstring command = L"\"" + std::wstring(self) + L"\" --interposer-round \"" + argv[2] + L"\" \"" + argv[3] +
+                               L"\" " + mode + L" \"" + helper + L"\"";
+        STARTUPINFOW startup { sizeof(startup) };
+        PROCESS_INFORMATION process {};
+        Require(CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process),
+                "Start a round");
+
+        if (WaitForSingleObject(process.hProcess, 40000) != WAIT_OBJECT_0)
+        {
+            TerminateProcess(process.hProcess, 99);
+            ++hung;
+        }
+        else
+        {
+            DWORD code = 1;
+            GetExitCodeProcess(process.hProcess, &code);
+
+            if (code == 0)
+                ++passed;
+            else if (code == 2)
+                ++hung;
+            else
+                ++failed;
+        }
+
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+
+    std::printf("interposer %ls: %d round(s): %d passed, %d failed, %d hung\n", mode.c_str(), rounds, passed, failed,
+                hung);
+    std::puts(failed == 0 && hung == 0 ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return failed == 0 && hung == 0 ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetUnhandledExceptionFilter(CrashFilter);
+
+    try
+    {
+        if (argc >= 2 && std::wstring(argv[1]) == L"--interposer-rounds")
+            return InterposerRounds(argc, argv);
+
+        if (argc >= 5 && std::wstring(argv[1]) == L"--interposer-round")
+        {
+            const int verdict = InterposerRound(argv[2], argv[3], argv[4], argc >= 6 ? argv[5] : L"");
+            std::fflush(stdout);
+            ExitProcess(verdict);
+        }
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "FAIL: %s\n", error.what());
+        std::fflush(stderr);
+        ExitProcess(1);
+    }
 
     // Two detours stacked on one function loop forever; nothing here takes this long otherwise
     std::thread(
@@ -506,3 +811,4 @@ int wmain(int argc, wchar_t** argv)
         ExitProcess(1);
     }
 }
+#endif
