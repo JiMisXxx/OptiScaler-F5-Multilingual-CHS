@@ -491,6 +491,60 @@ if ($kitData) {
     Write-Host "f5low kit: OptiScaler\plugins\ ($($kitPlugins -join ', ')), Intel library OptiScaler\libxess_fg.dll $kitIntelVersion, licences: $($kitLicenses.Keys -join ', ')"
 }
 
+# ---- Engine sets: NVFP4, INT8 and FP8 -----------------------------------------------------------------------------------
+# Each set is a folder in OptiScaler\nr_kernels with only two files: set.txt (the file list, made by tools\make_engine_lists.py)
+# and its own copy of the plugin DLL (nr_engine.dll, one build for all three: a loaded copy keeps one kind). The weights and
+# kernels are not shipped: they come from wilsjo2's OptiScaler NR "nvfp4" folder, which the player puts in the OptiScaler
+# folder, and the lists check them by size and CRC32 once chosen.
+#
+# The plugin DLL is NOT in the lists (a list is checked in, every build of the DLL differs): it is our own file next to
+# OptiScaler.dll, loaded by its full path, and its own answer to nr_engine_host_version must equal the host_version the
+# list was made for, so a list and a DLL of different releases never load together. SHA256SUMS.txt covers it.
+$engineDll = "$root\x64\Release\nr_engine\nr_engine.dll"
+$engineSets = "$root\OptiScaler\dlssnr\engine_sets"
+if (-not (Test-Path -LiteralPath $engineDll -PathType Leaf)) {
+    throw "REFUSING: the engine plugin is not built: $engineDll (it is part of OptiScaler.sln)"
+}
+$engineBytes = [System.IO.File]::ReadAllBytes($engineDll)
+$engineText = [System.Text.Encoding]::ASCII.GetString($engineBytes)
+$engineMissing = @(@('dlssnr_call_create', 'dlssnr_call_evaluate_v2', 'dlssnr_call_release', 'nr_engine_configure', 'nr_engine_set_kind',
+                     'nr_engine_host_version', 'nr_engine_release_device') | Where-Object { $engineText.IndexOf($_) -lt 0 })
+if ($engineMissing.Count -gt 0) { throw "REFUSING: nr_engine.dll is missing exports: $($engineMissing -join ', ')" }
+$engineLeaks = @(@('.pdb', ('\Users\' + [Environment]::UserName + '\'), $root) |
+    Where-Object { $engineText.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+if ($engineLeaks.Count -gt 0) {
+    throw "REFUSING: nr_engine.dll carries a PDB path or a local path ($($engineLeaks -join ', ')). Release sets GenerateDebugInformation=false."
+}
+$setFolders = @(Get-ChildItem -LiteralPath $engineSets -Directory -ErrorAction Stop)
+if ($setFolders.Count -ne 3) { throw "REFUSING: expected the three engine set lists (NVFP4, INT8, FP8) in $engineSets, found $($setFolders.Count)" }
+foreach ($set in $setFolders) {
+    $list = Get-Content -LiteralPath "$($set.FullName)\set.txt" -Raw
+    if ($list -notmatch '(?m)^engine_dll=([A-Za-z0-9_.-]+\.dll)\s*$') { throw "REFUSING: $($set.Name)\set.txt names no plugin DLL" }
+    $dllName = $Matches[1]
+    if ($list -notmatch '(?m)^files_from=[A-Za-z0-9_.-]+\s*$') { throw "REFUSING: $($set.Name)\set.txt has no files_from: a set that holds its own files does not ship" }
+    if ($list -notmatch '(?m)^host_version=(\S+)\s*$') { throw "REFUSING: $($set.Name)\set.txt has no host_version" }
+    $hostRelease = $Matches[1]
+    if ($engineText.IndexOf($hostRelease, [StringComparison]::Ordinal) -lt 0) {
+        throw "REFUSING: $($set.Name)\set.txt is made for host $hostRelease, which nr_engine.dll does not name: list and plugin are of different releases"
+    }
+    $target = "$stage\OptiScaler\nr_kernels\$($set.Name)"
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    Copy-Item -LiteralPath "$($set.FullName)\set.txt" -Destination "$target\set.txt"
+    [System.IO.File]::WriteAllBytes("$target\$dllName", $engineBytes)
+}
+# What may not be under nr_kernels or nvfp4 in a package: kernels, PTX, a compiler, execution plans and weights (the
+# player's own folder supplies them; none of them is ours to ship).
+foreach ($folder in @("$stage\OptiScaler\nr_kernels", "$stage\OptiScaler\nvfp4")) {
+    if (-not (Test-Path -LiteralPath $folder)) { continue }
+    $banned = @(Get-ChildItem -LiteralPath $folder -Recurse -File | Where-Object {
+            $_.Extension -in @('.cubin', '.ptx', '.plan', '.bin') -or $_.Name -like 'ptxas*' })
+    if ($banned.Count -gt 0) {
+        throw "REFUSING: kernels, plans or weights under ${folder}: $(($banned | Select-Object -First 5 | ForEach-Object { $_.Name }) -join ', ')"
+    }
+}
+if (Test-Path -LiteralPath "$stage\OptiScaler\nvfp4") { throw "REFUSING: an nvfp4 folder is staged: it is wilsjo2's, the player puts it in" }
+Write-Host "engine sets: $($setFolders.Name -join ', ') (one plugin copy each, no kernels or weights)"
+
 # Frame generation ships off and F5Low on its default generator: OptiScaler\plugins\f5low.dll is only loaded when a player
 # picks FG Output F5Low.
 $packagedIni = Get-Content -LiteralPath "$stage\OptiScaler.ini" -Raw

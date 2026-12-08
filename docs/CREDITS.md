@@ -166,6 +166,10 @@ These credits are retained from the original OptiScaler README:
 
 This project uses [FreeType](https://gitlab.freedesktop.org/freetype/freetype), licensed under the [FTL](https://gitlab.freedesktop.org/freetype/freetype/-/blob/master/docs/FTL.TXT). Other notices are in [Licenses](../Licenses).
 
+## NVFP4, INT8 and FP8 engine sets
+
+The three engine sets of the Kernels page run Neural Rendering's Model A on the host from [wilsjo2's OptiScaler NR v0.10.3.2](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass) (GPL-3.0, tag `v0.10.3.2`). Its source is in `OptiScaler/dlssnr/engine_nvfp4/wilsjo/`, copied unchanged (`SOURCE.txt` there names the commit and every file's blob id); our plugin around it is `shim.cpp`. The kernels and weights are wilsjo2's work too and are not part of this project: a set uses the `nvfp4` folder of his release, which the player puts into the OptiScaler folder, and the set's file list checks it by size and CRC32.
+
 ## Upstream sponsorship
 
 The original OptiScaler project credits [SignPath.io](https://signpath.io/) for Windows code signing and the [SignPath Foundation](https://signpath.org/) for its certificate.
