@@ -8,11 +8,13 @@
 #include "overlay_telemetry.h"
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string_view>
 
 namespace OverlayTelemetry::Parsers
 {
@@ -75,6 +77,51 @@ inline void KeepHottest(std::optional<double>& hottest, double value)
 {
     if (value > 0.0 && value < 150.0 && (!hottest.has_value() || value > hottest.value()))
         hottest = value;
+}
+
+// The mean of /proc/cpuinfo's per-CPU "cpu MHz" lines, or nothing. An unparsable number and a last line
+// without its line end (it may be cut inside the number) are skipped; the kernel has no single effective-frequency
+// counter like Windows' PDH. Text parsing is here so the host test can feed it without Wine or a real /proc.
+inline std::optional<double> ParseCpuInfoMhz(std::string_view text)
+{
+    double sum = 0.0;
+    int count = 0;
+    size_t pos = 0;
+
+    while ((pos = text.find("cpu MHz", pos)) != std::string_view::npos)
+    {
+        const size_t lineEnd = text.find('\n', pos);
+        if (lineEnd == std::string_view::npos)
+            break;
+
+        const auto line = text.substr(pos, lineEnd - pos);
+        const size_t colon = line.find(':');
+
+        if (colon != std::string_view::npos)
+        {
+            const char* first = line.data() + colon + 1;
+            const char* last = line.data() + line.size();
+
+            while (first < last && std::isspace(static_cast<unsigned char>(*first)) != 0)
+                ++first;
+
+            double mhz = 0.0;
+            const auto [end, error] = std::from_chars(first, last, mhz);
+
+            if (error == std::errc {} && end != first && std::isfinite(mhz) && mhz >= 200.0 && mhz < 100000.0)
+            {
+                sum += mhz;
+                count++;
+            }
+        }
+
+        pos = lineEnd + 1;
+    }
+
+    if (count == 0)
+        return std::nullopt;
+
+    return sum / count;
 }
 
 #pragma pack(push, 1)
@@ -148,7 +195,8 @@ struct Found
 
 // HWiNFO64's sensors block. The GPU's readings come from the sensor named as the GPU when there is one, so an iGPU's
 // are not taken.
-inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, const char* gpuName)
+inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, const char* gpuName,
+                         bool wantClock = false)
 {
     Found found;
     const auto* mapped = view.At<HWiNFOHeader>(0);
@@ -185,6 +233,11 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
 
     const bool named = gpu != nullptr && gpuName != nullptr && *gpuName != '\0';
     bool gpuSensorFound = false;
+
+    // The CPU's clock: "Bus Clock" is the ~100 MHz reference, "Core 0 Clock" is one core, "Core Clocks" is their mean
+    // and "Average Effective Clock" is the whole CPU's including boost. Keep the best one, whatever order they arrive.
+    double cpuClock = 0.0;
+    int cpuClockRank = 0;
 
     if (named)
     {
@@ -226,6 +279,21 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
                     found.cpu = true;
                 }
             }
+
+            // A 100 MHz bus clock is not the CPU's clock, and it would also stop the other sources filling in
+            if (wantClock && r->readingType == 6 && r->value >= 200.0 && r->value < 100000.0)
+            {
+                const int rank = Contains(label, "Average Effective Clock")                            ? 3
+                                 : Contains(label, "Core Clocks")                                      ? 2
+                                 : Contains(label, "Core 0 Clock") || Contains(label, "Core #0 Clock") ? 1
+                                                                                                       : 0;
+
+                if (rank > cpuClockRank)
+                {
+                    cpuClockRank = rank;
+                    cpuClock = r->value;
+                }
+            }
         }
 
         if (gpu != nullptr && (!gpuSensorFound || sensorIsGpu(r->sensorIndex)))
@@ -248,19 +316,33 @@ inline Found ParseHwInfo(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, con
             {
                 gpu->powerW = r->value;
             }
+            else if (wantClock && r->readingType == 6 && !gpu->clockMhz.has_value() && r->value < 100000.0 &&
+                     (Contains(label, "GPU Clock") || Contains(label, "GPU Core Clock")))
+            {
+                gpu->clockMhz = r->value;
+                found.gpu = true;
+            }
         }
+    }
+
+    if (cpu != nullptr && cpuClockRank > 0 && !cpu->clockMhz.has_value())
+    {
+        cpu->clockMhz = cpuClock;
+        found.cpu = true;
     }
 
     return found;
 }
 
 // MSI Afterburner's hardware monitoring block (MAHM). Its CPU readings need them shown in its monitoring settings.
-inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu)
+inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu, bool wantClock = false)
 {
     // MONITORING_SOURCE_ID_* of the MSI Afterburner SDK
     constexpr uint32_t srcGpuTemperature = 0x00;
+    constexpr uint32_t srcCoreClock = 0x20;
     constexpr uint32_t srcGpuPower = 0x60;
     constexpr uint32_t srcCpuTemperature = 0x80;
+    constexpr uint32_t srcCpuClock = 0xA0;
 
     Found found;
     const auto* mapped = view.At<MAHMHeader>(0);
@@ -278,6 +360,11 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
     {
         return found;
     }
+
+    // "CPU clock" is the whole CPU's; entries named otherwise ("CPU1 clock") are single cores, whatever the order
+    std::optional<double> cpuClock;
+    double coreClockSum = 0.0;
+    int coreClockCount = 0;
 
     for (uint32_t i = 0; i < hdr->entryCount; ++i)
     {
@@ -308,6 +395,11 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
             {
                 gpu->powerW = e->data;
             }
+            else if (wantClock && e->srcId == srcCoreClock && !gpu->clockMhz.has_value() && e->data < 100000.0f)
+            {
+                gpu->clockMhz = e->data;
+                found.gpu = true;
+            }
         }
 
         if (cpu != nullptr)
@@ -322,7 +414,30 @@ inline Found ParseAfterburner(const View& view, GpuMetrics* gpu, CpuMetrics* cpu
 
                 found.cpu = true;
             }
+
+            if (wantClock && e->srcId == srcCpuClock && e->gpu == 0xFFFFFFFFu && e->data < 100000.0f)
+            {
+                if (Equals(e->srcName, "CPU clock"))
+                {
+                    cpuClock = e->data;
+                }
+                else
+                {
+                    coreClockSum += e->data;
+                    coreClockCount++;
+                }
+            }
         }
+    }
+
+    // Only the cores' clocks shown: their mean
+    if (!cpuClock.has_value() && coreClockCount > 0)
+        cpuClock = coreClockSum / coreClockCount;
+
+    if (cpu != nullptr && cpuClock.has_value() && !cpu->clockMhz.has_value())
+    {
+        cpu->clockMhz = cpuClock;
+        found.cpu = true;
     }
 
     // Only the cores' temperatures shown
