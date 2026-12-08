@@ -84,9 +84,17 @@ int main()
     // the forwarder is asked only when an ordinary set could use the answer
     {
         int probes = 0;
-        const auto probe = [&](bool answer) { return [&probes, answer] { ++probes; return answer; }; };
-        CHECK(PageVisibleFor(3, 0, "", probe(false)) && probes == 0); // engine sets only, older forwarder: shows, no probe
-        CHECK(!PageVisibleFor(0, 0, "", probe(true)) && probes == 0); // nothing listed: no page, no probe
+        const auto probe = [&](bool answer)
+        {
+            return [&probes, answer]
+            {
+                ++probes;
+                return answer;
+            };
+        };
+        CHECK(PageVisibleFor(3, 0, "", probe(false)) &&
+              probes == 0); // engine sets only, older forwarder: shows, no probe
+        CHECK(!PageVisibleFor(0, 0, "", probe(true)) && probes == 0);  // nothing listed: no page, no probe
         CHECK(!PageVisibleFor(0, 2, "", probe(false)) && probes == 1); // ordinary sets: the probe decides
         CHECK(PageVisibleFor(0, 2, "", probe(true)) && probes == 2);
         CHECK(PageVisibleFor(0, 0, "V7", probe(false)) && probes == 2); // a set chosen keeps the page
@@ -100,8 +108,8 @@ int main()
     CHECK(WeightsCardOnPassesPage(PageVisible(false, 3, ""), 3, "")); // no forwarder exports: the Passes page has it
     CHECK(WeightsCardOnPassesPage(PageVisible(true, 0, ""), 0, ""));  // no sets: the Passes page has it
     CHECK(WeightsCardOnKernelsPage(PageVisible(true, 1, ""), 1, ""));
-    // A page that only holds engine sets nobody chose (the folder may be missing, the GPU refused): the card stays where
-    // it was, the page is still there to say why
+    // A page that only holds engine sets nobody chose (the folder may be missing, the GPU refused): the card stays
+    // where it was, the page is still there to say why
     CHECK(PageVisible(true, 3, "") && WeightsCardOnPassesPage(true, 0, ""));
     // A set already chosen keeps the card on the page (the player may be about to go back to Base there)
     CHECK(WeightsCardOnKernelsPage(true, 0, "NVFP4 (RTX 50)"));

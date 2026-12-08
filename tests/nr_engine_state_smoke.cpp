@@ -1,8 +1,8 @@
 // x64 MSVC: cl /std:c++20 /EHsc /W4 /O2 /I. /IOptiScaler tests/nr_engine_state_smoke.cpp
-// The engine set's runtime state (OptiScaler/dlssnr/DlssNr_Engine.h) with a real folder on disk and no plugin: a refused
-// GPU or folder is looked at once (not at every call, with a warning each), a folder put there later is found when the
-// player turns Neural Rendering off and on or chooses the set again, the checked weights number is the one the plugin is
-// given, and the Kernels page's list says the card's reason before the folder's.
+// The engine set's runtime state (OptiScaler/dlssnr/DlssNr_Engine.h) with a real folder on disk and no plugin: a
+// refused GPU or folder is looked at once (not at every call, with a warning each), a folder put there later is found
+// when the player turns Neural Rendering off and on or chooses the set again, the checked weights number is the one the
+// plugin is given, and the Kernels page's list says the card's reason before the folder's.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -57,14 +57,15 @@ int main()
 
     // One small file per weights number; the sizes and CRC32 are real so the check could pass
     const std::string content = "twelve bytes";
-    const uint32_t crc = EngineRules::Crc32Update(0xFFFFFFFFu, (const uint8_t*) content.data(), content.size()) ^ 0xFFFFFFFFu;
+    const uint32_t crc =
+        EngineRules::Crc32Update(0xFFFFFFFFu, (const uint8_t*) content.data(), content.size()) ^ 0xFFFFFFFFu;
     const auto writeSet = [&](const std::string& name, const char* engine, const char* weights, const char* file)
     {
         fs::create_directories(root / name, ec);
         std::ofstream out(root / name / "set.txt", std::ios::binary);
         out << "format=2\r\nname=" << name << "\r\nengine=" << engine << "\r\nengine_dll=nr_engine.dll\r\n"
-            << "files_from=nvfp4\r\nhost_version=v0.10.3.2\r\n" << weights << "file.1=" << file << "|" << content.size()
-            << "|" << Hex(crc) << "\r\n";
+            << "files_from=nvfp4\r\nhost_version=v0.10.3.2\r\n"
+            << weights << "file.1=" << file << "|" << content.size() << "|" << Hex(crc) << "\r\n";
     };
     writeSet(setName, "nvfp4", "weights.Original=0\r\nweights.2xPass=10\r\n", "a.bin");
     writeSet(int8Name, "int8", "weights.Original=1\r\n", "int8/b.bin");
@@ -96,10 +97,13 @@ int main()
 
     // M-S5: the folder is put there while the game runs. Without the flip nothing moves; with it (or Retry) it is read
     fs::create_directories(os / "nvfp4", ec);
-    { std::ofstream out(os / "nvfp4" / "a.bin", std::ios::binary); out << content; }
+    {
+        std::ofstream out(os / "nvfp4" / "a.bin", std::ios::binary);
+        out << content;
+    }
     Engine::OnLatch(setName, root, "");
     CHECK(Engine::NeedsRetry() && Engine::Input().filesRefusal.size() > 0); // nothing asked to look again
-    Engine::OnLatch(setName, root, "", Engine::NeedsRetry()); // the flip of the switch
+    Engine::OnLatch(setName, root, "", Engine::NeedsRetry());               // the flip of the switch
     CHECK(Engine::Input().filesRefusal.empty());
     WaitForCheck(); // the files matched, the plugin does not exist
     CHECK(!Engine::Checking() && Engine::Input().dllFailed && Engine::NeedsRetry());
@@ -125,9 +129,12 @@ int main()
         CHECK(ok.engine && !ok.greyed);
         const auto card = Engine::Inspect(root, setName, "", "NVIDIA GeForce RTX 4070", 0x10DE);
         CHECK(card.greyed && card.gpuReason && card.filesLine == "NVFP4 needs an RTX 50 GPU (this is RTX 40)");
-        const auto folder = Engine::Inspect(root, int8Name, "", "NVIDIA GeForce RTX 4070", 0x10DE); // INT8 runs on RTX 40
-        CHECK(folder.greyed && !folder.gpuReason && folder.filesLine.rfind("The nvfp4 folder is another version", 0) == 0);
-        const auto both = Engine::Inspect(root, int8Name, "", "NVIDIA GeForce RTX 2070", 0x10DE); // no card reason wins over the folder's
+        const auto folder =
+            Engine::Inspect(root, int8Name, "", "NVIDIA GeForce RTX 4070", 0x10DE); // INT8 runs on RTX 40
+        CHECK(folder.greyed && !folder.gpuReason &&
+              folder.filesLine.rfind("The nvfp4 folder is another version", 0) == 0);
+        const auto both = Engine::Inspect(root, int8Name, "", "NVIDIA GeForce RTX 2070",
+                                          0x10DE); // no card reason wins over the folder's
         CHECK(both.greyed && both.gpuReason && both.filesLine == "INT8 needs an RTX 30 or newer GPU (this is RTX 20)");
         const auto other = Engine::Inspect(root, setName, "", "AMD Radeon RX 7900", 0x1002);
         CHECK(other.greyed && other.gpuReason);

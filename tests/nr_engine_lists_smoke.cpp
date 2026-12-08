@@ -94,7 +94,8 @@ int main()
                 const std::string tag = "set" + std::to_string(number);
                 bool own = false;
                 for (const File& f : needed)
-                    own = own || (f.path.find(tag + ".") != std::string::npos || f.path.find(tag + "_") != std::string::npos);
+                    own = own ||
+                          (f.path.find(tag + ".") != std::string::npos || f.path.find(tag + "_") != std::string::npos);
                 CHECK(own);
             }
         }

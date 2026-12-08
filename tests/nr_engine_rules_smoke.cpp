@@ -308,7 +308,8 @@ int main()
         const Manifest unk = ParseManifest("format=1\nname=x\nengine=int4\nengine_dll=a.dll\nweights.A=0\nfile.1=a.dll|1|0\n");
         CHECK(!unk.valid && unk.needsNewer);
         CHECK(ParseManifest("format=3\nengine=nvfp4\n").needsNewer);
-        // format 2 (files_from sets) and format 1 both load; an OptiScaler from before format 2 says "needs a newer one"
+        // format 2 (files_from sets) and format 1 both load; an OptiScaler from before format 2 says "needs a newer
+        // one"
         CHECK(!ParseManifest("format=2\nengine=nvfp4\n").needsNewer);
         {
             const char* two = "format=2\nname=S (RTX 50)\nengine=int8\nengine_dll=nr_engine.dll\nfiles_from=nvfp4\n"
@@ -463,8 +464,8 @@ int main()
         CHECK(total == 45);
 
         // The folder name is one plain name: no path, no drive, no "..", host_version needed with it
-        for (const char* bad : { "a/b", "a\\b", "..", ".", "C:", "C:\\x", "\\\\server\\share", "../nvfp4", "nv:fp4", "nvfp4.",
-                                 "nv fp4 .." })
+        for (const char* bad : { "a/b", "a\\b", "..", ".", "C:", "C:\\x", "\\\\server\\share", "../nvfp4", "nv:fp4",
+                                 "nvfp4.", "nv fp4 .." })
         {
             std::string t = head;
             t.replace(t.find("files_from=nvfp4"), 16, std::string("files_from=") + bad);
@@ -481,11 +482,11 @@ int main()
             t.replace(t.find("v0.10.3.2"), 9, "v0/../3");
             CHECK(!ParseManifest(t + files).valid);
         }
-        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=x\n").valid);   // tag is not numbers
-        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=14\n").valid);  // above the weights limit
+        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=x\n").valid);  // tag is not numbers
+        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=14\n").valid); // above the weights limit
         CHECK(!ParseManifest(head + "file.1=int8/a|1|0|w=\n").valid);
-        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|q=1\n").valid);   // unknown tag
-        CHECK(!ParseManifest(head + "file.1=../a|1|0\n").valid);         // a path out of the folder
+        CHECK(!ParseManifest(head + "file.1=int8/a|1|0|q=1\n").valid); // unknown tag
+        CHECK(!ParseManifest(head + "file.1=../a|1|0\n").valid);       // a path out of the folder
         CHECK(!ParseManifest(head + "file.1=C:/a|1|0\n").valid);
         // An old pack with its own files keeps parsing as before: no files_from, DLL listed
         const Manifest old = ParseManifest(kGood);
@@ -493,7 +494,9 @@ int main()
         CHECK(NeededFiles(old, 10).size() == 2);
         CHECK(ParseManifest(std::string(kGood) + "host_version=v0.10.3.2\n").valid); // allowed with own files
         // Without files_from the DLL must be listed (the rule of the old packs)
-        CHECK(!ParseManifest("format=1\nname=x\nengine=int8\nengine_dll=nr_engine.dll\nweights.A=1\nfile.1=int8/a|1|0\n").valid);
+        CHECK(
+            !ParseManifest("format=1\nname=x\nengine=int8\nengine_dll=nr_engine.dll\nweights.A=1\nfile.1=int8/a|1|0\n")
+                 .valid);
 
         // The state of the folder, by looking at names and sizes only
         const fs::path os = fs::temp_directory_path() / "nr_engine_folder_sets";
@@ -515,27 +518,31 @@ int main()
         CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::Ok);
         CHECK(ProbeFilesFrom(os, f, 2).state == FilesState::OtherVersion); // set 2's file is missing
         CHECK(ProbeFilesFrom(os, f, 2).file == "int8_set2.bin");
-        put("int8/int8_set2.bin", 31);                                     // wrong size
+        put("int8/int8_set2.bin", 31); // wrong size
         CHECK(ProbeFilesFrom(os, f, 2).state == FilesState::OtherVersion);
-        CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::Ok);          // set 1 does not look at set 2's file
+        CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::Ok); // set 1 does not look at set 2's file
         put("int8/int8_set2.bin", 30);
         CHECK(ProbeFilesFrom(os, f, 2).state == FilesState::Ok);
         // A folder that is a file, and a set with its own files
         fs::remove_all(os / "nvfp4", ec);
-        { std::ofstream out(os / "nvfp4", std::ios::binary); out << "x"; }
+        {
+            std::ofstream out(os / "nvfp4", std::ios::binary);
+            out << "x";
+        }
         CHECK(ProbeFilesFrom(os, f, 1).state == FilesState::MissingFolder);
-        CHECK(ProbeFilesFrom(os, old, 10).state == FilesState::Ok);        // old pack: nothing outside the set is needed
+        CHECK(ProbeFilesFrom(os, old, 10).state == FilesState::Ok); // old pack: nothing outside the set is needed
         fs::remove_all(os, ec);
 
         // Where the files, the plugin and the pack are
         {
             const fs::path setDir = "C:/game/OptiScaler/nr_kernels/INT8 (RTX 30+)", osDir = "C:/game/OptiScaler";
             const SetPaths i8 = PathsFor(f, setDir, osDir);
-            CHECK(i8.filesRoot == osDir / "nvfp4" && i8.pack == osDir / "nvfp4" / "int8" && i8.dll == setDir / "nr_engine.dll");
+            CHECK(i8.filesRoot == osDir / "nvfp4" && i8.pack == osDir / "nvfp4" / "int8" &&
+                  i8.dll == setDir / "nr_engine.dll");
             Manifest fp4 = f;
             fp4.kind = Kind::Nvfp4;
             CHECK(PathsFor(fp4, setDir, osDir).pack == osDir / "nvfp4"); // the NVFP4 pack is the folder itself
-            const SetPaths own = PathsFor(old, setDir, osDir);           // old pack: its own folder, pack named like the kind
+            const SetPaths own = PathsFor(old, setDir, osDir); // old pack: its own folder, pack named like the kind
             CHECK(own.filesRoot == setDir && own.pack == setDir / "nvfp4" && own.dll == setDir / "nr_engine_nvfp4.dll");
         }
 
@@ -552,12 +559,14 @@ int main()
         e.filesRefusal = FilesFromLine(f, FilesState::MissingFolder);
         e.filesFrom = "nvfp4";
         e.hostVersion = "v0.10.3.2";
-        CHECK(StatusFor(e).text == e.filesRefusal + ". Base is running." && StatusFor(e).severity == 2 && StatusFor(e).retry);
+        CHECK(StatusFor(e).text == e.filesRefusal + ". Base is running." && StatusFor(e).severity == 2 &&
+              StatusFor(e).retry);
         e.filesRefusal.clear();
         e.damagedFile = "int8_set1.bin";
-        CHECK(StatusFor(e).text == "Base is running: int8_set1.bin is not the one this set expects (another version, or "
-                                   "damaged). Put the nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 there again (copy only that "
-                                   "folder)");
+        CHECK(StatusFor(e).text ==
+              "Base is running: int8_set1.bin is not the one this set expects (another version, or "
+              "damaged). Put the nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 there again (copy only that "
+              "folder)");
         e.filesFrom.clear();
         CHECK(StatusFor(e).text == "Base is running: int8_set1.bin is damaged. Copy the nr_kernels folder again");
 
@@ -565,7 +574,7 @@ int main()
         static const char* version = "v0.10.3.2";
         const auto answer = []() -> const char* { return version; };
         CHECK(CheckHostVersion("v0.10.3.2", +answer, "nr_engine.dll").empty());
-        CHECK(CheckHostVersion("", nullptr, "nr_engine.dll").empty());     // a list that names no host: nothing to compare
+        CHECK(CheckHostVersion("", nullptr, "nr_engine.dll").empty()); // a list that names no host: nothing to compare
         version = "v0.10.1";
         CHECK(CheckHostVersion("v0.10.3.2", +answer, "nr_engine.dll") ==
               "nr_engine.dll is not the build this set was made for. Copy the nr_kernels folder again");
@@ -584,7 +593,8 @@ int main()
         const std::string s1 = FolderStamp(os / "nvfp4", NeededFiles(f, 1), "text", "w=1");
         const std::string s2 = FolderStamp(os / "nvfp4", NeededFiles(f, 2), "text", "w=2");
         CHECK(!s1.empty() && !s2.empty() && s1 != s2);
-        fs::last_write_time(os / "nvfp4/int8/int8_set2.bin", fs::last_write_time(os / "nvfp4/int8/int8_set2.bin") + std::chrono::hours(2));
+        fs::last_write_time(os / "nvfp4/int8/int8_set2.bin",
+                            fs::last_write_time(os / "nvfp4/int8/int8_set2.bin") + std::chrono::hours(2));
         CHECK(FolderStamp(os / "nvfp4", NeededFiles(f, 1), "text", "w=1") == s1);
         CHECK(FolderStamp(os / "nvfp4", NeededFiles(f, 2), "text", "w=2") != s2);
         fs::remove_all(os, ec);
@@ -593,9 +603,10 @@ int main()
     // The INT8 list offers Original and 2xPass. The names of the old pack ("Original Alt", "2xPass Alt") that a player
     // may have saved are not in it: the default runs and one line says so
     {
-        const Manifest i8 = ParseManifest("format=1\nname=INT8 (RTX 30+)\nengine=int8\nengine_dll=nr_engine.dll\n"
-                                          "files_from=nvfp4\nhost_version=v0.10.3.2\nweights.Original=1\nweights.2xPass=2\n"
-                                          "file.1=int8/a.plan|1|0\n");
+        const Manifest i8 =
+            ParseManifest("format=1\nname=INT8 (RTX 30+)\nengine=int8\nengine_dll=nr_engine.dll\n"
+                          "files_from=nvfp4\nhost_version=v0.10.3.2\nweights.Original=1\nweights.2xPass=2\n"
+                          "file.1=int8/a.plan|1|0\n");
         CHECK(i8.valid && i8.weights.size() == 2);
         for (const char* saved : { "Original Alt", "2xPass Alt" })
         {
@@ -614,11 +625,15 @@ int main()
 
     // A folder name outside the system code page must not throw in the stamp or the log text (render thread)
     {
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / L"nr_engine_stamp_\u65e5\u672c\u8a9e_\u0416";
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / L"nr_engine_stamp_\u65e5\u672c\u8a9e_\u0416";
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         std::filesystem::create_directories(dir, ec);
-        { std::ofstream out(dir / L"a.bin", std::ios::binary); out << "12345"; }
+        {
+            std::ofstream out(dir / L"a.bin", std::ios::binary);
+            out << "12345";
+        }
         std::vector<File> files { { "a.bin", 5, 0 } };
         bool threw = false;
         std::string stamp, text;
