@@ -819,10 +819,16 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
 static std::chrono::steady_clock::time_point g_folderScannedAt {}; // reset: scan at once (a set was just written)
 static size_t g_pageSets = 0;   // what the page counts as sets: the listed ones and the Base pack (host_kernels)
 static size_t g_usableSets = 0; // of those, the ones that move the weights card: ordinary sets and the Base pack
+static size_t g_engineSets = 0; // of those, the engine sets (they run on their own plugin, not the forwarder)
 static bool g_hostPack = false; // the folder called Base is the pack of the DLL's own kernels (host_kernels)
-// The engine sets that are listed but cannot be chosen, by folder name: their folder (files_from) is missing or another
-// version. Looked at by names and sizes only, together with the folder scan.
-static std::map<std::string, std::string> g_greyedSets;
+// The engine sets that are listed but cannot be chosen, by folder name: this card can never run their kind, or their
+// folder (files_from) is missing or another version. Looked at by names and sizes only, together with the folder scan.
+struct GreyedSet
+{
+    std::string why;
+    bool card = false; // the card's reason; false = the folder's
+};
+static std::map<std::string, GreyedSet> g_greyedSets;
 static std::string
     g_scanWeights; // the Preset A weights name the files are looked at for (which weights files are needed)
 static std::string g_scannedWeights;
@@ -863,13 +869,18 @@ static std::vector<std::string> KernelSetFolders()
     // release, and a player who has not chosen one finds the card where it always was.
     g_greyedSets.clear();
     g_usableSets = DlssNr::KernelSetRules::HasHostPack(found) ? 1 : 0;
+    g_engineSets = 0;
+    const auto gpu = IdentifyGpu::getPrimaryGpu();
     for (const auto& name : names)
     {
-        const auto info = DlssNr::Engine::Inspect(DlssNr::KernelSet::Root(), name, g_scanWeights);
+        const auto info =
+            DlssNr::Engine::Inspect(DlssNr::KernelSet::Root(), name, g_scanWeights, gpu.name, (unsigned) gpu.vendorId);
         if (info.greyed)
-            g_greyedSets[name] = info.filesLine;
+            g_greyedSets[name] = { info.filesLine, info.gpuReason };
         if (!info.engine)
             ++g_usableSets;
+        else
+            ++g_engineSets;
     }
     return names;
 }
@@ -887,7 +898,9 @@ bool DlssNr::KernelsPageVisible(::Config* config)
     // No sets and none chosen: nothing to show, and the forwarder is not looked at
     if (listed == 0 && DlssNr::KernelSetRules::IsBase(configured))
         return false;
-    return DlssNr::KernelSetRules::PageVisible(DlssNr::KernelSet::ProbeForwarder(), listed, configured);
+    // The forwarder is asked only for the sets it runs: a page of engine sets shows without loading its DLL
+    return DlssNr::KernelSetRules::PageVisibleFor(g_engineSets, listed - std::min(listed, g_engineSets), configured,
+                                                  [] { return DlssNr::KernelSet::ProbeForwarder(); });
 }
 
 // Where the Model weights card is: on the Kernels page when it has a set to run (or one is chosen), else on the Passes
@@ -1230,6 +1243,27 @@ static void RenderKernelsPage(Config* config, float menuResScale)
         static const std::string base = "Base (the DLL's own)";
         NoteScanWeights(config);
         const auto sets = KernelSetFolders();
+        const auto& state = State::Instance();
+        const auto snap = DlssNr::KernelSet::Current();
+        // What the forwarder reported wins; the graphics API only answers before anything was built (and on native
+        // Vulkan, which never reaches the forwarder's model)
+        const bool reachesModel =
+            !DlssNr::IsRunningVk() && (snap.featureBuilt || state.swapchainApi != API::DX11 ||
+                                       state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12);
+        const ImVec4 amber(1.0f, 0.8f, 0.0f, 1.0f);
+        const auto line = [](const ImVec4& textColour, const std::string& text)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, textColour);
+            ImGui::TextWrapped("%s", text.c_str());
+            ImGui::PopStyleColor();
+        };
+        // The sets the list shows greyed, with the reason. The card's reason always counts; the folder's only where an
+        // engine set can run at all (not on plain DirectX 11 or native Vulkan, where the status line says so)
+        const auto greyOf = [&](const std::string& name) -> const GreyedSet*
+        {
+            const auto at = g_greyedSets.find(name);
+            return at != g_greyedSets.end() && (at->second.card || reachesModel) ? &at->second : nullptr;
+        };
         const std::string listed = DlssNr::KernelSetRules::Listed(sets, chosen);
         std::string shown = chosen.empty() ? base : chosen;
         if (!chosen.empty() && listed.empty())
@@ -1245,57 +1279,53 @@ static void RenderKernelsPage(Config* config, float menuResScale)
             for (const auto& name : sets)
             {
                 // A set whose folder is missing or another version stays in the list, greyed, and says why
-                const auto grey = g_greyedSets.find(name);
-                const bool greyed = grey != g_greyedSets.end();
+                const GreyedSet* grey = greyOf(name);
                 if (ImGui::Selectable(name.c_str(), !listed.empty() && name == listed,
-                                      greyed ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None))
+                                      grey != nullptr ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None))
                 {
                     if (name == listed)
+                    {
                         DlssNr::KernelSet::Retry(); // the same set chosen again reads a refused one afresh
+                        DlssNr::Engine::Retry();    // an engine set: its files and plugin are checked again
+                    }
                     config->DlssNrKernelSet = name;
                 }
-                if (greyed && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip("%s", grey->second.c_str());
+                if (grey != nullptr && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("%s", grey->why.c_str());
             }
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
-        // The reasons, one line for the sets that share it (the dropdown is closed most of the time)
-        {
-            std::vector<std::pair<std::string, std::string>> reasons; // reason -> the sets it holds for
-            for (const auto& name : sets)
-            {
-                const auto grey = g_greyedSets.find(name);
-                if (grey == g_greyedSets.end())
-                    continue;
-                auto at = std::find_if(reasons.begin(), reasons.end(),
-                                       [&](const auto& r) { return r.first == grey->second; });
-                if (at == reasons.end())
-                    reasons.emplace_back(grey->second, name);
-                else
-                    at->second += ", " + name;
-            }
-            for (const auto& r : reasons)
-                ImGui::TextDisabled("%s: %s", r.second.c_str(), r.first.c_str());
-        }
         HelpMarker(
             "Which kernels and weights Neural Rendering runs. Base: the DLL's own. A kernel set is a folder in "
             "OptiScaler\\nr_kernels, run in memory on the model DLL (nvngx_dlssnr.dll); the file on disk is never "
             "changed. It can only be changed while Neural Rendering is off and is used when it is turned on "
             "(a short hitch); every pass uses the same set. The model DLL is patched in memory, so do not use a kernel "
             "set in online games with anti-cheat. The NVFP4, INT8 and FP8 sets run wilsjo2's engine: they need the "
-            "nvfp4 folder from his OptiScaler NR v0.10.3.2 in the OptiScaler folder (nothing is read until you choose "
-            "one).");
+            "nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 in the OptiScaler folder. No file is opened until "
+            "you choose one.");
+        // The reasons, one line for the sets that share it, below the combo and its help and wrapped (the dropdown is
+        // closed most of the time)
+        {
+            std::vector<std::pair<std::string, std::string>> reasons; // reason -> the sets it holds for
+            for (const auto& name : sets)
+            {
+                const GreyedSet* grey = greyOf(name);
+                if (grey == nullptr)
+                    continue;
+                auto at =
+                    std::find_if(reasons.begin(), reasons.end(), [&](const auto& r) { return r.first == grey->why; });
+                if (at == reasons.end())
+                    reasons.emplace_back(grey->why, name);
+                else
+                    at->second += ", " + name;
+            }
+            for (const auto& r : reasons)
+                line(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), r.second + ": " + r.first);
+        }
         if (nrOn)
             ImGui::TextDisabled("Turn off Neural Rendering to change the kernel set.");
 
-        const auto& state = State::Instance();
-        const auto snap = DlssNr::KernelSet::Current();
-        // What the forwarder reported wins; the graphics API only answers before anything was built (and on native
-        // Vulkan, which never reaches the forwarder's model)
-        const bool reachesModel =
-            !DlssNr::IsRunningVk() && (snap.featureBuilt || state.swapchainApi != API::DX11 ||
-                                       state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12);
         DlssNr::KernelSetRules::StatusInput in;
         in.configured = configured;
         in.latched = DlssNr::KernelSet::Latched(configured);
@@ -1312,6 +1342,10 @@ static void RenderKernelsPage(Config* config, float menuResScale)
         in.heldBack = DlssNr::KernelRegs::HeldBack(configured);
         in.hostKernels = DlssNr::KernelRegs::RunsHostKernels(chosen);
         in.hostForwarderOld = !DlssNr::KernelRegs::HostSetsSupported();
+        // The set that is saved but cannot run (card or folder): the status line must not say to turn Neural Rendering
+        // on
+        if (const auto* greyedChosen = listed.empty() ? nullptr : greyOf(listed))
+            in.greyReason = greyedChosen->why;
 
         // An engine set (its own plugin, not the forwarder's kernel sets): what it reports, and which passes it serves
         const auto manifest = DlssNr::Engine::ReadManifest(DlssNr::KernelSet::Root(), chosen);
@@ -1335,13 +1369,6 @@ static void RenderKernelsPage(Config* config, float menuResScale)
                               : status.severity == Severity::Warning ? ImVec4(1.0f, 0.8f, 0.0f, 1.0f)
                               : status.severity == Severity::Error   ? ImVec4(0.92f, 0.30f, 0.25f, 1.0f)
                                                                      : ImGui::GetStyleColorVec4(ImGuiCol_Text);
-        const auto line = [](const ImVec4& textColour, const std::string& text)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, textColour);
-            ImGui::TextWrapped("%s", text.c_str());
-            ImGui::PopStyleColor();
-        };
-        const ImVec4 amber(1.0f, 0.8f, 0.0f, 1.0f);
         line(colour, status.text);
         if (status.retry)
         {
@@ -1438,8 +1465,8 @@ static void RenderKernelsPage(Config* config, float menuResScale)
     KernelPartsCard(config, menuResScale);
 }
 
-// The card above the passes (shown when the Kernels page is not: it carries the weights then): the weights are shared
-// by every pass, so they are not part of Pass 1
+// The card above the passes, shown where the weights card lives (WeightsCardOnKernelsPage: the Passes page unless the
+// Kernels page has a set that moves it): the weights are shared by every pass, so they are not part of Pass 1
 static void ModelWeightsCard(Config* config, float menuResScale)
 {
     if (NrCard card("Model weights (all passes)", menuResScale); card.IsOpen())
