@@ -191,6 +191,7 @@ struct Table
     bool hasKernels = false; // the report lists kernels of a part for this GPU
     int choice = 0; // what the Registers combo shows: 0 = this GPU's own, 75 / 86 / 120 = as that GPU, -1 = custom
     bool modelMismatch = false; // the pack of the DLL's own kernels was made for another model DLL: no controls
+    bool locked = false;  // the pack has no sources and no compiler: the numbers are only shown, with nothing to fix
     std::string keepNote; // "Swin 256 keeps this GPU's value: no source for it." (empty for none)
     std::vector<Row> rows;
     std::string note;     // why nothing can be edited, if so
@@ -413,6 +414,7 @@ inline Table BuildTable(const std::string& setName, int sm)
     const std::wstring root = KernelSet::Root().wstring();
     const bool compilerThere = GetFileAttributesW(nrkregs::CompilerPath(root).c_str()) != INVALID_FILE_ATTRIBUTES;
     const std::string compilerId = nrkregs::CompilerId(root);
+    t.locked = !compilerThere && refs.dir.empty();
 
     // Formats from the manifest: format.<part>=INT8|FP16
     auto formatOf = [&](int part)
@@ -509,7 +511,7 @@ inline Table BuildTable(const std::string& setName, int sm)
                          : "Only RTX 20, 30, 40 and 50 GPUs can be edited: the values are shown but not editable.";
     else if (!t.hasKernels)
         t.note = ksetregs::NoKernelsNote(host, sm);
-    else if (!compilerThere)
+    else if (!compilerThere && !t.locked)
         t.note =
             "The compiler (nr_kernels\\compiler\\ptxas.exe) is missing: the values are shown but cannot be edited.";
     // What the Registers combo shows: every editable part on the same source (or on none), or something else

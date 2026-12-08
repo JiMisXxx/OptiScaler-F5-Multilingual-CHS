@@ -31,6 +31,7 @@
 #include <new>
 
 #include "kernel_weights_pick.h"
+#include "weights_convert.h"
 #include "kernel_regs_worker.h"
 #include "../DlssNr_WeightsUnpack.h"
 
@@ -85,7 +86,18 @@ struct KernelWeights
     DWORD modelBSize = 0;
     unsigned crcA = 0; // the manifest CRC32 of each (checked when the set was read): names a chosen set's file
     unsigned crcB = 0;
+    // A set without weights files: they are made from Base's by these maps (modelA / modelB are null then)
+    const ksetconvert::Map* mapA = nullptr;
+    const ksetconvert::Map* mapB = nullptr;
 };
+// What a set with maps serves in this create, made before the model DLL is touched (nrkset::makeWeights)
+struct Made
+{
+    const std::vector<unsigned char>* data = nullptr; // null = not made in this create
+    int served = 0;                                   // as g_kernelServed
+};
+Made g_made[2];
+bool makeWeights(HMODULE module, const KernelWeights& kw, bool isA, std::string& why);
 const KernelWeights* g_kernel = nullptr; // set while a kernel set is applied
 int g_kernelServed[2] = { 0, 0 }; // per model under the applied set: 0 not read, 1 the set's own weights, 2 a chosen
                                   // weights set, 3 own because the chosen set has no usable file
@@ -354,7 +366,7 @@ void failedRead(HMODULE module, LPCSTR name, OutcomeKind kind, const char* what)
         {
             const bool isA = strcmp(name, "WEIGHTS_HT") == 0 || strcmp(name, "WEIGHTS_PL") == 0;
             const bool isB = strcmp(name, "WEIGHTS_CC_SMALL_FP8") == 0;
-            if (isA || isB)
+            if ((isA || isB) && (isA ? g_kernel->modelA : g_kernel->modelB) != nullptr)
             {
                 g_served[handle] = isA ? g_kernel->modelA : g_kernel->modelB;
                 g_servedSize[own] = isA ? g_kernel->modelASize : g_kernel->modelBSize;
@@ -372,6 +384,13 @@ void failedRead(HMODULE module, LPCSTR name, OutcomeKind kind, const char* what)
     }
 }
 
+bool mappedCreate(LPCSTR name)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_kernel != nullptr && !IS_INTRESOURCE(name) && strncmp(name, "WEIGHTS_", 8) == 0 &&
+           (modelIndex(name) == 1 ? g_kernel->mapB : g_kernel->mapA) != nullptr;
+}
+
 HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
 {
     try
@@ -386,6 +405,9 @@ HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
     {
         failedRead(module, name, OutcomeKind::Unreadable, "an unexpected error while reading the set");
     }
+    // The kernels of a set with maps cannot read the DLL's own weights: no weights at all, so the create fails
+    if (mappedCreate(name))
+        return nullptr;
     return FindResourceA(module, name, type);
 }
 
@@ -431,6 +453,24 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
         const std::string head = std::string(isA ? "Model A" : "Model B") + " weights, read " + std::string(name) +
                                  " #" + std::to_string(g_reads) + ": ";
         int& served = g_kernelServed[isA ? 0 : 1];
+        if ((isA ? g_kernel->mapA : g_kernel->mapB) != nullptr)
+        {
+            // Made before the create for the model its preset runs. Another one is made here; if that fails there is
+            // nothing these kernels can read, so the model gets no weights and the create fails.
+            Made& made = g_made[isA ? 0 : 1];
+            std::string why;
+            if (made.data == nullptr && !makeWeights(module, *g_kernel, isA, why))
+            {
+                log(head + "kernel set " + g_kernel->name + " has none: " + why);
+                return nullptr;
+            }
+            served = made.served;
+            g_served[handle] = made.data->data();
+            g_servedSize[resource] = (DWORD) made.data->size();
+            log(head + "kernel set " + g_kernel->name + " (" + std::to_string(made.data->size()) +
+                " bytes, converted)");
+            return resource;
+        }
         served = 1;
         g_served[handle] = own;
         g_servedSize[resource] = ownSize;
@@ -748,6 +788,7 @@ std::string g_apiLogged; // the unsupported API already logged for the chosen se
 // Weights are kept once per file content (CRC32 + size, both from a manifest that was checked), so two sets of one
 // weights family share one copy however their folders are spelled.
 std::map<std::pair<unsigned, unsigned long long>, std::vector<unsigned char>> g_weightFiles;
+std::map<std::pair<unsigned, unsigned long long>, ksetconvert::Map> g_weightMaps; // the same for the maps
 std::map<std::wstring, Set> g_loaded; // key: lower-cased folder
 // Edits that could not be put back. While any are left no create runs (the model DLL is not the base any more), and
 // every create starts by trying again.
@@ -854,6 +895,33 @@ const std::vector<unsigned char>* weightFile(const std::wstring& path, unsigned 
     if (!readChecked(path, size, crc, data, why))
         return nullptr;
     return &(g_weightFiles[key] = std::move(data));
+}
+
+// One weights map, read and checked once per content
+const ksetconvert::Map* weightMap(const std::wstring& path, unsigned long long size, unsigned crc,
+                                  unsigned long long toSize, unsigned toCrc, std::string& why)
+{
+    const auto key = std::make_pair(crc, size);
+    auto found = g_weightMaps.find(key);
+    if (found == g_weightMaps.end())
+    {
+        std::vector<unsigned char> data;
+        if (!readChecked(path, size, crc, data, why))
+            return nullptr;
+        ksetconvert::Map map;
+        if (!ksetconvert::Parse(data.data(), data.size(), map, why))
+        {
+            why = fileOf(path) + " " + why;
+            return nullptr;
+        }
+        found = g_weightMaps.emplace(key, std::move(map)).first;
+    }
+    if (found->second.head.toSize != toSize || found->second.head.toCrc != toCrc)
+    {
+        why = fileOf(path) + " is for other weights than set.txt names";
+        return nullptr;
+    }
+    return &found->second;
 }
 
 std::vector<std::string> split(const std::string& s, char c)
@@ -1013,6 +1081,143 @@ void intersectSms(std::vector<int>& sms, bool first, const std::vector<int>& hav
     sms = both;
 }
 
+} // namespace nrkset
+
+namespace nrweights
+{
+// The weights one model gets under a kernel set with maps, into g_made: the chosen set's file for the kernel set's
+// layout, else its file for Base's layout (.bin, then .diff) converted, else the DLL's own weights converted. False
+// with the reason when not even those can be made. Under g_mutex.
+bool makeWeights(HMODULE module, const KernelWeights& kw, bool isA, std::string& why)
+{
+    const int m = isA ? 0 : 1;
+    const char* name = isA ? "WEIGHTS_HT" : "WEIGHTS_CC_SMALL_FP8";
+    const ksetconvert::Map& map = isA ? *kw.mapA : *kw.mapB;
+    const std::wstring& setDir = isA ? g_dirA : g_dirB;
+    const std::string head = std::string(isA ? "Model A" : "Model B") + " weights for kernel set " + kw.name + ": ";
+    g_made[m] = {};
+
+    const HRSRC resource = FindResourceA(module, name, MAKEINTRESOURCEA(10));
+    const HGLOBAL handle = resource ? LoadResource(module, resource) : nullptr;
+    const auto* stock = handle ? (const unsigned char*) LockResource(handle) : nullptr;
+    const DWORD size = resource ? SizeofResource(module, resource) : 0;
+    if (stock == nullptr || size != map.head.fromSize)
+    {
+        why = "the model DLL's " + std::string(name) + " is not what the map was made from";
+        return false;
+    }
+    // Keyed as in the hook: one CRC per module and resource for the process
+    const auto key = std::make_pair(module, std::string(name));
+    auto crc = g_stockCrc.find(key);
+    if (crc == g_stockCrc.end())
+        crc = g_stockCrc.emplace(key, nrkset::crcFast(stock, size)).first;
+    if (crc->second != map.head.fromCrc)
+    {
+        why = "the model DLL's " + std::string(name) + " is not what the map was made from";
+        return false;
+    }
+
+    // The converted copy of one source, kept like every served copy. `checkCrc`: the result is known.
+    const auto convert = [&](const std::wstring& source, const unsigned char* from,
+                             bool checkCrc) -> const std::vector<unsigned char>*
+    {
+#ifdef KSET_FAULT_INJECTION
+        if (KsetFail("convert"))
+            throw std::bad_alloc();
+#endif
+        const auto started = std::chrono::steady_clock::now();
+        std::vector<unsigned char> made = ksetconvert::Convert(map, from, ksetconvert::Threads());
+        if (checkCrc && nrkset::crcFast(made.data(), made.size()) != map.head.toCrc)
+            return nullptr;
+        log(head + "converted from " + (checkCrc ? std::string("the model's own") : narrow(source)) + " in " +
+            std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+                    .count()) +
+            " ms");
+        return &(g_files[source] = std::move(made));
+    };
+    wchar_t layout[16];
+    swprintf(layout, 16, L">%08X", map.head.toCrc);
+
+    int served = 1;
+    if (!setDir.empty())
+    {
+        const auto pathFor = [&](unsigned layoutCrc, const char* extension)
+        {
+            char file[96];
+            snprintf(file, sizeof(file), "%s.%08X.%s", name, layoutCrc, extension);
+            return setDir + L"\\" + std::wstring(file, file + strlen(file));
+        };
+        const auto use = [&](const std::vector<unsigned char>* data)
+        {
+            g_made[m] = { data, 2 };
+            g_outcome[m] = (int) OutcomeKind::Served;
+            return true;
+        };
+        try
+        {
+            Attempt ready, bin, diff;
+            const std::wstring readyPath = pathFor(map.head.toCrc, "bin");
+            if (const auto* data = readFile(readyPath, (DWORD) map.head.toSize, ready); data != nullptr)
+            {
+                log(head + narrow(readyPath));
+                return use(data);
+            }
+            // Base's file is only needed while it is converted: dropped again unless a Base feature was served it
+            const std::wstring binPath = pathFor(map.head.fromCrc, "bin"), diffPath = pathFor(map.head.fromCrc, "diff");
+            for (const bool full : { true, false })
+            {
+                const std::wstring& path = full ? binPath : diffPath;
+                if (auto have = g_files.find(path + layout); have != g_files.end())
+                    return use(&have->second);
+                const bool kept = g_files.count(path) != 0;
+                const auto* from = full ? readFile(path, size, bin) : readDiff(path, stock, size, crc->second, diff);
+                if (from == nullptr)
+                    continue;
+                struct Drop
+                {
+                    const std::wstring& path;
+                    bool kept;
+                    ~Drop()
+                    {
+                        if (!kept)
+                            g_files.erase(path);
+                    }
+                } drop { path, kept };
+                return use(convert(path + layout, from->data(), false));
+            }
+            const bool diffTried = diff.result != Read::Missing;
+            g_outcome[m] = (int) (diffTried ? diff.kind : bin.kind);
+            log(head + "the set's own: " +
+                (diffTried                       ? narrow(diffPath) + " " + diff.why
+                 : bin.result == Read::Missing   ? "no " + narrow(binPath) + " and no " + narrow(diffPath)
+                 : bin.result == Read::WrongSize ? narrow(binPath) + " has the wrong size"
+                                                 : narrow(binPath) + " " + bin.why));
+        }
+        catch (const std::bad_alloc&)
+        {
+            g_outcome[m] = (int) OutcomeKind::OutOfMemory;
+            log(head + "the set's own: not enough memory for the chosen weights set");
+        }
+        served = 3;
+    }
+    const std::wstring own = L"own:" + std::wstring(name, name + strlen(name)) + layout;
+    const std::vector<unsigned char>* data = nullptr;
+    if (auto have = g_files.find(own); have != g_files.end())
+        data = &have->second;
+    else if (data = convert(own, stock, true); data == nullptr)
+    {
+        why = "the converted " + std::string(name) + " is not what it should be (damaged map)";
+        return false;
+    }
+    g_made[m] = { data, served };
+    return true;
+}
+} // namespace nrweights
+
+namespace nrkset
+{
+
 bool readable(const void* p, size_t n);
 
 // A host_kernels set (the pack called Base): no module files and no weights, the containers are the loaded model DLL's
@@ -1143,7 +1348,7 @@ const Set* load(const unsigned char* module, const std::wstring& dir, std::strin
         std::string file;
         unsigned long long size = 0;
         unsigned crc = 0;
-    } wHt, wSmall;
+    } wHt, wSmall, mapHt, mapSmall; // the map lines: no weights files, they are made from Base's
     std::string name, weightsDir;
     bool format = false, base = true;
     int seen = 0;
@@ -1187,6 +1392,13 @@ const Set* load(const unsigned char* module, const std::wstring& dir, std::strin
             w.size = strtoull(parts[1].c_str(), nullptr, 10);
             w.crc = (unsigned) strtoul(parts[2].c_str(), nullptr, 16);
         }
+        else if ((key == "weights_map.WEIGHTS_HT" || key == "weights_map.WEIGHTS_CC_SMALL_FP8") && parts.size() == 3)
+        {
+            W& w = key == "weights_map.WEIGHTS_HT" ? mapHt : mapSmall;
+            w.file = parts[0];
+            w.size = strtoull(parts[1].c_str(), nullptr, 10);
+            w.crc = (unsigned) strtoul(parts[2].c_str(), nullptr, 16);
+        }
     }
     if (!base)
     {
@@ -1194,13 +1406,13 @@ const Set* load(const unsigned char* module, const std::wstring& dir, std::strin
         return nullptr;
     }
     if (!format || seen != kModules || name.empty() || wHt.file.empty() || wSmall.file.empty() || wHt.size == 0 ||
-        wSmall.size == 0)
+        wSmall.size == 0 || mapHt.file.empty() != mapSmall.file.empty())
     {
         why = "set.txt is not a usable manifest";
         return nullptr;
     }
     if (weightsDir.rfind("..\\", 0) != 0 || !plainName(weightsDir.substr(3)) || !plainName(wHt.file) ||
-        !plainName(wSmall.file))
+        !plainName(wSmall.file) || (!mapHt.file.empty() && (!plainName(mapHt.file) || !plainName(mapSmall.file))))
     {
         why = "set.txt names a path outside the pack";
         return nullptr;
@@ -1243,13 +1455,31 @@ const Set* load(const unsigned char* module, const std::wstring& dir, std::strin
         intersectSms(set.sms, k == 0, containerSms(data[k].data(), data[k].size()));
 
     const std::wstring wdir = dir + L"\\" + std::wstring(weightsDir.begin(), weightsDir.end());
-    set.wA = weightFile(wdir + L"\\" + std::wstring(wHt.file.begin(), wHt.file.end()), wHt.size, wHt.crc, why);
-    if (!set.wA)
-        return nullptr;
-    set.wB =
-        weightFile(wdir + L"\\" + std::wstring(wSmall.file.begin(), wSmall.file.end()), wSmall.size, wSmall.crc, why);
-    if (!set.wB)
-        return nullptr;
+    if (!mapHt.file.empty())
+    {
+        set.kw.mapA = weightMap(wdir + L"\\" + std::wstring(mapHt.file.begin(), mapHt.file.end()), mapHt.size,
+                                mapHt.crc, wHt.size, wHt.crc, why);
+        if (!set.kw.mapA)
+            return nullptr;
+        set.kw.mapB = weightMap(wdir + L"\\" + std::wstring(mapSmall.file.begin(), mapSmall.file.end()), mapSmall.size,
+                                mapSmall.crc, wSmall.size, wSmall.crc, why);
+        if (!set.kw.mapB)
+            return nullptr;
+    }
+    else
+    {
+        set.wA = weightFile(wdir + L"\\" + std::wstring(wHt.file.begin(), wHt.file.end()), wHt.size, wHt.crc, why);
+        if (!set.wA)
+            return nullptr;
+        set.wB = weightFile(wdir + L"\\" + std::wstring(wSmall.file.begin(), wSmall.file.end()), wSmall.size,
+                            wSmall.crc, why);
+        if (!set.wB)
+            return nullptr;
+        set.kw.modelA = set.wA->data();
+        set.kw.modelASize = (DWORD) set.wA->size();
+        set.kw.modelB = set.wB->data();
+        set.kw.modelBSize = (DWORD) set.wB->size();
+    }
 
     const auto* nt = (const IMAGE_NT_HEADERS*) (module + ((const IMAGE_DOS_HEADER*) module)->e_lfanew);
     set.region = allocNear(module, nt->OptionalHeader.SizeOfImage, total);
@@ -1264,11 +1494,7 @@ const Set* load(const unsigned char* module, const std::wstring& dir, std::strin
         memcpy(set.addr[k], data[k].data(), set.size[k]);
     }
     set.kw.name = name;
-    set.kw.modelA = set.wA->data();
-    set.kw.modelASize = (DWORD) set.wA->size();
     set.kw.crcA = wHt.crc;
-    set.kw.modelB = set.wB->data();
-    set.kw.modelBSize = (DWORD) set.wB->size();
     set.kw.crcB = wSmall.crc;
     return &(g_loaded[key] = std::move(set));
 }
@@ -1635,7 +1861,7 @@ bool plan(unsigned char* module, const Set& set, std::vector<Patch>& out, std::s
 class Window
 {
   public:
-    Window(HMODULE moduleHandle, ID3D12Device* device) noexcept
+    Window(HMODULE moduleHandle, ID3D12Device* device, int preset) noexcept : m_preset(preset)
     {
         try
         {
@@ -1856,6 +2082,17 @@ class Window
                 hook(nrweights::narrow(leaf).c_str());
             }
         }
+        if (set->kw.mapA != nullptr)
+        {
+            // The weights are made before a byte of the model DLL is changed, only for the model this create runs
+            // (Preset A: Model A; Default and Preset B: Model B). A preset not known here makes both.
+            std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+            nrweights::g_made[0] = nrweights::g_made[1] = {};
+            for (const bool isA : { true, false })
+                if ((isA ? m_preset != 0 && m_preset != 2 : m_preset != 1) &&
+                    !nrweights::makeWeights((HMODULE) module, set->kw, isA, why))
+                    return false;
+        }
         std::vector<Patch> patches;
         if (!plan(module, *set, patches, why))
             return false;
@@ -1900,6 +2137,7 @@ class Window
         return true;
     }
 
+    int m_preset = 0; // the create's
     bool m_open = false;
     bool m_blocked = false;
     bool m_cached = false; // refused from the list of earlier refusals, not read again
@@ -2744,7 +2982,7 @@ __declspec(dllexport) void *dlssnr_call_create(const wchar_t *snippetPath, const
     void *handle = nullptr;
     {
         // A kernel set, if one is chosen, is applied only around this call and put back after it
-        nrkset::Window kernelSet(snippet->module, device);
+        nrkset::Window kernelSet(snippet->module, device, preset);
         if (kernelSet.blocked())
         {
             recordModelError(snippet, "an earlier kernel set could not be taken off the model DLL; restart the game");

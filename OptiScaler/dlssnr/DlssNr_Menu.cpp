@@ -981,11 +981,12 @@ static void KernelPartsCard(Config* config, float menuResScale)
         return;
     }
 
-    ImGui::TextWrapped("What each part of the network runs. Registers are the only setting here.");
+    ImGui::TextWrapped("%s", table.locked ? "What each part of the network runs."
+                                          : "What each part of the network runs. Registers are the only setting here.");
     HelpMarker(
         "Registers: fast memory each thread may use. Used and Spills are what the compiler really did; Blocks is "
         "how many fit one core of this GPU at once.");
-    if (ImGui::TreeNodeEx("How to use, and is it safe?", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!table.locked && ImGui::TreeNodeEx("How to use, and is it safe?", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextWrapped("1. Turn Neural Rendering off.");
         ImGui::TextWrapped(table.host ? "2. Type a number in a row and press Enter (64 to 255). It is saved as "
@@ -1438,9 +1439,9 @@ static void RenderKernelsPage(Config* config, float menuResScale)
                 config, modelA,
                 modelA ? "A weights set is a folder in OptiScaler\\nr_weights. Every pass on that preset uses it: "
                          "Preset A is the main model, Preset B and Default the small model. Stock: the "
-                         "weights of the DLL or the kernel set. A set needs a file for the layout in use "
-                         "(the 8-digit number in the file name); without one the stock weights run. Can "
-                         "be changed while Neural Rendering is on (a short hitch)."
+                         "weights of the DLL or the kernel set. A set needs a file made for this DLL (the 8-digit "
+                         "number in the file name); without one the stock weights run. V7 and V8 can use that "
+                         "file too, or one of their own. Can be changed while Neural Rendering is on (a short hitch)."
                        : nullptr,
                 setOwnWeights);
             if (setOwnWeights)
