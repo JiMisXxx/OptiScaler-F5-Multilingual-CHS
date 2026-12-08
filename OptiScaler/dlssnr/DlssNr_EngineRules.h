@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,6 +43,9 @@ inline const char* KindLabel(Kind k) { return k == Kind::Int8 ? "INT8" : k == Ki
 inline const char* KindGpuNeed(Kind k) { return k == Kind::Nvfp4 ? "an RTX 50 GPU" : "an RTX 30 or newer GPU"; }
 // Only the 4-bit plan hands the plugin its ViT launches by name, so only it can skip them
 inline bool KindHasReuse(Kind k) { return k == Kind::Nvfp4; }
+// INT8 and FP8 keep the records of every weights name they ran on the GPU (hundreds of MB each) until their objects of
+// the device are released, so a change of weights waits for the old ones to go (EngineRouter::Router::HoldCreate)
+inline bool KindHoldsWeights(Kind k) { return k != Kind::Nvfp4; }
 
 inline bool KindFromName(std::string_view name, Kind& out)
 {
@@ -58,7 +63,8 @@ inline bool KindFromName(std::string_view name, Kind& out)
 struct Manifest
 {
     bool valid = false;
-    std::string error; // why not valid, in plain words
+    std::string error;       // why not valid, in plain words
+    bool needsNewer = false; // an engine kind or manifest format this OptiScaler does not know (not a damaged set)
     std::string name;
     std::string engine; // "nvfp4", "int8" or "fp8"
     Kind kind = Kind::Nvfp4;
@@ -67,6 +73,14 @@ struct Manifest
     std::vector<std::pair<std::string, int>>
         weights; // the names the weights combo lists, and the set number each means
     std::vector<File> files;
+
+    unsigned long long TotalBytes() const
+    {
+        unsigned long long total = 0;
+        for (const File& f : files)
+            total += f.size;
+        return total;
+    }
 };
 
 inline std::string_view Trim(std::string_view s)
@@ -187,7 +201,11 @@ inline Manifest ParseManifest(std::string_view text)
         {
             unsigned long long v = 0;
             if (!ParseUnsigned(value, v) || v != 1)
-                return fail("unknown manifest format");
+            {
+                fail("unknown manifest format");
+                m.needsNewer = v > 1; // a later format of the same file: an older OptiScaler cannot read it
+                return m;
+            }
             format = 1;
         }
         else if (key == "name")
@@ -226,7 +244,11 @@ inline Manifest ParseManifest(std::string_view text)
     if (format != 1)
         return fail("no manifest format");
     if (!KindFromName(m.engine, m.kind))
-        return fail("unknown engine");
+    {
+        fail("unknown engine");
+        m.needsNewer = true; // a kind a newer OptiScaler may run
+        return m;
+    }
     if (!PlainName(m.name) || m.dll.empty() || m.dll.find_first_of("\\/:") != std::string::npos ||
         SafeRelativePath(m.dll).empty() ||
         !EqualsNoCase(m.dll.substr(m.dll.size() >= 4 ? m.dll.size() - 4 : 0), ".dll"))
@@ -251,21 +273,51 @@ inline Manifest ParseManifest(std::string_view text)
     return m;
 }
 
-// The weights set number a [DlssNr] WeightsSetA value means in this set. An empty or unknown value runs the first
-// listed name (Original); `known` is false for an unknown non-empty one so the menu can say so.
-inline int WeightsNumber(const Manifest& m, const std::string& chosen, bool* known = nullptr)
+// What the saved [DlssNr] WeightsSetA value means in this set, one rule for the combo, its help and the lines under it.
+// A listed name runs itself. An empty or unknown value runs the set's default entry: "Original" when the set lists it
+// (a set of one weights family such as the FP8 pack has none), else the first listed one.
+struct WeightsPick
 {
-    if (known)
-        *known = true;
+    std::string name;          // the entry that runs (the manifest's spelling)
+    int number = 0;            // its set number
+    bool chosenListed = false; // the saved value names an entry of this set
+    bool isDefault = false;    // the entry is the set's default, not asked for by name
+    bool original = false;     // the entry is called Original
+};
+
+inline WeightsPick ResolveWeights(const Manifest& m, const std::string& chosen)
+{
+    WeightsPick pick;
+    if (m.weights.empty())
+        return pick;
     for (const auto& w : m.weights)
-        if (EqualsNoCase(w.first, chosen))
-            return w.second;
-    if (known && !chosen.empty())
-        *known = false;
+        if (!chosen.empty() && EqualsNoCase(w.first, chosen))
+        {
+            pick.name = w.first;
+            pick.number = w.second;
+            pick.chosenListed = true;
+            pick.original = EqualsNoCase(w.first, "Original");
+            return pick;
+        }
+    const std::pair<std::string, int>* fallback = &m.weights.front();
     for (const auto& w : m.weights)
         if (EqualsNoCase(w.first, "Original"))
-            return w.second;
-    return m.weights.empty() ? 0 : m.weights.front().second;
+            fallback = &w;
+    pick.name = fallback->first;
+    pick.number = fallback->second;
+    pick.isDefault = true;
+    pick.original = EqualsNoCase(fallback->first, "Original");
+    return pick;
+}
+
+// The weights set number a [DlssNr] WeightsSetA value means in this set; `known` is false for an unknown non-empty one
+// so the menu can say so.
+inline int WeightsNumber(const Manifest& m, const std::string& chosen, bool* known = nullptr)
+{
+    const WeightsPick pick = ResolveWeights(m, chosen);
+    if (known)
+        *known = pick.chosenListed || chosen.empty();
+    return pick.number;
 }
 
 // The name of the entry the combo shows as chosen ("" when the value is not one of them)
@@ -277,31 +329,95 @@ inline std::string WeightsListed(const Manifest& m, const std::string& chosen)
     return {};
 }
 
-// The generation of a GPU the engine cannot run on, by its name: "RTX 20" / "RTX 30" / "RTX 40" / "GTX". NVFP4 needs an
-// RTX 50; INT8 and FP8 run on RTX 30, 40 and 50 (code for compute capability 8.6 runs on 30 and 40, 12.0 on 50). Empty
-// for a GPU that may run it (workstation cards, names this does not know), so an unknown name is still tried.
-inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::Nvfp4)
+// The combo's first entry: the one that means "the set's default" (the empty value)
+inline std::string WeightsDefaultLabel(const Manifest& m)
 {
+    const WeightsPick pick = ResolveWeights(m, std::string());
+    if (pick.name.empty())
+        return "The set's own";
+    return pick.original ? "Original (the set's own)" : pick.name + " (this set's default)";
+}
+
+// What the combo shows for the saved value
+inline std::string WeightsShown(const Manifest& m, const std::string& chosen)
+{
+    if (chosen.empty())
+        return WeightsDefaultLabel(m);
+    const std::string listed = WeightsListed(m, chosen);
+    return listed.empty() ? chosen + " (not offered by this set)" : listed;
+}
+
+// 2xPass / 3xPass (and their variants, "2xPass Alt") hold two / three passes in one: 2 or 3, else 0
+inline unsigned MultiPassOf(std::string_view name)
+{
+    if (name.size() >= 6 && EqualsNoCase(name.substr(1, 5), "xPass") && (name[0] == '2' || name[0] == '3'))
+        return (unsigned) (name[0] - '0');
+    return 0;
+}
+
+// The lines under the weights combo: the saved name is not in this set (and which weights run instead), and several
+// passes on top of weights that already hold several
+inline std::vector<std::string> WeightsLines(const Manifest& m, const std::string& chosen, unsigned passCount)
+{
+    std::vector<std::string> lines;
+    const WeightsPick pick = ResolveWeights(m, chosen);
+    if (pick.name.empty())
+        return lines;
+    if (!chosen.empty() && !pick.chosenListed)
+        lines.push_back("The saved weights \"" + chosen + "\" are not in this set: " + pick.name + " runs instead.");
+    if (MultiPassOf(pick.name) != 0 && passCount > 1)
+        lines.push_back(pick.name + " already runs several passes in one: set Passes to 1.");
+    return lines;
+}
+
+// Why the engine cannot run on this GPU, by its name and vendor ("RTX 20", "RTX 30", "RTX 40", "GTX", "a non-NVIDIA
+// GPU"), or empty when it may. NVFP4 needs an RTX 50; INT8 and FP8 run on RTX 30, 40 and 50 (code for compute
+// capability 8.6 runs on 30 and 40, 12.0 on 50). A vendor id of 0 means unknown. A name this does not know is tried
+// (workstation cards such as "RTX A4000" are Ampere). Turing cards named "Quadro RTX nnnn" and "TITAN RTX" are RTX 20,
+// the mobile "RTX 2050" is Ampere (RTX 30), and "RTX 2000 Ada" style names are Ada (RTX 40).
+inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::Nvfp4, unsigned vendorId = 0)
+{
+    if (vendorId != 0 && vendorId != 0x10DE)
+        return "a non-NVIDIA GPU";
     std::string n;
     for (char c : adapterName)
         n += (char) std::toupper((unsigned char) c);
     if (n.find("GTX") != std::string::npos)
         return "GTX";
+    if (n.find("QUADRO RTX") != std::string::npos || n.find("TITAN RTX") != std::string::npos)
+        return "RTX 20";
     size_t at = n.find("RTX ");
     if (at == std::string::npos)
         return {};
     at += 4;
-    // "RTX 2000 Ada", "RTX 4000 Ada" ...: the number is the model, the generation is Ada (RTX 40)
     if (n.find(" ADA") != std::string::npos)
         return kind == Kind::Nvfp4 ? "RTX 40" : std::string();
     if (at + 4 <= n.size() && std::isdigit((unsigned char) n[at]) && std::isdigit((unsigned char) n[at + 1]) &&
         std::isdigit((unsigned char) n[at + 2]) && std::isdigit((unsigned char) n[at + 3]))
     {
-        const int family = (n[at] - '0') * 10 + (n[at + 1] - '0');
+        int family = (n[at] - '0') * 10 + (n[at + 1] - '0');
+        if (family == 20 && n[at + 2] == '5' && n[at + 3] == '0')
+            family = 30; // RTX 2050 (mobile) is an Ampere part
         if (family == 20 || (kind == Kind::Nvfp4 && (family == 30 || family == 40)))
             return "RTX " + std::to_string(family);
     }
     return {};
+}
+
+// The plugin of a set was loaded: does it know its kind? `setKind` is its nr_engine_set_kind (null = the plugin has
+// none: an NVFP4 plugin from before the kinds), `error` its last error text. Returns the reason in plain words, empty
+// when the plugin can run this kind. Never reads the system's last error.
+inline std::string CheckPluginKind(Kind kind, int (*setKind)(int), const char* (*error)(), const std::string& dllName)
+{
+    if (setKind == nullptr)
+        return kind == Kind::Nvfp4
+                   ? std::string()
+                   : dllName + " is too old for " + KindLabel(kind) + ". Copy the nr_kernels folder again";
+    if (setKind((int) kind) != 0)
+        return {};
+    const char* text = error ? error() : nullptr;
+    return dllName +
+           (text != nullptr && *text != 0 ? std::string(": ") + text : std::string(" cannot run ") + KindLabel(kind));
 }
 
 // What the engine plugin or the host says when a feature could not be made, in plain words (after "Base is running: ")
@@ -416,27 +532,46 @@ enum class SaveState
 };
 inline bool SaveUsable(SaveState s) { return s == SaveState::Pending || s == SaveState::Done; }
 
+// CRC32 over a block, continuing from `crc` (start with 0xFFFFFFFF, finish with ^ 0xFFFFFFFF). Slicing by eight: the
+// packs are hundreds of MB and are checked once per set and session.
 inline uint32_t Crc32Update(uint32_t crc, const uint8_t* data, size_t size)
 {
     static const auto table = []
     {
-        std::array<uint32_t, 256> t {};
+        std::array<std::array<uint32_t, 256>, 8> t {};
         for (uint32_t i = 0; i < 256; ++i)
         {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k)
                 c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            t[i] = c;
+            t[0][i] = c;
         }
+        for (uint32_t i = 0; i < 256; ++i)
+            for (int s = 1; s < 8; ++s)
+                t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xFFu];
         return t;
     }();
-    for (size_t i = 0; i < size; ++i)
-        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    while (size >= 8)
+    {
+        const uint32_t a =
+            (uint32_t) data[0] | (uint32_t) data[1] << 8 | (uint32_t) data[2] << 16 | (uint32_t) data[3] << 24;
+        const uint32_t b =
+            (uint32_t) data[4] | (uint32_t) data[5] << 8 | (uint32_t) data[6] << 16 | (uint32_t) data[7] << 24;
+        const uint32_t x = a ^ crc;
+        crc = table[7][x & 0xFFu] ^ table[6][(x >> 8) & 0xFFu] ^ table[5][(x >> 16) & 0xFFu] ^ table[4][x >> 24] ^
+              table[3][b & 0xFFu] ^ table[2][(b >> 8) & 0xFFu] ^ table[1][(b >> 16) & 0xFFu] ^ table[0][b >> 24];
+        data += 8;
+        size -= 8;
+    }
+    while (size--)
+        crc = table[0][(crc ^ *data++) & 0xFFu] ^ (crc >> 8);
     return crc;
 }
 
-// Reads a file once and checks its size and CRC32 against the manifest. Returns false (and why) when it does not match.
-inline bool CheckFile(const std::filesystem::path& file, const File& entry, std::atomic<bool>& cancel)
+// Reads a file once and checks its size and CRC32 against the manifest. Returns false when it does not match. `done`,
+// when given, grows by the bytes read (the menu shows MB checked of MB in all).
+inline bool CheckFile(const std::filesystem::path& file, const File& entry, std::atomic<bool>& cancel,
+                      std::atomic<unsigned long long>* done = nullptr)
 {
     std::error_code ec;
     if (std::filesystem::file_size(file, ec) != entry.size || ec)
@@ -453,9 +588,60 @@ inline bool CheckFile(const std::filesystem::path& file, const File& entry, std:
         if (got == 0)
             break;
         crc = Crc32Update(crc, buffer.data(), got);
+        if (done)
+            done->fetch_add(got);
     }
     return !cancel && (crc ^ 0xFFFFFFFFu) == entry.crc;
 }
+
+// A set that was checked this session is not read again at every switch: what identifies it is the folder, the
+// manifest's text and every listed file's size and write time. Any difference, or a file that cannot be looked at,
+// gives no stamp (empty) and the whole set is read.
+inline std::string FolderStamp(const std::filesystem::path& dir, const Manifest& m, const std::string& manifestText)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = Crc32Update(crc, reinterpret_cast<const uint8_t*>(manifestText.data()), manifestText.size()) ^ 0xFFFFFFFFu;
+    std::string stamp = dir.generic_string() + "|" + std::to_string(crc);
+    for (const File& f : m.files)
+    {
+        std::error_code ec;
+        const auto path = dir / std::filesystem::path(f.path).make_preferred();
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec || size != f.size)
+            return {};
+        const auto time = std::filesystem::last_write_time(path, ec);
+        if (ec)
+            return {};
+        stamp += "|" + std::to_string((long long) time.time_since_epoch().count());
+    }
+    return stamp;
+}
+
+class VerifiedSets
+{
+  public:
+    bool Has(const std::string& stamp)
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        return !stamp.empty() && _stamps.count(stamp) != 0;
+    }
+    void Add(const std::string& stamp)
+    {
+        if (stamp.empty())
+            return;
+        std::lock_guard<std::mutex> lock(_m);
+        _stamps.insert(stamp);
+    }
+    void Clear()
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        _stamps.clear();
+    }
+
+  private:
+    std::mutex _m;
+    std::set<std::string> _stamps;
+};
 
 // What the page shows for an engine set. The generic lines (not DirectX 12, Neural Rendering off, set changed while on)
 // are KernelSetRules::StatusFor's.
@@ -465,13 +651,15 @@ struct EngineInput
     std::string dllName = "nr_engine_nvfp4.dll"; // the set's plugin, for "is missing or would not load"
     std::string name;                            // the latched set, "NVFP4 (RTX 50)"
     bool manifestOk = true;
+    bool manifestNewer = false; // the manifest asks for something only a newer OptiScaler runs
     std::string gpuName;    // the adapter, for "Active: ... on RTX 5070 Ti"
     std::string gpuRefusal; // GpuRefusal(adapter)
     bool checking = false;  // the files are being read
-    int checkedFiles = 0;
-    int totalFiles = 0;
+    unsigned long long checkedBytes = 0;
+    unsigned long long totalBytes = 0;
     std::string damagedFile;  // the first file that does not match the manifest
     bool dllFailed = false;   // the plugin is missing or would not load
+    std::string dllReason;    // why, when the plugin said (too old for the kind, ...); empty = the generic words
     std::string createReason; // the plugin's reason when the last create failed
     bool failedEarlier = false;
     bool featureBuilt = false;
@@ -498,16 +686,23 @@ struct EngineStatus
 inline EngineStatus StatusFor(const EngineInput& in)
 {
     if (!in.manifestOk)
+    {
+        if (in.manifestNewer)
+            return { "Base is running: this set needs a newer OptiScaler", 2, false };
         return { "Base is running: the set's files are damaged. Copy the nr_kernels folder again", 2, true };
+    }
     if (!in.gpuRefusal.empty())
         return { std::string("Base is running: ") + KindLabel(in.kind) + " needs " + KindGpuNeed(in.kind) +
                      " (this is " + in.gpuRefusal + ")",
                  2, false };
     if (in.checking)
-        return { "Checking files: " + std::to_string(in.checkedFiles) + " of " + std::to_string(in.totalFiles), 0,
-                 false };
+        return { "Checking files: " + std::to_string(in.checkedBytes >> 20) + " of " +
+                     std::to_string((in.totalBytes + (1u << 20) - 1) >> 20) + " MB",
+                 0, false };
     if (!in.damagedFile.empty())
         return { "Base is running: " + in.damagedFile + " is damaged. Copy the nr_kernels folder again", 2, true };
+    if (in.dllFailed && !in.dllReason.empty())
+        return { "Base is running: " + in.dllReason, 2, true };
     if (in.dllFailed)
         return { "Base is running: " + in.dllName + " is missing or would not load. Copy the nr_kernels folder again",
                  2, true };

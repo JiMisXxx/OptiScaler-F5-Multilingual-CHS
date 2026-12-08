@@ -170,6 +170,29 @@ int main()
         CHECK(a == 1);
     }
 
+    // Two engine sets in turn (names with parentheses and a plus): the one that died is held back, the other still runs,
+    // and switching between them in a good session takes only the line of the one that was on trial away
+    {
+        fs::remove_all(dir, ec);
+        const std::string nvfp4 = "NVFP4 (RTX 50)", int8 = "INT8 (RTX 30+)", fp8 = "FP8 (RTX 30+)";
+        for (int i = 0; i < kHoldAfter; i++)
+            { Marker m(file); m.Arm(nvfp4, "e=1", nvfp4); }
+        {
+            Marker m(file);
+            CHECK(m.Held(nvfp4, "e=1") && !m.Held(int8, "e=1") && !m.Held(fp8, "e=1"));
+            m.Arm(int8, "e=1", int8); // the player tries INT8 instead
+            CHECK(m.Armed() && m.HasName(nvfp4) && m.HasName(int8));
+            m.NoteFrame(int8, false, 10); // Neural Rendering off while alive: INT8's line goes, NVFP4's stays
+            CHECK(!m.Armed() && m.HasName(nvfp4) && !m.HasName(int8) && m.Held(nvfp4, "e=1"));
+            m.Arm(fp8, "e=1", fp8);
+            m.NoteFrame(fp8, true, 1);
+            CHECK(m.Armed() && m.HasName(fp8));
+            m.NoteFrame(int8, true, 2); // the latched set moved to INT8: FP8 is not on trial any more
+            CHECK(!m.Armed() && !m.HasName(fp8) && m.Held(nvfp4, "e=1"));
+        }
+        fs::remove_all(dir, ec);
+    }
+
     fs::remove_all(dir, ec);
     if (failures)
         printf("%d FAILED\n", failures);
