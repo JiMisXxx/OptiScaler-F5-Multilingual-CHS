@@ -64,9 +64,13 @@ std::wstring g_dirB; // Model B (WEIGHTS_CC_SMALL_FP8*), empty = stock
 std::string g_log;   // taken by the host (dlssnr_weights_take_log)
 std::unordered_set<HMODULE> g_patched;
 std::map<std::pair<HMODULE, std::string>, unsigned> g_stockCrc;
-// Served copies stay alive for the process: the model may keep the pointer it locked (the stock one is in the
-// image and never goes away), so a buffer is never freed under it. Keyed by file path, so a set is read once.
+// Served copies, keyed by file path, so a set is read once. The model may keep the pointer it locked (the stock one is
+// in the image and never goes away), so they stay alive for the process, except where ksetpick::MayFree knows better
+// (freeOldCopies).
 std::map<std::wstring, std::vector<unsigned char>> g_files;
+std::map<const unsigned char*, std::chrono::steady_clock::time_point> g_lockedAt; // when the model last took each one
+const unsigned char* g_current[2] = {}; // the copy served last for Model A and B, null = the DLL's own weights
+bool g_otherApi = false;                // a D3D11 or Vulkan model was built in this process
 std::unordered_map<HGLOBAL, const unsigned char*> g_served; // the model's LoadResource handle -> our copy
 unsigned g_reads = 0;
 // What the last read of each model's set got (A, B), for dlssnr_weights_outcome
@@ -395,7 +399,17 @@ HRSRC WINAPI hkFindResourceA(HMODULE module, LPCSTR name, LPCSTR type)
 {
     try
     {
-        return hookFindResource(module, name, type);
+        const HRSRC resource = hookFindResource(module, name, type);
+        if (resource != nullptr && type == MAKEINTRESOURCEA(10) && !IS_INTRESOURCE(name) &&
+            strncmp(name, "WEIGHTS_", 8) == 0)
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            const auto served = g_served.find(LoadResource(module, resource));
+            g_current[modelIndex(name)] = served == g_served.end() ? nullptr : served->second;
+            if (served != g_served.end())
+                g_lockedAt[served->second] = std::chrono::steady_clock::now(); // it is about to
+        }
+        return resource;
     }
     catch (const std::bad_alloc&)
     {
@@ -611,9 +625,43 @@ LPVOID WINAPI hkLockResource(HGLOBAL handle)
         std::lock_guard<std::mutex> lock(g_mutex);
         auto found = g_served.find(handle);
         if (found != g_served.end())
+        {
+            try
+            {
+                g_lockedAt[found->second] = std::chrono::steady_clock::now();
+            }
+            catch (const std::bad_alloc&)
+            {
+                g_otherApi = true; // the time is not known: nothing is freed any more
+            }
             return (LPVOID) found->second;
+        }
     }
     return LockResource(handle);
+}
+
+// After a D3D12 create returned: the copies of weights sets tried earlier go (up to 290 MB each). Under g_mutex.
+void freeOldCopies(bool testedDll)
+{
+    g_made[0] = g_made[1] = {};
+    const auto now = std::chrono::steady_clock::now();
+    for (auto file = g_files.begin(); file != g_files.end();)
+    {
+        const unsigned char* data = file->second.data();
+        const auto at = g_lockedAt.find(data);
+        // One never taken (made for a create that then failed) has no model that could read it
+        const double since = at == g_lockedAt.end() ? 1e9 : std::chrono::duration<double>(now - at->second).count();
+        if (!ksetpick::MayFree(testedDll, g_otherApi, data == g_current[0] || data == g_current[1], since))
+        {
+            ++file;
+            continue;
+        }
+        for (auto served = g_served.begin(); served != g_served.end();)
+            served = served->second == data ? g_served.erase(served) : std::next(served);
+        if (at != g_lockedAt.end())
+            g_lockedAt.erase(at);
+        file = g_files.erase(file);
+    }
 }
 
 DWORD WINAPI hkSizeofResource(HMODULE module, HRSRC resource)
@@ -744,6 +792,13 @@ constexpr DWORD kSizeTable = 0x470540; // 7 qwords
 constexpr DWORD kBaseSizeOfImage = 276271104;
 constexpr DWORD kBaseTimeStamp = 1790318716;
 constexpr DWORD kBaseCheckSum = 0;
+
+bool isKnownBase(const unsigned char* module)
+{
+    const auto* nt = (const IMAGE_NT_HEADERS*) (module + ((const IMAGE_DOS_HEADER*) module)->e_lfanew);
+    return nt->OptionalHeader.SizeOfImage == kBaseSizeOfImage && nt->FileHeader.TimeDateStamp == kBaseTimeStamp &&
+           nt->OptionalHeader.CheckSum == kBaseCheckSum;
+}
 
 // What one create changed and what it must be put back to
 struct Patch
@@ -1738,6 +1793,7 @@ const Set* resolveEdits(const unsigned char* module, const std::wstring& dir, co
 void refuseApi(const char* api)
 {
     std::lock_guard<std::mutex> lock(nrweights::g_mutex);
+    nrweights::g_otherApi = true;
     if (g_dir.empty())
         return;
     g_state = -1;
@@ -2026,10 +2082,7 @@ class Window
             why = "the weights hook could not be put on the model DLL (SizeofResource)";
             return false;
         }
-        const auto* dos = (const IMAGE_DOS_HEADER*) module;
-        const auto* nt = (const IMAGE_NT_HEADERS*) (module + dos->e_lfanew);
-        if (nt->OptionalHeader.SizeOfImage != kBaseSizeOfImage || nt->FileHeader.TimeDateStamp != kBaseTimeStamp ||
-            nt->OptionalHeader.CheckSum != kBaseCheckSum)
+        if (!isKnownBase(module))
         {
             why = "the loaded model DLL is not the known base";
             return false;
@@ -2989,6 +3042,10 @@ __declspec(dllexport) void *dlssnr_call_create(const wchar_t *snippetPath, const
             return nullptr;
         }
         dlssnr_call_last_create = snippet->create(cmd, 18, capabilityParams, &handle);
+    }
+    {
+        std::lock_guard<std::mutex> weightsLock(nrweights::g_mutex);
+        nrweights::freeOldCopies(nrkset::isKnownBase((const unsigned char*) snippet->module));
     }
     if (dlssnr_call_last_create == 1 && handle) g_featureOwners[handle] = snippet;
     else recordModelError(snippet, "model feature creation failed");

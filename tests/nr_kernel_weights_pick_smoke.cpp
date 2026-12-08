@@ -25,6 +25,10 @@ int main()
     CHECK(FileName("WEIGHTS_CC_SMALL_FP8", 0xF698F2EAu) == "WEIGHTS_CC_SMALL_FP8.F698F2EA.bin");
     CHECK(FileName("WEIGHTS_HT", 0x076B9C58u) == "WEIGHTS_HT.076B9C58.bin");
     CHECK(FileName("WEIGHTS_HT", 0x0000ABCDu) == "WEIGHTS_HT.0000ABCD.bin"); // zero padded
+    // A served copy is freed only on the tested DLL and API, when another one took its place a while ago
+    CHECK(MayFree(true, false, false, 11.0));
+    CHECK(!MayFree(false, false, false, 11.0) && !MayFree(true, true, false, 11.0));
+    CHECK(!MayFree(true, false, true, 1000.0) && !MayFree(true, false, false, 9.0));
     // Each layout has its own file: the kernel set's CRC never picks the base DLL's file
     CHECK(FileName("WEIGHTS_HT", 0x076B9C58u) != FileName("WEIGHTS_HT", 0xB3D28FC9u));
 
