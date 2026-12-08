@@ -4,7 +4,7 @@
 // caller's command list through the driver's CUDA-on-D3D12 entry points, from 4-bit, INT8 or FP8 kernels and weights
 // the player supplies. One build runs all three kinds. Which kind this copy of the DLL runs is told once, before
 // anything else, by nr_engine_set_kind (no call = NVFP4, what the first packs did); it cannot change after the 4-bit
-// layers were turned on, so every set folder has its own copy of the DLL (the same file under three names).
+// layers were turned on, so every set folder has its own copy of the DLL (the same name in three folders).
 // nr_engine_host_version says which release of the host this is, so a file list made for another one is refused.
 // This file gives it the shape of OptiScaler's Neural Rendering forwarder (dlssnr_call_create / _evaluate_v2
 // / _release / _error), so the pipeline can call it the way it calls the forwarder, plus a few exports the engine needs

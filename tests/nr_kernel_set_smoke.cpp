@@ -80,6 +80,17 @@ int main()
     CHECK(PageVisible(true, 1, ""));
     CHECK(PageVisible(true, 0, "V7"));
     CHECK(PageVisible(false, 0, "V7"));
+    // Engine sets need none of the forwarder's exports: a page that has one shows without asking the forwarder, and
+    // the forwarder is asked only when an ordinary set could use the answer
+    {
+        int probes = 0;
+        const auto probe = [&](bool answer) { return [&probes, answer] { ++probes; return answer; }; };
+        CHECK(PageVisibleFor(3, 0, "", probe(false)) && probes == 0); // engine sets only, older forwarder: shows, no probe
+        CHECK(!PageVisibleFor(0, 0, "", probe(true)) && probes == 0); // nothing listed: no page, no probe
+        CHECK(!PageVisibleFor(0, 2, "", probe(false)) && probes == 1); // ordinary sets: the probe decides
+        CHECK(PageVisibleFor(0, 2, "", probe(true)) && probes == 2);
+        CHECK(PageVisibleFor(0, 0, "V7", probe(false)) && probes == 2); // a set chosen keeps the page
+    }
     // The weights card is on exactly one page, whatever hides or shows the Kernels page or greys the sets in it
     for (const bool visible : { false, true })
         for (const size_t usable : { size_t(0), size_t(2) })
@@ -168,6 +179,11 @@ int main()
     CHECK(StatusFor(in).text == "Base: the DLL's own kernels");
     in.configured = "V7b"; // Neural Rendering off, a set chosen
     CHECK(StatusFor(in).text == "Chosen: V7b. Turn on Neural Rendering to use it.");
+    // A saved set that cannot run (card or folder) is not offered as one to turn on
+    in.greyReason = "NVFP4 needs an RTX 50 GPU (this is RTX 40)";
+    CHECK(StatusFor(in).text == "Chosen: V7b. NVFP4 needs an RTX 50 GPU (this is RTX 40). Base runs instead." &&
+          StatusFor(in).text.find("Turn on") == std::string::npos);
+    in.greyReason.clear();
     in = Active();
     CHECK(StatusFor(in).text == "Active: V7b on RTX 3070" && StatusFor(in).severity == Severity::Good);
     CHECK(StatusFor(in).note.empty());

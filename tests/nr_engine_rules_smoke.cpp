@@ -307,7 +307,14 @@ int main()
     {
         const Manifest unk = ParseManifest("format=1\nname=x\nengine=int4\nengine_dll=a.dll\nweights.A=0\nfile.1=a.dll|1|0\n");
         CHECK(!unk.valid && unk.needsNewer);
-        CHECK(ParseManifest("format=2\nengine=nvfp4\n").needsNewer);
+        CHECK(ParseManifest("format=3\nengine=nvfp4\n").needsNewer);
+        // format 2 (files_from sets) and format 1 both load; an OptiScaler from before format 2 says "needs a newer one"
+        CHECK(!ParseManifest("format=2\nengine=nvfp4\n").needsNewer);
+        {
+            const char* two = "format=2\nname=S (RTX 50)\nengine=int8\nengine_dll=nr_engine.dll\nfiles_from=nvfp4\n"
+                              "host_version=v0.10.3.2\nweights.Original=1\nfile.1=int8/a.bin|1|0\n";
+            CHECK(ParseManifest(two).valid);
+        }
         CHECK(!ParseManifest("format=1\nname=x\nengine=nvfp4\nengine_dll=..\\a.dll\nweights.A=0\nfile.1=a.dll|1|0\n").needsNewer);
         CHECK(!ParseManifest("not a manifest").needsNewer);
         EngineInput e;
@@ -534,9 +541,11 @@ int main()
 
         // The words
         CHECK(FilesFromLine(f, FilesState::MissingFolder) ==
-              "Needs the nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 (put it in the OptiScaler folder)");
+              "Needs wilsjo2's OptiScaler NR v0.10.3.2: copy only its OptiScaler\\nvfp4 folder into your OptiScaler "
+              "folder");
         CHECK(FilesFromLine(f, FilesState::OtherVersion) ==
-              "The nvfp4 folder is another version (this set needs wilsjo2's OptiScaler NR v0.10.3.2)");
+              "The nvfp4 folder is another version: this set needs wilsjo2's OptiScaler NR v0.10.3.2 (copy only its "
+              "OptiScaler\\nvfp4 folder)");
         CHECK(FilesFromLine(f, FilesState::Ok).empty() && FilesFromLine(old, FilesState::MissingFolder).empty());
         EngineInput e;
         e.kind = Kind::Int8;
@@ -547,7 +556,8 @@ int main()
         e.filesRefusal.clear();
         e.damagedFile = "int8_set1.bin";
         CHECK(StatusFor(e).text == "Base is running: int8_set1.bin is not the one this set expects (another version, or "
-                                   "damaged). Put the nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 there again");
+                                   "damaged). Put the nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 there again (copy only that "
+                                   "folder)");
         e.filesFrom.clear();
         CHECK(StatusFor(e).text == "Base is running: int8_set1.bin is damaged. Copy the nr_kernels folder again");
 
@@ -596,6 +606,34 @@ int main()
                                                        "\" are not in this set: Original runs instead.");
         }
         CHECK(WeightsNumber(i8, "2xpass") == 2 && WeightsNumber(i8, "") == 1);
+    }
+
+    // The card's own words, used as the grey reason of a set and in the status line
+    CHECK(GpuLine(Kind::Nvfp4, "RTX 40") == "NVFP4 needs an RTX 50 GPU (this is RTX 40)");
+    CHECK(GpuLine(Kind::Int8, "RTX 20") == "INT8 needs an RTX 30 or newer GPU (this is RTX 20)");
+
+    // A folder name outside the system code page must not throw in the stamp or the log text (render thread)
+    {
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / L"nr_engine_stamp_\u65e5\u672c\u8a9e_\u0416";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        { std::ofstream out(dir / L"a.bin", std::ios::binary); out << "12345"; }
+        std::vector<File> files { { "a.bin", 5, 0 } };
+        bool threw = false;
+        std::string stamp, text;
+        try
+        {
+            stamp = FolderStamp(dir, files, "manifest");
+            text = PathText(dir);
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+        CHECK(!threw && !stamp.empty() && text.find("nr_engine_stamp_") != std::string::npos);
+        CHECK(stamp == FolderStamp(dir, files, "manifest"));
+        std::filesystem::remove_all(dir, ec);
     }
 
     // ReasonText: only missing entry points mean an old driver; a failed NVAPI call is its own text

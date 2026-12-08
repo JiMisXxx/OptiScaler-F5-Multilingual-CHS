@@ -2589,8 +2589,8 @@ void SelectWeights(const Config& cfg, bool primary = false)
     const bool engineSet = DlssNr::Engine::EngineSetLatched();
     DlssNr::Weights::Select(g_nr.weightsSelect, engineSet ? std::string() : cfg.DlssNrWeightsSetA.value_or_default(),
                             cfg.DlssNrWeightsSetB.value_or_default(), "");
-    DlssNr::Engine::Route().SetWeights(DlssNr::EngineRules::WeightsNumber(DlssNr::Engine::CurrentManifest(),
-                                                                          cfg.DlssNrWeightsSetA.value_or_default()));
+    // The number the files were checked for, not a second read of the setting (it can move between the check and here)
+    DlssNr::Engine::Route().SetWeights(DlssNr::Engine::CheckedWeightsNumber());
     // The kernel set rides on the same call: every feature we create (passes, Finished Picture, the native path) comes
     // through here before its create, so they all use the one latched set, the first create after game start included.
     // The forwarder is never handed an engine set: it runs Base.
@@ -3141,8 +3141,11 @@ void LatchKernelSet(const Config& cfg)
     // Every look, not only where the forwarder is loaded: a game that starts with Neural Rendering off still gives the
     // engine the driver's own entry point before its files are checked
     DlssNr::Engine::SetDriverQuery((void*) NvApiHooks::o_NvAPI_QueryInterface);
+    // A flip of the Neural Rendering switch looks again at an engine set that was refused or damaged (a folder may have
+    // been put there since)
     DlssNr::Engine::OnLatch(DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()),
-                            DlssNr::KernelSet::Root(), cfg.DlssNrWeightsSetA.value_or_default());
+                            DlssNr::KernelSet::Root(), cfg.DlssNrWeightsSetA.value_or_default(),
+                            latch.switched && DlssNr::Engine::NeedsRetry());
 }
 
 // Several views found. The single view's model is kept: the game may switch back (an outside camera).
@@ -4336,6 +4339,16 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (g_nr.failed || cmdList == nullptr || colour == nullptr || motion == nullptr || output == nullptr)
     {
         ReportSkipOnce(g_nr.failed ? "it already failed this session" : "a resource was missing");
+        return;
+    }
+    // The engine set's files are being checked on a worker thread. The pass is skipped, nothing is built: Base would be
+    // made by the stock DLL, which refuses cards under RTX 50, and that failure would stay after the check. Nothing has
+    // been touched yet (no barrier, no copy), so the game's picture and resource states are as it left them on every
+    // route; the history starts over when the pass comes back.
+    if (DlssNr::Engine::Checking())
+    {
+        g_nr.reset = true;
+        ReportSkipOnce("the engine set's files are being checked");
         return;
     }
 

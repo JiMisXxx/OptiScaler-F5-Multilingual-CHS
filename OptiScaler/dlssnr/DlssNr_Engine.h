@@ -9,7 +9,9 @@
 // the render path.
 #include "DlssNr_EngineRouter.h"
 
-#include <Config.h>
+#ifndef NR_ENGINE_HOST_TEST
+#include <Config.h> // the log macros and the Windows types; tests/nr_engine_state_smoke.cpp brings its own
+#endif
 
 #include <array>
 #include <atomic>
@@ -188,9 +190,10 @@ inline void Verify(State* s, Job job)
         }
         dllFailed = !plugin.Usable() || plugin.releaseDevice == nullptr;
         if (dllFailed && dll == nullptr)
-            LOG_ERROR("{} engine: {} would not load (error {})", label, job.dllPath.string(), GetLastError());
+            LOG_ERROR("{} engine: {} would not load (error {})", label, EngineRules::PathText(job.dllPath),
+                      GetLastError());
         else if (dllFailed)
-            LOG_ERROR("{} engine: {} cannot be used: {}", label, job.dllPath.string(),
+            LOG_ERROR("{} engine: {} cannot be used: {}", label, EngineRules::PathText(job.dllPath),
                       dllReason.empty() ? std::string("its exports are incomplete") : dllReason);
     }
 
@@ -303,6 +306,9 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
         }
         s.kind = s.manifest.kind;
         LatchedKind() = (int) s.kind;
+        // Set before any return below: "nothing moved" compares it, and a refused GPU or folder must not make every
+        // call read set.txt and warn again
+        s.weightsNumber = EngineRules::WeightsNumber(s.manifest, weightsName);
         s.gpuRefusal = EngineRules::GpuRefusal(s.gpuName, s.kind, s.vendorId);
         if (!s.gpuRefusal.empty())
         {
@@ -312,7 +318,6 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
             return;
         }
         // Only the files of the chosen weights name are looked at (a set holds several 300 MB weights files)
-        s.weightsNumber = EngineRules::WeightsNumber(s.manifest, weightsName);
         const std::filesystem::path osFolder = root.parent_path();
         const EngineRules::FilesProbe probe = EngineRules::ProbeFilesFrom(osFolder, s.manifest, s.weightsNumber);
         if (probe.state != EngineRules::FilesState::Ok)
@@ -341,6 +346,29 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
     }
     if (inlineNow)
         Verify(&s, std::move(job));
+}
+
+// True when the set failed for a reason the player can fix outside the game (a folder put there, a file copied again):
+// a flip of the Neural Rendering switch then looks again
+inline bool NeedsRetry()
+{
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return !s.name.empty() && (!s.filesRefusal.empty() || !s.damaged.empty() || s.dllFailed);
+}
+
+// The files of the latched engine set are being checked (a worker thread reads them, then loads the plugin). The render
+// path skips its Neural Rendering pass meanwhile instead of building Base: the stock DLL refuses cards under RTX 50,
+// and that failure would stay after the check ends. Always ends: the worker clears it when it finishes, fails or is
+// cancelled (Shutdown, a new OnLatch), and a refusal before the worker starts never sets it.
+inline bool Checking() { return S().checking.load(); }
+
+// The weights number the files were checked for (what the plugin is told to create with); 0 when no set is latched
+inline int CheckedWeightsNumber()
+{
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.weightsNumber < 0 ? 0 : s.weightsNumber;
 }
 
 // The player asked to try again after a refusal: forget the failure and check again
@@ -442,7 +470,8 @@ inline EngineRules::Manifest ReadManifestUncached(const std::filesystem::path& r
 
 // What the Kernels page knows about a set folder without choosing it: names and sizes only, no file is read and no
 // plugin is loaded. `greyed` = the list shows the set but it cannot be chosen (its folder is missing or another
-// version). A GPU the set does not run on is not greyed: choosing it says so in the status line.
+// version), or this GPU can never run its kind. The card comes first: a set the card cannot run is no use with any
+// folder, so its grey reason is the card's, and the folder is not asked about.
 struct SetInfo
 {
     bool engine = false;
@@ -450,9 +479,11 @@ struct SetInfo
     EngineRules::FilesState files = EngineRules::FilesState::Ok;
     std::string filesLine; // why it is greyed, in the words of the page
     bool greyed = false;
+    bool gpuReason = false; // filesLine is the card's reason, not the folder's
 };
 
-inline SetInfo Inspect(const std::filesystem::path& root, const std::string& name, const std::string& weightsName)
+inline SetInfo Inspect(const std::filesystem::path& root, const std::string& name, const std::string& weightsName,
+                       const std::string& gpuName = std::string(), unsigned vendorId = 0)
 {
     SetInfo info;
     if (name.empty() || EngineRules::SafeRelativePath(name).empty())
@@ -467,6 +498,13 @@ inline SetInfo Inspect(const std::filesystem::path& root, const std::string& nam
     info.manifest = EngineRules::ParseManifest(text);
     if (!info.manifest.valid)
         return info; // the status line says the set is damaged (or needs a newer OptiScaler) when it is chosen
+    if (const std::string refusal = EngineRules::GpuRefusal(gpuName, info.manifest.kind, vendorId); !refusal.empty())
+    {
+        info.filesLine = EngineRules::GpuLine(info.manifest.kind, refusal);
+        info.greyed = true;
+        info.gpuReason = true;
+        return info;
+    }
     const auto probe = EngineRules::ProbeFilesFrom(root.parent_path(), info.manifest,
                                                    EngineRules::WeightsNumber(info.manifest, weightsName));
     info.files = probe.state;

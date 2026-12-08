@@ -9,7 +9,7 @@ What it is
     NVFP4  "nvfp4" folder (host4, swin4, split4, vit4, prepost4, modelA, ffn_v2.cubin, net4_set10/11.txt). RTX 50 only.
            Has the ViT bottleneck reuse (nr_engine_set_reuse); it works through the host's 4-bit pass hook.
     INT8   "nvfp4\int8" folder (modelA_i8.plan, int8_set<N>.bin/.txt). RTX 30 and newer. No reuse: every frame runs whole.
-    FP8    "nvfp4p8" folder (modelA_fp8.plan, fp8_set<N>.bin/.txt). RTX 30 and newer (RTX 40 runs the sm89 code, with the
+    FP8    "nvfp4\fp8" folder (modelA_fp8.plan, fp8_set<N>.bin/.txt). RTX 30 and newer (RTX 40 runs the sm89 code, with the
            host's per-file fallback to sm86). No reuse.
   The folder is wilsjo2's OptiScaler NR v0.10.3.2 "nvfp4" folder as he ships it, put in the OptiScaler folder. Our release
   carries only the set folders (set.txt + this DLL); set.txt says files_from=nvfp4 and lists every file with size and CRC32.
@@ -35,10 +35,7 @@ Exports (C, __cdecl)
   No exception leaves an export; a failure returns 0 / null and dlssnr_call_error() says why.
 
 Build (part of OptiScaler.sln, Release x64; on its own:)
-  MSBuild OptiScaler\dlssnr\engine_nvfp4
-r_engine.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=<repo root>  -> x64\Release
-r_engine
-r_engine.dll
+  MSBuild OptiScaler\dlssnr\engine_nvfp4\nr_engine.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=<repo root>  -> x64\Release\nr_engine\nr_engine.dll
 
 GPU test (needs a GPU the kind supports and the pack folder; checks D3D12 debug layer errors and video memory)
   --kind nvfp4|int8|fp8 picks the engine; --mode run times GPU evaluations and prints the output CRC32 (--in a DX10 RGBA8
