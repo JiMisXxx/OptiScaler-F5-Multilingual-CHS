@@ -376,6 +376,10 @@ static bool EvaluateReturnsInTime(HMODULE interposer, int* result)
     return true;
 }
 
+// FreeLibrary calls it takes to unload sl.interposer.dll after one LoadLibraryW through our hook: the load's own and
+// one more that OptiScaler holds (the code before this fix needed the same two). A pin let go late or never would add one.
+static const int kNeededFrees = 2;
+
 // 0 pass, 1 fail. Prints only what failed.
 static int InterposerRound(const std::filesystem::path& dllPath, const std::filesystem::path& pluginDir,
                            const std::wstring& mode, const std::filesystem::path& helperPath)
@@ -438,6 +442,21 @@ static int InterposerRound(const std::filesystem::path& dllPath, const std::file
         interposer = LoadLibraryW(interposerPath.c_str());
     }
 
+    // The load that returns has hooked: the thread that arrived second waited for the first one's detours instead of
+    // skipping, so slInit already starts with our jump (Detours writes a 5-byte E9 jump). Checked before the other
+    // thread is joined, which is when a skipping thread would have let the game call an unhooked slInit.
+    bool failed = false;
+    {
+        const auto* slInit = interposer != nullptr ? reinterpret_cast<const uint8_t*>(GetProcAddress(interposer, "slInit"))
+                                                    : nullptr;
+
+        if (mode != L"reload" && (slInit == nullptr || slInit[0] != 0xE9))
+        {
+            std::puts("FAIL: slInit is not hooked yet when the load returned");
+            failed = true;
+        }
+    }
+
     loadDone = true;
 
     if (other.joinable())
@@ -446,7 +465,6 @@ static int InterposerRound(const std::filesystem::path& dllPath, const std::file
     Require(interposer != nullptr, "sl.interposer.dll is loaded");
 
     int result = -1;
-    bool failed = false;
     int expectedHooks = 1;
 
     if (!EvaluateReturnsInTime(interposer, &result))
@@ -462,8 +480,19 @@ static int InterposerRound(const std::filesystem::path& dllPath, const std::file
 
     if (mode == L"reload")
     {
-        for (int i = 0; i < 100000 && GetModuleHandleW(L"sl.interposer.dll") != nullptr; ++i)
+        // How many frees it takes to unload it: one per reference the load left. Printed (kNeededFrees is what the
+        // unmodified code needs), a pin of ours never let go would be one more.
+        int frees = 0;
+        for (; frees < 100000 && GetModuleHandleW(L"sl.interposer.dll") != nullptr; ++frees)
             FreeLibrary(GetModuleHandleW(L"sl.interposer.dll"));
+
+        std::printf("INFO: %d FreeLibrary call(s) unloaded sl.interposer.dll\n", frees);
+
+        if (frees != kNeededFrees)
+        {
+            std::puts("FAIL: a different number of FreeLibrary calls than the unmodified code needs (a leaked reference?)");
+            failed = true;
+        }
 
         Require(GetModuleHandleW(L"sl.interposer.dll") == nullptr, "Unload sl.interposer.dll");
         interposer = LoadLibraryW(interposerPath.c_str());
@@ -482,6 +511,19 @@ static int InterposerRound(const std::filesystem::path& dllPath, const std::file
     const auto lines = ReadLog(logPath);
     const int versions = CountContaining(lines, "Streamline version:");
     const int hooks = CountContaining(lines, "Hooking v");
+
+    if (CountContaining(lines, "Failed to hook sl.interposer") != 0)
+    {
+        std::puts("FAIL: \"Failed to hook sl.interposer\" in the log");
+        failed = true;
+    }
+
+    // Our hook ran: it is the one that logs a null frame token before passing the call on
+    if (CountContaining(lines, "null frame token from the game") == 0)
+    {
+        std::puts("FAIL: the slEvaluateFeature call did not go through our hook (no null frame token line)");
+        failed = true;
+    }
 
     if (versions != expectedHooks || hooks != expectedHooks)
     {

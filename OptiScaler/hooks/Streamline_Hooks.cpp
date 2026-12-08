@@ -71,14 +71,22 @@ struct PluginPin
     }
 };
 
-// Adds a reference to the module that contains `address` (null when there is none). May wait for the loader (and
-// always does under Wine), so never under one of our locks.
-HMODULE PinModule(const void* address)
+// Adds a reference to `expected` if that exact module is still loaded (null otherwise). Looking up by address finds
+// whatever covers it now: an image unloaded and loaded again at a nearby lower base covers the old base too, and that
+// is not the module the caller means, so it is let go again. May wait for the loader (and always does under Wine), so
+// never under one of our locks.
+HMODULE PinModule(HMODULE expected)
 {
     HMODULE module = nullptr;
 
-    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, static_cast<LPCWSTR>(address), &module) ? module
-                                                                                                              : nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(expected), &module))
+        return nullptr;
+
+    if (module == expected)
+        return module;
+
+    FreeLibrary(module);
+    return nullptr;
 }
 
 // Detours supports only one in-flight transaction per process at a time (its own docs: only one
@@ -2351,7 +2359,6 @@ struct InterposerFacts
 {
     bool read = false;
     std::wstring path;
-    std::string pathA;
     version_t version {};
     void* init = nullptr;
     void* setTag = nullptr;
@@ -2378,9 +2385,8 @@ static void ReadInterposerFacts(HMODULE slInterposer, InterposerFacts& facts)
     auto owner = State::GetOwner();
     State::DisableChecks(owner, "sl.interposer");
 
-    char dllPath[MAX_PATH];
+    char dllPath[MAX_PATH] {};
     GetModuleFileNameA(slInterposer, dllPath, MAX_PATH);
-    facts.pathA = dllPath;
     facts.path = ModulePathOf(slInterposer);
 
     LOG_TRACE("slInterposer path: {}", dllPath);
@@ -2484,7 +2490,8 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
         // a fresh image: the game (or an overlay) unloaded sl.interposer and loaded it again at the same address, and
         // the old detours went with the old image. Its path and the bytes we wrote at slInit tell the two apart.
         const bool hookedBefore = g_interposerHook.module != nullptr;
-        const bool oldImageGone = hookedBefore && recordedPathNow != g_interposerHook.path;
+        const bool oldImageGone =
+            hookedBefore && (oldPin.module == nullptr || recordedPathNow != g_interposerHook.path);
 
         if (g_interposerHook.module == slInterposer && !oldImageGone)
         {
