@@ -11,6 +11,7 @@
 #include <shaders/bias/Bias_Dx12.h>
 #include <shaders/magnifier/Magnifier_Dx12.h>
 #include <shaders/f5lut/F5Lut_Dx12.h>
+#include <shaders/fakehdr/FakeHdr_Dx12.h>
 #include <shaders/resource_copy/RC_Dx12.h>
 #include <gpu_time/GpuTime_Dx12.h>
 
@@ -104,6 +105,7 @@ class IFeature_Dx12 : public virtual IFeature
     std::unique_ptr<Bias_Dx12> Bias = nullptr;
     std::unique_ptr<Magnifier_Dx12> Magnifier = nullptr;
     std::unique_ptr<F5Lut_Dx12> F5Lut = nullptr;
+    std::unique_ptr<FakeHdr_Dx12> FakeHdr = nullptr;
 
     std::unique_ptr<GpuTime_Dx12> UpscalerTime = nullptr;
 
@@ -145,6 +147,12 @@ class IFeature_Dx12 : public virtual IFeature
   public:
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
     bool Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
+
+    // The D3D11-on-D3D12 and Vulkan-on-D3D12 bridges run this feature's evaluate on their shared D3D12 output and
+    // apply the look themselves on the game's side (their own FakeHdr pass), so the pass here is skipped: with
+    // OptiScaler's own parameter block both would otherwise run, and the inner one writes the shared output the
+    // bridges cannot write safely. The virtual upscaler sets it too: NativeDriver has put the look on the picture.
+    bool FakeHdrHostedOutside = false;
 
     // Runs the sharpening the last Evaluate left for after Neural Rendering, on the output it wrote. outputState: the
     // state the output is in at this point, when the caller knows it (else [Hotfix] OutputResourceBarrier, or unordered

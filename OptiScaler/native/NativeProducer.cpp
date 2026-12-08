@@ -536,6 +536,12 @@ NativeProducer::Result NativeProducer::Run(ID3D12CommandQueue* queue, const Fram
         list->ResourceBarrier(1, &barrier);
     }
 
+    // The look on the finished native picture, when this producer is the one presenting it: the caller decides
+    // (NativeDriver passes it only then), after the picture is back in the state the adapter expects and before
+    // the consumer runs on it.
+    if (options.fakeHdr && input.picture != nullptr)
+        options.fakeHdr(list, input.picture, input.pictureState, input.colorSpace);
+
     if (nativeReady && options.apply && apply)
     {
         if (guidesBuilt)

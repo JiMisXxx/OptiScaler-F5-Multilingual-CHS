@@ -46,11 +46,47 @@ struct InterposerHook
 };
 InterposerHook g_interposerHook;
 
+// Held around the record above, the o_sl* originals of the interposer and the attach (taken before
+// g_detoursTransactionMutex, never together with g_pluginHookMutex). Nothing under it loads a library, waits for the
+// loader or frees a module: see hookInterposer. The generation counts the changes of the record.
+std::mutex g_interposerMutex;
+uint64_t g_interposerGeneration = 0;
+
 std::wstring ModulePathOf(HMODULE module)
 {
     wchar_t path[MAX_PATH] {};
     const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
     return length == 0 || length >= MAX_PATH ? std::wstring() : std::wstring(path, length);
+}
+
+// A module held loaded while its bytes are read or written, released once the lock around them is let go (FreeLibrary
+// may unload it, and unloading takes the loader lock)
+struct PluginPin
+{
+    HMODULE module = nullptr;
+    ~PluginPin()
+    {
+        if (module != nullptr)
+            FreeLibrary(module);
+    }
+};
+
+// Adds a reference to `expected` if that exact module is still loaded (null otherwise). Looking up by address finds
+// whatever covers it now: an image unloaded and loaded again at a nearby lower base covers the old base too, and that
+// is not the module the caller means, so it is let go again. May wait for the loader (and always does under Wine), so
+// never under one of our locks.
+HMODULE PinModule(HMODULE expected)
+{
+    HMODULE module = nullptr;
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(expected), &module))
+        return nullptr;
+
+    if (module == expected)
+        return module;
+
+    FreeLibrary(module);
+    return nullptr;
 }
 
 // Detours supports only one in-flight transaction per process at a time (its own docs: only one
@@ -2256,6 +2292,7 @@ void StreamlineHooks::applyMenuDlssgInterlock(sl::DLSSGOptions& options, bool po
 
 // SL INTERPOSER
 
+// Takes our detours off the recorded image. Callers hold g_interposerMutex.
 void StreamlineHooks::unhookInterposer()
 {
     LOG_FUNC();
@@ -2317,7 +2354,74 @@ void StreamlineHooks::unhookInterposer()
     }
 }
 
-// Call it just after sl.interposer's load or if sl.interposer is already loaded
+// Everything about sl.interposer that is read before the lock is taken (see hookInterposer)
+struct InterposerFacts
+{
+    bool read = false;
+    std::wstring path;
+    version_t version {};
+    void* init = nullptr;
+    void* setTag = nullptr;
+    void* setTagForFrame = nullptr;
+    void* evaluateFeature = nullptr;
+    void* allocateResources = nullptr;
+    void* setConstants = nullptr;
+    void* getNativeInterface = nullptr;
+    void* setD3DDevice = nullptr;
+    void* getNewFrameToken = nullptr;
+    void* isFeatureSupported = nullptr;
+    void* isFeatureLoaded = nullptr;
+    void* getFeatureRequirements = nullptr;
+    void* getFeatureVersion = nullptr;
+    void* getFeatureFunction = nullptr;
+    void* setFeatureLoaded = nullptr;
+};
+
+// Reads the image's path, file version and exports. Loads and waits for the loader, so never under g_interposerMutex.
+static void ReadInterposerFacts(HMODULE slInterposer, InterposerFacts& facts)
+{
+    // Looks like when reading DLL version load methods are called
+    // To prevent loops disabling checks for sl.interposer.dll
+    auto owner = State::GetOwner();
+    State::DisableChecks(owner, "sl.interposer");
+
+    char dllPath[MAX_PATH] {};
+    GetModuleFileNameA(slInterposer, dllPath, MAX_PATH);
+    facts.path = ModulePathOf(slInterposer);
+
+    LOG_TRACE("slInterposer path: {}", dllPath);
+
+    Util::GetFileVersion(string_to_wstring(dllPath), &facts.version);
+
+    auto exportOf = [slInterposer](const char* name)
+    { return reinterpret_cast<void*>(KernelBaseProxy::GetProcAddress_()(slInterposer, name)); };
+
+    facts.init = exportOf("slInit");
+    facts.setTag = exportOf("slSetTag");
+    facts.setTagForFrame = exportOf("slSetTagForFrame");
+    facts.evaluateFeature = exportOf("slEvaluateFeature");
+    facts.allocateResources = exportOf("slAllocateResources");
+    facts.setConstants = exportOf("slSetConstants");
+    facts.getNativeInterface = exportOf("slGetNativeInterface");
+    facts.setD3DDevice = exportOf("slSetD3DDevice");
+    facts.getNewFrameToken = exportOf("slGetNewFrameToken");
+    facts.isFeatureSupported = exportOf("slIsFeatureSupported");
+    facts.isFeatureLoaded = exportOf("slIsFeatureLoaded");
+    facts.getFeatureRequirements = exportOf("slGetFeatureRequirements");
+    facts.getFeatureVersion = exportOf("slGetFeatureVersion");
+    facts.getFeatureFunction = exportOf("slGetFeatureFunction");
+    facts.setFeatureLoaded = exportOf("slSetFeatureLoaded");
+    facts.read = true;
+
+    State::EnableChecks(owner);
+}
+
+// Call it just after sl.interposer's load or if sl.interposer is already loaded. Two threads can arrive together (the
+// load itself and the safety net that every other library load runs), so the record, the o_sl* originals and the
+// attach are guarded by g_interposerMutex; the second thread waits until the first one's hook is in place (the game
+// must not reach slInit before it). The mutex is not held across anything that loads a library or waits for the loader
+// (a thread that holds the loader lock, a library loaded from inside another one's DllMain, can be waiting for it):
+// both modules are pinned and everything read from them is read before the lock is taken. The pins are let go after it.
 void StreamlineHooks::hookInterposer(HMODULE slInterposer)
 {
     if (State::Instance().externalFrameGeneration)
@@ -2330,110 +2434,145 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
         return;
     }
 
-    // Interposer needs this or it might end in an infinite loop calling itself. The same module handle can also be a
-    // fresh image: the game (or an overlay) unloaded sl.interposer and loaded it again at the same address, and the old
-    // detours went with the old image. Its path and the bytes we wrote at slInit tell the two apart.
-    const bool hookedBefore = g_interposerHook.module != nullptr;
-    const bool oldImageGone = hookedBefore && ModulePathOf(g_interposerHook.module) != g_interposerHook.path;
+    // Declared before the lock, so released after it: the last FreeLibrary of a module may unload it
+    PluginPin newPin;
+    PluginPin oldPin;
+    newPin.module = PinModule(slInterposer);
 
-    if (g_interposerHook.module == slInterposer && !oldImageGone)
+    if (newPin.module == nullptr)
     {
-        if (g_interposerHook.init == nullptr ||
-            std::memcmp(g_interposerHook.init, g_interposerHook.patch, sizeof(g_interposerHook.patch)) == 0)
+        LOG_WARN("Streamline module is already unloaded");
+        return;
+    }
+
+    InterposerFacts facts;
+    bool needFacts = false;
+
+    for (;;)
+    {
+        HMODULE recorded = nullptr;
+        std::wstring recordedPath;
+        uint64_t generation = 0;
+
         {
-            return;
+            std::lock_guard<std::mutex> peek(g_interposerMutex);
+            recorded = g_interposerHook.module;
+            recordedPath = g_interposerHook.path;
+            generation = g_interposerGeneration;
         }
 
-        // Neither our jump nor the image's own bytes: another tool hooked slInit over ours. Hooking again would chain
-        // through its trampoline back into our old jump and call itself until the stack runs out.
-        if (!g_interposerHook.hasOriginal ||
-            std::memcmp(g_interposerHook.init, g_interposerHook.original, sizeof(g_interposerHook.original)) != 0)
+        // The recorded image, held while the record is compared with it. A failed pin means it is unloaded.
+        if (oldPin.module != nullptr)
         {
-            static bool logged = false;
-            if (!std::exchange(logged, true))
-                LOG_INFO("slInit was hooked over ours by another tool, keeping our hooks");
-
-            return;
+            FreeLibrary(oldPin.module); // outside any lock of ours
+            oldPin.module = nullptr;
         }
-    }
 
-    if (g_interposerHook.module == slInterposer)
-        LOG_DEBUG("sl.interposer was loaded again at the same address, hooking the new image");
+        if (recorded != nullptr)
+            oldPin.module = PinModule(recorded);
 
-    // Looks like when reading DLL version load methods are called
-    // To prevent loops disabling checks for sl.interposer.dll
-    auto owner = State::GetOwner();
-    State::DisableChecks(owner, "sl.interposer");
+        const std::wstring recordedPathNow = oldPin.module != nullptr ? ModulePathOf(oldPin.module) : std::wstring();
 
-    if (o_slSetTag || o_slInit || o_slInit_sl1 || o_slSetTag_sl1 || o_slSetConstants_interposer_sl1 ||
-        o_slEvaluateFeature_sl1)
-    {
-        // Detaching from an image that is gone (or was replaced at the same address) would write into the new one
-        if (g_interposerHook.module == slInterposer || oldImageGone)
-            forgetInterposer();
-        else
-            unhookInterposer();
-    }
+        // The same image that is already hooked needs none of the file reads; anything else will hook
+        if (recorded != slInterposer || oldPin.module == nullptr || recordedPathNow != recordedPath)
+            needFacts = true;
 
-    g_interposerHook = {};
-    g_interposerHook.module = slInterposer;
+        if (needFacts && !facts.read)
+            ReadInterposerFacts(slInterposer, facts);
 
-    // The image's own bytes at slInit, before our jump: what a fresh image at the same address starts with
-    if (auto init = KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit"); init != nullptr)
-    {
-        std::memcpy(g_interposerHook.original, init, sizeof(g_interposerHook.original));
-        g_interposerHook.hasOriginal = true;
-    }
+        std::lock_guard<std::mutex> interposerLock(g_interposerMutex);
 
-    {
-        char dllPath[MAX_PATH];
-        GetModuleFileNameA(slInterposer, dllPath, MAX_PATH);
+        // Somebody hooked or let go the module since the lookup: the pins may be for the wrong image, look again
+        if (generation != g_interposerGeneration)
+            continue;
 
-        LOG_TRACE("slInterposer path: {}", dllPath);
+        // Interposer needs this or it might end in an infinite loop calling itself. The same module handle can also be
+        // a fresh image: the game (or an overlay) unloaded sl.interposer and loaded it again at the same address, and
+        // the old detours went with the old image. Its path and the bytes we wrote at slInit tell the two apart.
+        const bool hookedBefore = g_interposerHook.module != nullptr;
+        const bool oldImageGone =
+            hookedBefore && (oldPin.module == nullptr || recordedPathNow != g_interposerHook.path);
 
-        version_t sl_version;
-        Util::GetFileVersion(string_to_wstring(dllPath), &sl_version);
-
-        State::Instance().streamlineVersion.major = sl_version.major;
-        State::Instance().streamlineVersion.minor = sl_version.minor;
-        State::Instance().streamlineVersion.patch = sl_version.patch;
-
-        LOG_INFO("Streamline version: {}.{}.{}", sl_version.major, sl_version.minor, sl_version.patch);
-
-        if (sl_version.major >= 2)
+        if (g_interposerHook.module == slInterposer && !oldImageGone)
         {
-            o_slSetTag =
-                reinterpret_cast<decltype(&slSetTag)>(KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetTag"));
-            o_slSetTagForFrame = reinterpret_cast<decltype(&slSetTagForFrame)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetTagForFrame"));
-            o_slInit = reinterpret_cast<decltype(&slInit)>(KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit"));
-            o_slEvaluateFeature = reinterpret_cast<decltype(&slEvaluateFeature)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slEvaluateFeature"));
-            o_slAllocateResources = reinterpret_cast<decltype(&slAllocateResources)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slAllocateResources"));
-            o_slSetConstants = reinterpret_cast<decltype(&slSetConstants)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetConstants"));
-            o_slGetNativeInterface = reinterpret_cast<decltype(&slGetNativeInterface)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetNativeInterface"));
-            o_slSetD3DDevice = reinterpret_cast<decltype(&slSetD3DDevice)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetD3DDevice"));
-            o_slGetNewFrameToken = reinterpret_cast<decltype(&slGetNewFrameToken)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetNewFrameToken")); // Not hooked
+            if (g_interposerHook.init == nullptr ||
+                std::memcmp(g_interposerHook.init, g_interposerHook.patch, sizeof(g_interposerHook.patch)) == 0)
+            {
+                return;
+            }
+
+            // Neither our jump nor the image's own bytes: another tool hooked slInit over ours. Hooking again would
+            // chain through its trampoline back into our old jump and call itself until the stack runs out.
+            if (!g_interposerHook.hasOriginal ||
+                std::memcmp(g_interposerHook.init, g_interposerHook.original, sizeof(g_interposerHook.original)) != 0)
+            {
+                static bool logged = false;
+                if (!std::exchange(logged, true))
+                    LOG_INFO("slInit was hooked over ours by another tool, keeping our hooks");
+
+                return;
+            }
+        }
+
+        // It will hook, and what that needs was not read: read it (outside the lock) and decide again
+        if (!facts.read)
+        {
+            needFacts = true;
+            continue;
+        }
+
+        if (g_interposerHook.module == slInterposer)
+            LOG_DEBUG("sl.interposer was loaded again at the same address, hooking the new image");
+
+        if (o_slSetTag || o_slInit || o_slInit_sl1 || o_slSetTag_sl1 || o_slSetConstants_interposer_sl1 ||
+            o_slEvaluateFeature_sl1)
+        {
+            // Detaching from an image that is gone (or was replaced at the same address) would write into the new one
+            if (g_interposerHook.module == slInterposer || oldImageGone)
+                forgetInterposer();
+            else
+                unhookInterposer();
+        }
+
+        ++g_interposerGeneration;
+        g_interposerHook = {};
+        g_interposerHook.module = slInterposer;
+
+        // The image's own bytes at slInit, before our jump: what a fresh image at the same address starts with
+        if (facts.init != nullptr)
+        {
+            std::memcpy(g_interposerHook.original, facts.init, sizeof(g_interposerHook.original));
+            g_interposerHook.hasOriginal = true;
+        }
+
+        State::Instance().streamlineVersion.major = facts.version.major;
+        State::Instance().streamlineVersion.minor = facts.version.minor;
+        State::Instance().streamlineVersion.patch = facts.version.patch;
+
+        LOG_INFO("Streamline version: {}.{}.{}", facts.version.major, facts.version.minor, facts.version.patch);
+
+        if (facts.version.major >= 2)
+        {
+            o_slSetTag = reinterpret_cast<decltype(&slSetTag)>(facts.setTag);
+            o_slSetTagForFrame = reinterpret_cast<decltype(&slSetTagForFrame)>(facts.setTagForFrame);
+            o_slInit = reinterpret_cast<decltype(&slInit)>(facts.init);
+            o_slEvaluateFeature = reinterpret_cast<decltype(&slEvaluateFeature)>(facts.evaluateFeature);
+            o_slAllocateResources = reinterpret_cast<decltype(&slAllocateResources)>(facts.allocateResources);
+            o_slSetConstants = reinterpret_cast<decltype(&slSetConstants)>(facts.setConstants);
+            o_slGetNativeInterface = reinterpret_cast<decltype(&slGetNativeInterface)>(facts.getNativeInterface);
+            o_slSetD3DDevice = reinterpret_cast<decltype(&slSetD3DDevice)>(facts.setD3DDevice);
+            o_slGetNewFrameToken =
+                reinterpret_cast<decltype(&slGetNewFrameToken)>(facts.getNewFrameToken); // Not hooked
 
             // For making the game think DLSSG is loaded and supported
             // but making SL not actually load the plugin
-            o_slIsFeatureSupported = reinterpret_cast<decltype(&slIsFeatureSupported)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slIsFeatureSupported"));
-            o_slIsFeatureLoaded = reinterpret_cast<decltype(&slIsFeatureLoaded)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slIsFeatureLoaded"));
-            o_slGetFeatureRequirements = reinterpret_cast<decltype(&slGetFeatureRequirements)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureRequirements"));
-            o_slGetFeatureVersion = reinterpret_cast<decltype(&slGetFeatureVersion)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureVersion"));
-            o_slGetFeatureFunction = reinterpret_cast<decltype(&slGetFeatureFunction)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureFunction"));
-            o_slSetFeatureLoaded = reinterpret_cast<decltype(&slSetFeatureLoaded)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetFeatureLoaded"));
+            o_slIsFeatureSupported = reinterpret_cast<decltype(&slIsFeatureSupported)>(facts.isFeatureSupported);
+            o_slIsFeatureLoaded = reinterpret_cast<decltype(&slIsFeatureLoaded)>(facts.isFeatureLoaded);
+            o_slGetFeatureRequirements =
+                reinterpret_cast<decltype(&slGetFeatureRequirements)>(facts.getFeatureRequirements);
+            o_slGetFeatureVersion = reinterpret_cast<decltype(&slGetFeatureVersion)>(facts.getFeatureVersion);
+            o_slGetFeatureFunction = reinterpret_cast<decltype(&slGetFeatureFunction)>(facts.getFeatureFunction);
+            o_slSetFeatureLoaded = reinterpret_cast<decltype(&slSetFeatureLoaded)>(facts.setFeatureLoaded);
 
             if (o_slInit != nullptr)
             {
@@ -2511,16 +2650,12 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 }
             }
         }
-        else if (sl_version.major == 1)
+        else if (facts.version.major == 1)
         {
-            o_slInit_sl1 =
-                reinterpret_cast<decltype(&sl1::slInit)>(KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit"));
-            o_slSetTag_sl1 = reinterpret_cast<decltype(&sl1::slSetTag)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetTag"));
-            o_slSetConstants_interposer_sl1 = reinterpret_cast<decltype(&sl1::slSetConstants)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetConstants"));
-            o_slEvaluateFeature_sl1 = reinterpret_cast<decltype(&sl1::slEvaluateFeature)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slEvaluateFeature"));
+            o_slInit_sl1 = reinterpret_cast<decltype(&sl1::slInit)>(facts.init);
+            o_slSetTag_sl1 = reinterpret_cast<decltype(&sl1::slSetTag)>(facts.setTag);
+            o_slSetConstants_interposer_sl1 = reinterpret_cast<decltype(&sl1::slSetConstants)>(facts.setConstants);
+            o_slEvaluateFeature_sl1 = reinterpret_cast<decltype(&sl1::slEvaluateFeature)>(facts.evaluateFeature);
 
             LOG_INFO("SL1 exports - slInit: {}, slSetTag: {}, slSetConstants: {}, slEvaluateFeature: {}",
                      o_slInit_sl1 != nullptr, o_slSetTag_sl1 != nullptr, o_slSetConstants_interposer_sl1 != nullptr,
@@ -2559,21 +2694,21 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 }
             }
         }
-    }
 
-    // What a later call with the same module compares against: our jump at slInit and the image's path
-    g_interposerHook.path = ModulePathOf(slInterposer);
-    if (o_slInit != nullptr || o_slInit_sl1 != nullptr)
-    {
-        g_interposerHook.init = KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit");
-        if (g_interposerHook.init != nullptr)
-            std::memcpy(g_interposerHook.patch, g_interposerHook.init, sizeof(g_interposerHook.patch));
-    }
+        // What a later call with the same module compares against: our jump at slInit and the image's path
+        g_interposerHook.path = facts.path;
+        if (o_slInit != nullptr || o_slInit_sl1 != nullptr)
+        {
+            g_interposerHook.init = facts.init;
+            if (g_interposerHook.init != nullptr)
+                std::memcpy(g_interposerHook.patch, g_interposerHook.init, sizeof(g_interposerHook.patch));
+        }
 
-    State::EnableChecks(owner);
+        return;
+    }
 }
 
-// The image and its detours are gone (or were replaced), nothing to detach
+// The image and its detours are gone (or were replaced), nothing to detach. Callers hold g_interposerMutex.
 void StreamlineHooks::forgetInterposer()
 {
     o_slInit = nullptr;
@@ -2656,18 +2791,6 @@ enum class PluginState
     Ours,     // our jump is in place
     Pristine, // the plugin's own bytes: a fresh copy at the same address, or our detour taken off
     Foreign   // something else is written there
-};
-
-// A module held loaded while its bytes are read or written, released once g_pluginHookMutex is let go (FreeLibrary may
-// unload it, and unloading takes the loader lock)
-struct PluginPin
-{
-    HMODULE module = nullptr;
-    ~PluginPin()
-    {
-        if (module != nullptr)
-            FreeLibrary(module);
-    }
 };
 
 // Locks g_pluginHookMutex with `pin` holding the module that owns the record's target. The record is read under the
@@ -3038,7 +3161,13 @@ void StreamlineHooks::hookCommon(HMODULE slCommon)
                reinterpret_cast<void*>(hkcommon_slGetPluginFunction));
 }
 
-bool StreamlineHooks::isInterposerHooked() { return o_slInit != nullptr || o_slInit_sl1 != nullptr; }
+// Waits for a hook in progress (g_interposerMutex), so a thread asking is not told "not hooked" while the first one is
+// still putting its detours in
+bool StreamlineHooks::isInterposerHooked()
+{
+    std::lock_guard<std::mutex> lock(g_interposerMutex);
+    return o_slInit != nullptr || o_slInit_sl1 != nullptr;
+}
 
 // Hooked: our detour is in place on the plugin's current copy (a copy unloaded since is not; CheckModulesInMemory then
 // hooks the one loaded now)

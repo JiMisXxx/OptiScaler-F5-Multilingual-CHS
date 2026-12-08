@@ -228,14 +228,23 @@ inline std::string VulkanRouteText(bool routeOn, bool f5lowFrameGeneration, bool
 
 // Optical F5Low's mode, and whether it stands aside because the game calls an upscaler of its own
 // [DlssNr] Preset (1 A, 2 B, else the DLL's choice) and WeightsSetA / WeightsSetB (folders under nr_weights, empty =
-// the DLL's own). The weights part shows when either model has a set.
-inline std::string NrModelText(uint32_t preset, const std::string& weightsSetA, const std::string& weightsSetB)
+// the DLL's own). The weights part shows when either model has a set. notInUseA / notInUseB: why the forwarder does not
+// use that set (a few words, empty = in use or not read yet).
+inline std::string NrModelText(uint32_t preset, const std::string& weightsSetA, const std::string& weightsSetB,
+                               const std::string& notInUseA = {}, const std::string& notInUseB = {})
 {
     std::string text = preset == 1 ? "Preset A (main)" : preset == 2 ? "Preset B (small)" : "DLL's choice";
 
     if (!weightsSetA.empty() || !weightsSetB.empty())
-        text += ", weights A: " + (weightsSetA.empty() ? std::string("stock") : weightsSetA) +
-                ", B: " + (weightsSetB.empty() ? std::string("stock") : weightsSetB);
+    {
+        const auto part = [](const std::string& set, const std::string& notInUse)
+        {
+            if (set.empty())
+                return std::string("stock");
+            return notInUse.empty() ? set : set + " (not in use: " + notInUse + ")";
+        };
+        text += ", weights A: " + part(weightsSetA, notInUseA) + ", B: " + part(weightsSetB, notInUseB);
+    }
 
     return text;
 }

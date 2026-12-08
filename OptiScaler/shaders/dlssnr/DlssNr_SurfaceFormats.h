@@ -47,8 +47,21 @@ constexpr bool IsFloatFlip(int last, int now)
 // The format our surfaces are made in for a game colour format. BGRA8 moves to RGBA8 (keeping typeless/UNORM/sRGB),
 // and R11G11B10F to RGBA16F once the game has flipped between the two (floatFlipSeen); everything else, RGBA8 itself
 // included, stays as it is, so games that never swap see the surfaces they always had.
-constexpr int CanonicalColourFormat(int format, bool floatFlipSeen = false)
+constexpr int CanonicalColourFormat(int format, bool floatFlipSeen = false, bool engineWide = false)
 {
+    // The engines (NVFP4, INT8, FP8) read only RGBA16F, RGBA8 (UNORM) and R10G10B10A2: BGRA8 UNORM moves to RGBA8 as
+    // usual, and every other format (R11G11B10F, typeless and sRGB 8-bit, ...) goes through RGBA16F surfaces instead. A
+    // typeless surface is an invalid view for the engine, and an sRGB one would be a second curve on top of the
+    // picture's; the shaders that fill our surfaces read the game's texture through its own view, so RGBA16F holds its
+    // values.
+    if (engineWide)
+    {
+        if (format == kB8G8R8A8Unorm)
+            return kR8G8B8A8Unorm;
+        if (format == kR16G16B16A16Float || format == kR8G8B8A8Unorm || format == 24 /* R10G10B10A2_UNORM */)
+            return format;
+        return kR16G16B16A16Float;
+    }
     switch (format)
     {
     case kR11G11B10Float:

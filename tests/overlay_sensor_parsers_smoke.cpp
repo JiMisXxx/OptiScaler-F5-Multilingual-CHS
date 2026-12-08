@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace OverlayTelemetry;
@@ -116,6 +117,7 @@ static void TestHwInfo()
     b.Reading(cpu, 1, "CPU (Tctl/Tdie)", 71.5);
     b.Reading(cpu, 1, "CPU CCD1 (Tdie)", 74.0);
     b.Reading(cpu, 5, "CPU Package Power", 88.0);
+    b.Reading(cpu, 6, "Core Clocks", 4875.0);
     b.Reading(igpu, 1, "GPU Temperature", 40.0); // the iGPU's: not taken
     b.Reading(dgpu, 1, "GPU Temperature", 62.0);
     b.Reading(dgpu, 1, "GPU Hot Spot Temperature", 75.0);
@@ -135,6 +137,64 @@ static void TestHwInfo()
         Check(g.tempC == 62.0, "HWiNFO: the named GPU's temperature, not the iGPU's");
         Check(g.hotspotC == 75.0, "HWiNFO: GPU hot spot");
         Check(g.powerW == 250.0, "HWiNFO: GPU power");
+        Check(!g.clockMhz.has_value() && !c.clockMhz.has_value(),
+              "HWiNFO: clocks stay unread unless the row asks for them");
+    }
+
+    // The clock rows on
+    {
+        GuardedBlock block(b.Bytes());
+        GpuMetrics g;
+        CpuMetrics c;
+        ParseHwInfo(block.view, &g, &c, "NVIDIA GeForce RTX 5070 Ti", true);
+        Check(g.clockMhz == 2850.0, "HWiNFO: the named GPU's core clock");
+        Check(c.clockMhz == 4875.0, "HWiNFO: the CPU's core clocks, not a single core's");
+    }
+
+    // The bus clock is ~100 MHz and must never win, whatever order the readings come in
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Core 0 Clock", 4850.0);
+        b2.Reading(s, 6, "Bus Clock", 100.0);
+        b2.Reading(s, 6, "Average Effective Clock", 4700.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(c.clockMhz == 4700.0, "HWiNFO: the average effective clock, not the 100 MHz bus clock");
+    }
+
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Bus Clock", 100.0);
+        b2.Reading(s, 6, "Core Clocks", 4800.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(c.clockMhz == 4800.0, "HWiNFO: Core Clocks after a bus clock, not the bus clock");
+    }
+
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Core 0 Clock", 4850.0);
+        b2.Reading(s, 6, "Average Effective Clock", 4700.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(c.clockMhz == 4700.0, "HWiNFO: the effective clock, not one core's");
+    }
+
+    // Implausibly low clock readings are not the CPU's clock
+    {
+        HwInfoBuilder b2;
+        const uint32_t s = b2.Sensor("CPU");
+        b2.Reading(s, 6, "Core Clocks", 100.0);
+        GuardedBlock block(b2.Bytes());
+        CpuMetrics c;
+        ParseHwInfo(block.view, nullptr, &c, nullptr, true);
+        Check(!c.clockMhz.has_value(), "HWiNFO: a 100 MHz clock is rejected");
     }
 
     // Cut short: the header claims more readings than the view holds
@@ -273,8 +333,10 @@ static void TestAfterburner()
         Entry("GPU hot spot temperature", "C", 73.0f, 0x00, 0),
         Entry("Power", "%", 80.0f, 0x60, 0),  // percents of the limit: not watts
         Entry("Power", "W", 245.0f, 0x60, 0), // watts
+        Entry("GPU clock", "MHz", 2760.0f, 0x20, 0),
         Entry("CPU temperature", "C", 70.0f, 0x80, 0xFFFFFFFFu),
         Entry("CPU1 temperature", "C", 76.0f, 0x80, 0xFFFFFFFFu),
+        Entry("CPU clock", "MHz", 5100.0f, 0xA0, 0xFFFFFFFFu),
     };
 
     {
@@ -287,6 +349,44 @@ static void TestAfterburner()
         Check(g.tempC == 61.0, "Afterburner: GPU temperature");
         Check(g.powerW == 245.0, "Afterburner: watts, not percents");
         Check(c.tempC == 70.0 && c.hotspotC == 76.0, "Afterburner: CPU temperature and hottest core");
+        Check(!g.clockMhz.has_value() && !c.clockMhz.has_value(),
+              "Afterburner: clocks stay unread unless the row asks for them");
+    }
+
+    // The clock rows on, by their source ID
+    {
+        GuardedBlock block(MahmBytes(entries));
+        GpuMetrics g;
+        CpuMetrics c;
+        ParseAfterburner(block.view, &g, &c, true);
+        Check(g.clockMhz == 2760.0, "Afterburner: GPU core clock");
+        Check(c.clockMhz == 5100.0, "Afterburner: CPU clock");
+    }
+
+    // The cores' clocks share the source ID: the whole CPU's wins when it comes after them, else their mean
+    {
+        GuardedBlock block(MahmBytes({ Entry("CPU1 clock", "MHz", 4000.0f, 0xA0, 0xFFFFFFFFu),
+                                       Entry("CPU2 clock", "MHz", 5000.0f, 0xA0, 0xFFFFFFFFu),
+                                       Entry("CPU clock", "MHz", 4900.0f, 0xA0, 0xFFFFFFFFu) }));
+        CpuMetrics c;
+        ParseAfterburner(block.view, nullptr, &c, true);
+        Check(c.clockMhz == 4900.0, "Afterburner: the whole CPU's clock, not the first core's");
+    }
+
+    {
+        GuardedBlock block(MahmBytes({ Entry("CPU1 clock", "MHz", 4000.0f, 0xA0, 0xFFFFFFFFu),
+                                       Entry("CPU2 clock", "MHz", 5000.0f, 0xA0, 0xFFFFFFFFu) }));
+        CpuMetrics c;
+        ParseAfterburner(block.view, nullptr, &c, true);
+        Check(c.clockMhz == 4500.0, "Afterburner: only the cores' clocks shown, their mean");
+    }
+
+    // A clock on a GPU entry is not the CPU's, and a clock labelled as a CPU one without the CPU flag is not taken
+    {
+        GuardedBlock block(MahmBytes({ Entry("CPU clock", "MHz", 5100.0f, 0xA0, 0) }));
+        CpuMetrics c;
+        ParseAfterburner(block.view, nullptr, &c, true);
+        Check(!c.clockMhz.has_value(), "Afterburner: a CPU clock without the CPU flag is not the CPU's");
     }
 
     // A header size smaller than the header, and one past the view
@@ -326,6 +426,27 @@ static void TestAfterburner()
     }
 }
 
+static void TestCpuInfo()
+{
+    const std::string normal =
+        "processor\t: 0\n"
+        "cpu MHz\t\t: 3600.250\n"
+        "processor\t: 1\n"
+        "cpu MHz\t\t: 4200.750\n";
+    Check(ParseCpuInfoMhz(normal) == 3900.5, "/proc/cpuinfo: the mean of the logical CPUs");
+
+    // A last line without its line end may be cut mid-number ("420" of 4200): skipped, the other line still reads
+    Check(ParseCpuInfoMhz("cpu MHz : 3600\ncpu MHz : 420") == 3600.0,
+          "/proc/cpuinfo: a cut mid-line number is skipped");
+
+    Check(!ParseCpuInfoMhz("processor : 0\nmodel name : ARM\n").has_value(),
+          "/proc/cpuinfo: no cpu MHz lines (ARM) reads nothing");
+
+    Check(!ParseCpuInfoMhz("cpu MHz : nope\n").has_value(), "/proc/cpuinfo: a bad number reads nothing");
+
+    Check(!ParseCpuInfoMhz("").has_value(), "/proc/cpuinfo: empty text reads nothing");
+}
+
 static void TestFields()
 {
     char field[8];
@@ -349,6 +470,7 @@ int main()
     TestFields();
     TestHwInfo();
     TestAfterburner();
+    TestCpuInfo();
 
     if (failures == 0)
         std::printf("overlay_sensor_parsers_smoke: PASS\n");

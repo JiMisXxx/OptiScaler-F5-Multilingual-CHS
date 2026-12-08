@@ -85,6 +85,7 @@ bool IFeature_Vk::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice In
         RCAS = std::make_unique<RCAS_Vk>("RCAS", InDevice, InPD);
         Magnifier = std::make_unique<Magnifier_Vk>("Magnifier", InDevice, InPD);
         F5Lut = std::make_unique<F5Lut_Vk>("F5LUT", InDevice, InPD);
+        FakeHdr = std::make_unique<FakeHdr_Vk>("FakeHDR", InDevice, InPD);
 
         // UpscalerTime = std::make_unique<GpuTime_Vk>(InDevice);
     }
@@ -302,6 +303,62 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
                   if (!RCAS->Dispatch(Device, InCmdBuffer, rcasConstants, input, mvInfo, output, depthInfo))
                   {
                       Config::Instance()->RcasEnabled.set_volatile_value(false);
+                      return false;
+                  }
+                  return true;
+              } });
+    }
+
+    // Fake HDR: look on the sharpened image, before the F5LUT grade. Works with SDR and linear HDR input.
+    if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default())
+    {
+        auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
+                                             Config::Instance()->FakeHdrRadius1.value_or_default(),
+                                             Config::Instance()->FakeHdrRadius2.value_or_default());
+        settings.LinearInput = IsHdr();
+
+        pipeline.push_back(
+            { // Setup
+              [&](const VkImageInfo& nextOutput) -> VkImageInfo
+              {
+                  if (FakeHdr->CanRender() && !FakeHdr->OutputSupported(nextOutput.Format))
+                  {
+                      static bool loggedFormat = false;
+                      if (!loggedFormat)
+                      {
+                          loggedFormat = true;
+                          LOG_ERROR("[{}] skipped: the output format needs shaderStorageImageWriteWithoutFormat",
+                                    "FakeHDR");
+                      }
+                  }
+
+                  if (FakeHdr->CanRender() && FakeHdr->OutputSupported(nextOutput.Format) &&
+                      FakeHdr->CreateImageResource(Device, PhysicalDevice, nextOutput.Width, nextOutput.Height,
+                                                   nextOutput.Format, intermediateUsage))
+                  {
+                      FakeHdr->SetImageLayout(InCmdBuffer, FakeHdr->GetImage(), VK_IMAGE_LAYOUT_UNDEFINED,
+                                              VK_IMAGE_LAYOUT_GENERAL, nextOutput.SubresourceRange);
+
+                      VkImageInfo info = nextOutput;
+                      info.Image = FakeHdr->GetImage();
+                      info.ImageView = FakeHdr->GetImageView();
+                      return info;
+                  }
+                  return VkImageInfo {};
+              },
+
+              // Dispatch
+              [&, settings](const VkImageInfo& input, const VkImageInfo& output) -> bool
+              {
+                  if (!FakeHdr->CanRender())
+                      return true;
+
+                  FakeHdr->SetImageLayout(InCmdBuffer, input.Image, VK_IMAGE_LAYOUT_GENERAL,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, input.SubresourceRange);
+
+                  if (!FakeHdr->Dispatch(InCmdBuffer, input, output, settings))
+                  {
+                      Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
                       return false;
                   }
                   return true;

@@ -121,6 +121,10 @@ that PR and keeps its own, still-symmetric bound for a different reason.
 
 Several ideas in the optical flow and in Detail Reuse come from reading [AeonSR](https://github.com/BarbatosAWLS/AeonSR) (MIT, Barbatos AWLS, commit `85a26f8`): a brightness-proof matching cost, matching only within a pixel's own surface, a whole-picture motion candidate in the flow, rejecting moved detail where the motion at its source disagrees, and rounding away sub-step differences when steadying reused frames. They are implemented from the ideas in this fork's own code; no AeonSR code was copied.
 
+## Fake HDR (SDR look pass)
+
+The Fake HDR compute pass (`OptiScaler/shaders/fakehdr/`) is reimplemented from [MagpieExtras' FakeHDR.hlsl](https://github.com/Blinue/MagpieExtras/blob/main/FakeHDR.hlsl) (GPL-3.0), itself a port of FakeHDR.fx by CeeJay.dk (ReShade Shaders). The tap pattern, the bloom mix and the contrast curve are the shader's; the manual bilinear sampling, the compute pass and its integration into OptiScaler's output chain are this fork's own.
+
 ## Edit cache (experimental, set in the ini only)
 
 The edit cache (`EditCache` in the ini: the model one frame in N, its change to the picture carried along the game's motion in between, checked against a fingerprint of the frame and its surroundings, dropped pixels filled from their own surface, and a crossfade when the model runs again) follows the design notes of [Skynizz's optiscaler-dlss5](https://github.com/Skynizz/optiscaler-dlss5) (GPL-3.0), edit-cache.md. It is written here from those notes, and none of its code is used. The vector chain read once from the model's frame, the crossfade that follows the interval and the check of the crossfade against the picture are this fork's own, measured offline.
@@ -143,6 +147,10 @@ The Status page (System, Detected, Hooks and Init Flags: what OptiScaler found a
 
 The sharpening network and its trained weights (Model A and B, the residual scaling, the edge response and the aliasing and firefly limits) are Barbatos Bachiko's [Barbatos Neural Sharpening](https://github.com/BarbatosAWLS/Reshade-Shaders) 2.1, `BaBa_Sharpen_Neural.fx` and `ModelAB_weights.fxh` (MIT), weights copied verbatim at commit `8ad93fee`. Bringing it to OptiScaler's sharpening slot, with its handling of HDR input, was done by kedaitinh12 in [optiscaler/OptiScaler#1316](https://github.com/optiscaler/OptiScaler/pull/1316) (`aadd60053`). Later upstream work on the same shader is by cdozdil (the network's answer for a flat patch subtracted, `71a71830a`; motion vectors read per axis, `34c47e8f9`; the flat patch as a piecewise linear function, `a54ce46fa`) and LorenzoKy (luma read once into a groupshared tile, alpha carried through, motion checked on both axes, `988f8dab2`; the GPU time showing the shader that ran, `f4a29dfe4`). This fork's version is written from all of these, with committed blobs for D3D12, D3D11 and Vulkan, and its own addition: a neighbour may look at most 4 times as bright to the network as the pixel itself, so one highlight does not change the pixels around it. See the [licence](../Licenses/BaBaNeuralSharpen_LICENSE.txt).
 
+## OptiSharpen sharpening
+
+The sharpening network, its trained weights (Natural-D10 and Crisp-D10-p50) and the shaders are cdozdil's work from [upstream OptiScaler](https://github.com/optiscaler/OptiScaler) (GPL-3.0), commits `ff9f07ab6`, `ab1f3d492`, `6c4f57a96` and `6de775c5a`; the `opti_sharpen_*.hlsl` files are copied unchanged from `6de775c5a`. Wiring it into this fork's sharpening (D3D11, D3D12 and Vulkan pipelines made on first use, the fallback from half precision to fp32 to RCAS, menu and ini) is kedaitinh12's, from [PR #437](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/pull/437).
+
 ## OptiScaler contributors
 
 These credits are retained from the original OptiScaler README:
@@ -157,6 +165,10 @@ These credits are retained from the original OptiScaler README:
 - The DLSS2FSR community for its support.
 
 This project uses [FreeType](https://gitlab.freedesktop.org/freetype/freetype), licensed under the [FTL](https://gitlab.freedesktop.org/freetype/freetype/-/blob/master/docs/FTL.TXT). Other notices are in [Licenses](../Licenses).
+
+## NVFP4, INT8 and FP8 engine sets
+
+The three engine sets of the Kernels page run Neural Rendering's Model A on the host source of [wilsjo2's OptiScaler NR v0.10.3.2](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass), which is his work under GPL-3.0 (tag `v0.10.3.2`). That source is in `OptiScaler/dlssnr/engine_nvfp4/wilsjo/`, copied unchanged (`SOURCE.txt` there names the commit and every file's blob id); our plugin around it is `shim.cpp`. The kernels and weights come with his release and are not part of this project or its downloads: a set uses the `nvfp4` folder of his release, which the player puts into the OptiScaler folder, and the set's file list only checks it by size and CRC32. This project makes no claim about their licence.
 
 ## Upstream sponsorship
 

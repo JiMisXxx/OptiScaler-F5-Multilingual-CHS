@@ -125,6 +125,17 @@ int main()
         expect(Decide(f).why == Why::NoReading && !Decide(f).model, "reader on, no reading");
         expect(std::string(WhyText(Why::NoReading)).find("ModelSkinMask") == std::string::npos, "no-reading text does not tell to set the key");
         expect(std::string(WhyText(Why::NoReading)).find("reader") != std::string::npos, "no-reading text names the reader");
+        expect(std::string(WhyText(Why::NoReading)).find("below") == std::string::npos, "no-reading text points at no line that may not be there");
+        // the reader's state, from the box now / the value at start / whether it runs
+        expect(ReaderStateOf(true, true, true) == ReaderState::Running, "reader: running");
+        expect(ReaderStateOf(false, true, true) == ReaderState::Running, "reader: running with the box unticked since");
+        expect(ReaderStateOf(false, false, false) == ReaderState::BoxOff, "reader: box off, off at start");
+        expect(ReaderStateOf(true, false, false) == ReaderState::NeedsRestart, "reader: box on, but off at start");
+        expect(ReaderStateOf(true, true, false) == ReaderState::GaveUp, "reader: started on and gave up");
+        expect(ReaderStateOf(false, true, false) == ReaderState::GaveUp, "reader: gave up, box unticked since");
+        expect(std::string(WhyText(Why::TapOff, ReaderState::GaveUp)).find("restart the game to try again") != std::string::npos,
+               "reader that gave up: the text says restart to try again");
+        expect(std::string(WhyText(Why::TapOff, ReaderState::GaveUp)).find("fault") != std::string::npos, "...and why");
     }
     {
         // The held mask's age: moves once per call whatever the route; a long gap (NR off) forgets it; "Faces only" reads
@@ -157,7 +168,14 @@ int main()
                    Why::WrongGrid, Why::PassFailed })
         expect(WhyText(w) != nullptr && WhyText(w)[0] != 0, "every reason has words");
     expect(std::string(WhyText(Why::UnsupportedApi)).find("Direct3D 12") != std::string::npos, "api text says Direct3D 12");
-    expect(std::string(WhyText(Why::TapOff)).find("ModelSkinMask") != std::string::npos, "off text names the key");
+    // the menu's box, by its label (no ini key); with the box already on the text says restart and does not say to turn it on
+    expect(std::string(WhyText(Why::TapOff)).find("Read skin from the model") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("turn on") != std::string::npos &&
+               std::string(WhyText(Why::TapOff)).find("ModelSkinMask") == std::string::npos,
+           "off text names the box");
+    expect(std::string(WhyText(Why::TapOff, ReaderState::NeedsRestart)).find("restart") != std::string::npos &&
+               std::string(WhyText(Why::TapOff, ReaderState::NeedsRestart)).find("turn on") == std::string::npos,
+           "off text with the box on says restart only");
 
     std::printf(fails ? "nr_skin_mask_smoke: %d FAILED\n" : "nr_skin_mask_smoke: all passed\n", fails);
     return fails ? 1 : 0;

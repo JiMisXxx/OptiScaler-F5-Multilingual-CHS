@@ -73,6 +73,11 @@ class NativeProducer
     // Runs the consumer on `frame`, on `cmd`. True when it ran.
     using ApplyFn = std::function<bool(ID3D12GraphicsCommandList* cmd, const NativeFrame& frame)>;
 
+    // Runs the look on the finished picture (shaders/fakehdr), on `cmd`, after the picture is back in `pictureState`
+    // and before the consumer on it. True when it was applied.
+    using FakeHdrFn = std::function<bool(ID3D12GraphicsCommandList* cmd, ID3D12Resource* picture,
+                                         D3D12_RESOURCE_STATES pictureState, ColorSpace space)>;
+
     struct Options
     {
         bool apply = false;           // run the consumer (needs flow; depth is optional); off: flow and trust mask only
@@ -89,6 +94,11 @@ class NativeProducer
         // The depth is the game's own and depthTransform comes from its call's subrect (MotionSource=optical): a change
         // is the game's dynamic resolution, the same scene, so it resets nothing.
         bool gameDepth = false;
+        // The look on the finished picture (Fake HDR), when this producer is the one presenting it: NativeDriver
+        // passes it only then, and the producer runs it after the picture is back in its state and before the
+        // consumer on it. With it a parameter this file needs no Config and no shader backend, so
+        // tests/nr_native_producer_gpu.cpp builds as documented.
+        FakeHdrFn fakeHdr;
     };
 
     struct Result

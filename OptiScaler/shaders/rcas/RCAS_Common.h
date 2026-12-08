@@ -123,9 +123,12 @@ class RCAS_Common
     // The constant buffers are made with the size of InternalConstantsDA
     static_assert(sizeof(InternalConstantsBaba) <= sizeof(InternalConstantsDA));
 
+    static const char* OptiVariantName(int InVariant);
+
     void FillMotionConstants(InternalConstants& OutConstants, const RcasConstants& InConstants);
     void FillMotionConstants(InternalConstantsDA& OutConstants, const RcasConstants& InConstants);
     void FillMotionConstants(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants);
+    void FillMotionConstantsOpti(InternalConstantsBaba& OutConstants, const RcasConstants& InConstants);
 
   private:
     // Written by Dispatch, read by the present hooks

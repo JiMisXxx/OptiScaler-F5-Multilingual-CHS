@@ -89,6 +89,7 @@ bool IFeature_Dx11::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InContext,
             Bias = std::make_unique<Bias_Dx11>("Bias", InDevice);
         Magnifier = std::make_unique<Magnifier_Dx11>("Magnifier", InDevice);
         F5Lut = std::make_unique<F5Lut_Dx11>("F5LUT", InDevice);
+        FakeHdr = std::make_unique<FakeHdr_Dx11>("FakeHDR", InDevice);
 
         UpscalerTime = std::make_unique<GpuTime_Dx11>(InDevice);
     }
@@ -314,6 +315,38 @@ bool IFeature_Dx11::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Par
                                                      rcasConstants, (ID3D11Texture2D*) output, depth))
                                  {
                                      Config::Instance()->RcasEnabled.set_volatile_value(false);
+                                     return false;
+                                 }
+                                 return true;
+                             } });
+    }
+
+    // Fake HDR: look on the sharpened image, before the F5LUT grade. Works with SDR and linear HDR input.
+    if (FakeHdr != nullptr && Config::Instance()->FakeHdrEnabled.value_or_default())
+    {
+        auto settings = ClampFakeHdrSettings(Config::Instance()->FakeHdrPower.value_or_default(),
+                                             Config::Instance()->FakeHdrRadius1.value_or_default(),
+                                             Config::Instance()->FakeHdrRadius2.value_or_default());
+        settings.LinearInput = IsHdr();
+
+        pipeline.push_back({ // Setup
+                             [&](ID3D11Resource* nextOutput) -> ID3D11Resource*
+                             {
+                                 if (FakeHdr->CreateBufferResource(Device, nextOutput) && FakeHdr->CanRender())
+                                     return FakeHdr->Buffer();
+                                 return nullptr;
+                             },
+
+                             // Dispatch
+                             [&, settings](ID3D11Resource* input, ID3D11Resource* output) -> bool
+                             {
+                                 if (!FakeHdr->CanRender())
+                                     return true;
+
+                                 if (!FakeHdr->Dispatch(InDeviceContext, (ID3D11Texture2D*) input,
+                                                        (ID3D11Texture2D*) output, settings))
+                                 {
+                                     Config::Instance()->FakeHdrEnabled.set_volatile_value(false);
                                      return false;
                                  }
                                  return true;
@@ -574,6 +607,12 @@ void IFeature_Dx11::ReadDetailedGpuTimes(void* deviceContextVoid, std::vector<De
         if (auto f5LutTime = F5Lut->ReadGpuTime(deviceContext))
             detailedGpuTimes.emplace_back(DetailedGpuTime { F5Lut->Name(), f5LutTime.value(), false });
     }
+
+    if (FakeHdr != nullptr)
+    {
+        if (auto fakeHdrTime = FakeHdr->ReadGpuTime(deviceContext))
+            detailedGpuTimes.emplace_back(DetailedGpuTime { FakeHdr->Name(), fakeHdrTime.value(), false });
+    }
 }
 
 IFeature_Dx11::~IFeature_Dx11()
@@ -586,4 +625,5 @@ IFeature_Dx11::~IFeature_Dx11()
     RCAS.reset();
     Bias.reset();
     F5Lut.reset();
+    FakeHdr.reset();
 }

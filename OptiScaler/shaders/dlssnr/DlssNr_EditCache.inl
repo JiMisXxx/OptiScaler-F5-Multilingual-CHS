@@ -473,6 +473,14 @@ void EndFrame(ID3D12GraphicsCommandList* cmdList)
         t->Write(cmdList);
 }
 
+// A frame the model did not run for although the cache planned it (the per-region look refused it): the cadence starts
+// over, so nothing is treated as an anchor and the next frame is a refresh. (The anchor and carried edit are only ever
+// written by AfterResolve, which a refused frame never reaches.)
+void Forget()
+{
+    cadence.Drop();
+}
+
 void Release()
 {
     for (Tex* t : AllTextures)

@@ -489,6 +489,16 @@ class Filter
         entries_.clear();
     }
 
+    // A different kernel set was latched: the kernels are learned again, so what turned Reuse off for the old ones is
+    // forgotten (it is safe: nothing kept is trusted, and a copy that cannot be recorded turns it off again)
+    void Reenable()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.clear();
+        reason_.clear();
+        disabled_ = false;
+    }
+
     bool Disabled() const { return disabled_; }
     KernelSet LastSet() const { return lastSet_; } // the kernel set of the last ViT run seen (the copy's, during a copy)
     unsigned long long Computed() const { return computed_; }

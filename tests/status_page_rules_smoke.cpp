@@ -93,6 +93,7 @@ int main()
     CHECK(Is(NrModelText(1, "", ""), "Preset A (main)"));
     CHECK(Is(NrModelText(2, "", "StrongB-NBA1"), "Preset B (small), weights A: stock, B: StrongB-NBA1"));
     CHECK(Is(NrModelText(9, "", ""), "DLL's choice"));
+    CHECK(Is(NrModelText(2, "", "StrongB", "", "file damaged"), "Preset B (small), weights A: stock, B: StrongB (not in use: file damaged)"));
     CHECK(Is(NrPassesText(1, 1.0f), "1 pass, working scale 1.00"));
     CHECK(Is(NrPassesText(3, 0.85f), "3 passes, working scale 0.85"));
     CHECK(Is(NrPlacementText(false, false, false), "After Super Resolution"));

@@ -57,6 +57,20 @@ int main()
     check(CanonicalColourFormat(kRgba16f, true) == kRgba16f, "after a flip RGBA16F stays");
     check(CanonicalColourFormat(kBgra8, true) == kRgba8 && CanonicalColourFormat(kRgb10a2, true) == kRgb10a2,
           "the flag moves nothing else");
+    // The NVFP4 engine reads only RGBA16F, RGBA8 and R10G10B10A2: any other colour format goes through RGBA16F
+    check(CanonicalColourFormat(kR11g11b10, false, true) == kRgba16f, "engine: R11G11B10F gets RGBA16F at once");
+    check(CanonicalColourFormat(kBgrx8, false, true) == kRgba16f, "engine: a format it cannot read gets RGBA16F");
+    check(CanonicalColourFormat(kRgba16f, false, true) == kRgba16f && CanonicalColourFormat(kRgba8, false, true) == kRgba8 &&
+              CanonicalColourFormat(kRgb10a2, false, true) == kRgb10a2,
+          "engine: the three it reads stay");
+    check(CanonicalColourFormat(kBgra8, false, true) == kRgba8, "engine: BGRA8 still moves to RGBA8");
+    // typeless and sRGB 8-bit colour (RGBA and BGRA) are not readable by the engine: RGBA16F surfaces
+    const int typelessOrSrgb[] = { 27, 29, 90, 91 };
+    for (const int f : typelessOrSrgb)
+        check(CanonicalColourFormat(f, false, true) == kRgba16f, "engine: typeless / sRGB 8-bit gets RGBA16F");
+    for (const int f : typelessOrSrgb)
+        check(CanonicalColourFormat(f, false, false) != kRgba16f, "no engine: typeless / sRGB 8-bit keeps its family");
+    check(CanonicalColourFormat(kR11g11b10, false, false) == kR11g11b10, "no engine: nothing changes");
     {
         const int a = CanonicalColourFormat(kRgba16f, true), b = CanonicalColourFormat(kR11g11b10, true);
         check(!SurfacesStale(a, b, a, b) && !SurfacesStale(b, a, b, a), "after the flip, 10 <-> 26 keeps the model");
