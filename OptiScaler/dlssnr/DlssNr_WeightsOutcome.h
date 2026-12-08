@@ -3,6 +3,8 @@
 // and the Status page say it in plain words. Plain rules, no Windows calls, so tests/nr_weights_diff_smoke.cpp runs
 // them.
 
+#include "DlssNr_Tr.h"
+
 namespace DlssNr::WeightsOutcome
 {
 enum class Kind : int
@@ -27,24 +29,25 @@ inline const char* MenuLine(Kind k)
     switch (k)
     {
     case Kind::NoFile:
-        return "Not in use: the set has no file made for this nvngx_dlssnr.dll. The DLL's own weights run.";
+        return Tr::Text(
+            "Not in use: the set has no file made for this nvngx_dlssnr.dll. The DLL's own weights run.");
     case Kind::OtherDll:
-        return "Not in use: this nvngx_dlssnr.dll has other weights than the set was made for. The DLL's own weights "
-               "run.";
+        return Tr::Text("Not in use: this nvngx_dlssnr.dll has other weights than the set was made for. The DLL's own "
+                        "weights run.");
     case Kind::Damaged:
-        return "Not in use: the file is damaged. The DLL's own weights run.";
+        return Tr::Text("Not in use: the file is damaged. The DLL's own weights run.");
     case Kind::NewerFormat:
-        return "Not in use: the file was made for a newer OptiScaler. The DLL's own weights run.";
+        return Tr::Text("Not in use: the file was made for a newer OptiScaler. The DLL's own weights run.");
     case Kind::CannotUnpack:
-        return "Not in use: this system cannot unpack the file (Windows 8 or newer is needed). The DLL's own weights "
-               "run.";
+        return Tr::Text("Not in use: this system cannot unpack the file (Windows 8 or newer is needed). The DLL's own "
+                        "weights run.");
     case Kind::OutOfMemory:
-        return "Not in use: not enough memory to load the set. The DLL's own weights run.";
+        return Tr::Text("Not in use: not enough memory to load the set. The DLL's own weights run.");
     case Kind::Unreadable:
-        return "Not in use: the file could not be read. The DLL's own weights run.";
+        return Tr::Text("Not in use: the file could not be read. The DLL's own weights run.");
     case Kind::NoModel:
-        return "Not in use: this nvngx_dlssnr.dll has no Preset B model (version 310.9.16 is needed). The DLL's own "
-               "weights run.";
+        return Tr::Text("Not in use: this nvngx_dlssnr.dll has no Preset B model (version 310.9.16 is needed). The "
+                        "DLL's own weights run.");
     default:
         return "";
     }
@@ -56,21 +59,21 @@ inline const char* ShortText(Kind k)
     switch (k)
     {
     case Kind::NoFile:
-        return "no file for this DLL";
+        return Tr::Text("no file for this DLL");
     case Kind::OtherDll:
-        return "made for another DLL";
+        return Tr::Text("made for another DLL");
     case Kind::Damaged:
-        return "file damaged";
+        return Tr::Text("file damaged");
     case Kind::NewerFormat:
-        return "file from a newer OptiScaler";
+        return Tr::Text("file from a newer OptiScaler");
     case Kind::CannotUnpack:
-        return "cannot unpack";
+        return Tr::Text("cannot unpack");
     case Kind::OutOfMemory:
-        return "not enough memory";
+        return Tr::Text("not enough memory");
     case Kind::Unreadable:
-        return "file unreadable";
+        return Tr::Text("file unreadable");
     case Kind::NoModel:
-        return "this DLL has no Preset B model";
+        return Tr::Text("this DLL has no Preset B model");
     default:
         return "";
     }

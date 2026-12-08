@@ -1,4 +1,6 @@
 #pragma once
+
+#include "DlssNr_Tr.h"
 // Engine sets: a folder in OptiScaler\nr_kernels whose set.txt says engine=nvfp4, engine=int8 or engine=fp8 is not
 // applied to the model DLL by the forwarder. It holds its own plugin DLL that runs Model A for the passes on Preset A.
 // The kind (what the engine computes in) decides which GPU may run it, whether the ViT bottleneck can be reused and the
@@ -497,7 +499,7 @@ inline SetPaths PathsFor(const Manifest& m, const std::filesystem::path& setDir,
     return p;
 }
 
-inline std::string HostRelease(const Manifest& m) { return "wilsjo2's OptiScaler NR " + m.hostVersion; }
+inline std::string HostRelease(const Manifest& m) { return Tr::Fmt("wilsjo2's OptiScaler NR %s", m.hostVersion.c_str()); }
 
 // What the Kernels page says about a folder set whose folder is not right (empty when it is, or for a set with its own
 // files)
@@ -508,10 +510,10 @@ inline std::string FilesFromLine(const Manifest& m, FilesState state)
     // His zip also holds OptiScaler.dll, OptiScaler.ini and libxess_fg.dll: unzipped over the game it would replace
     // this build, so the line says to copy the one folder only
     if (state == FilesState::MissingFolder)
-        return "Needs " + HostRelease(m) + ": copy only its OptiScaler\\" + m.filesFrom +
-               " folder into your OptiScaler folder";
-    return "The " + m.filesFrom + " folder is another version: this set needs " + HostRelease(m) +
-           " (copy only its OptiScaler\\" + m.filesFrom + " folder)";
+        return Tr::Fmt("Needs %s: copy only its OptiScaler\\%s folder into your OptiScaler folder",
+                       HostRelease(m).c_str(), m.filesFrom.c_str());
+    return Tr::Fmt("The %s folder is another version: this set needs %s (copy only its OptiScaler\\%s folder)",
+                   m.filesFrom.c_str(), HostRelease(m).c_str(), m.filesFrom.c_str());
 }
 
 // Why the engine cannot run on this GPU, by its name and vendor ("RTX 20", "RTX 30", "RTX 40", "GTX", "a non-NVIDIA
@@ -552,7 +554,7 @@ inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::
 // The card reason of a set that can never run on this GPU, as the Kernels page says it (grey reason and status line)
 inline std::string GpuLine(Kind kind, const std::string& refusal)
 {
-    return std::string(KindLabel(kind)) + " needs " + KindGpuNeed(kind) + " (this is " + refusal + ")";
+    return Tr::Fmt("%s needs %s (this is %s)", Tr::Text(KindLabel(kind)), Tr::Text(KindGpuNeed(kind)), refusal.c_str());
 }
 
 // The plugin of a set was loaded: does it know its kind? `setKind` is its nr_engine_set_kind (null = the plugin has
@@ -563,12 +565,14 @@ inline std::string CheckPluginKind(Kind kind, int (*setKind)(int), const char* (
     if (setKind == nullptr)
         return kind == Kind::Nvfp4
                    ? std::string()
-                   : dllName + " is too old for " + KindLabel(kind) + ". Copy the nr_kernels folder again";
+                   : Tr::Fmt("%s is too old for %s. Copy the nr_kernels folder again", dllName.c_str(),
+                             Tr::Text(KindLabel(kind)));
     if (setKind((int) kind) != 0)
         return {};
     const char* text = error ? error() : nullptr;
-    return dllName +
-           (text != nullptr && *text != 0 ? std::string(": ") + text : std::string(" cannot run ") + KindLabel(kind));
+    return text != nullptr && *text != 0
+               ? Tr::Fmt("%s: %s", dllName.c_str(), text)
+               : Tr::Fmt("%s cannot run %s", dllName.c_str(), Tr::Text(KindLabel(kind)));
 }
 
 // The plugin of a set that names a host release must answer the same one: a list from one release with a plugin from
@@ -582,7 +586,7 @@ inline std::string CheckHostVersion(const std::string& wanted, const char* (*ver
     const char* have = version ? version() : nullptr;
     if (have != nullptr && wanted == have)
         return {};
-    return dllName + " is not the build this set was made for. Copy the nr_kernels folder again";
+    return Tr::Fmt("%s is not the build this set was made for. Copy the nr_kernels folder again", dllName.c_str());
 }
 
 // What the engine plugin or the host says when a feature could not be made, in plain words (after "Base is running: ")
@@ -599,15 +603,16 @@ inline std::string ReasonText(const std::string& raw, Kind kind = Kind::Nvfp4)
     // The driver's own entry points missing is an old driver; an NVAPI call that failed is not (it could be anything),
     // and a decimal HRESULT 2147942414 is 0x8007000E, out of memory
     if (has("entry points") || has("cuda-on-d3d12"))
-        return "the GPU driver is too old for " + label + ". Update the driver";
+        return Tr::Fmt("the GPU driver is too old for %s. Update the driver", label.c_str());
     if (has("memory") || has("e_outofmemory") || has("0x8007000e") || has("2147942414"))
-        return "not enough free GPU memory for " + label;
+        return Tr::Fmt("not enough free GPU memory for %s", label.c_str());
     if (has("allocation limit"))
-        return "too many different Model resolutions were tried for " + label;
+        return Tr::Fmt("too many different Model resolutions were tried for %s", label.c_str());
     if (has("nvapi status"))
-        return "the GPU driver refused an " + label + " call (" + std::string(Trim(raw.substr(0, 120))) + ")";
+        return Tr::Fmt("the GPU driver refused an %s call (%s)", label.c_str(),
+                       std::string(Trim(raw.substr(0, 120))).c_str());
     if (has("no kernels") || has("sm_") || has("architecture"))
-        return "this GPU has no " + label + " kernels";
+        return Tr::Fmt("this GPU has no %s kernels", label.c_str());
     std::string text = raw;
     const std::string tail = " Nothing was shown.";
     const size_t cut = text.find(tail);
@@ -615,7 +620,7 @@ inline std::string ReasonText(const std::string& raw, Kind kind = Kind::Nvfp4)
         text.erase(cut, tail.size());
     while (!text.empty() && (text.back() == ' ' || text.back() == '\n' || text.back() == '\r'))
         text.pop_back();
-    return text.empty() ? label + " could not start" : text;
+    return text.empty() ? Tr::Fmt("%s could not start", label.c_str()) : text;
 }
 
 // Which passes the engine runs: Preset A (1) of a set that is latched and ready. Every other pass runs the DLL's own
@@ -639,12 +644,12 @@ inline bool AnyPassUsesEngine(bool engineSetLatched, bool engineReady, unsigned 
 inline std::string PresetName(unsigned preset)
 {
     if (preset == 0)
-        return "Default";
+        return Tr::Text("Default");
     if (preset == 1)
-        return "Preset A";
+        return Tr::Text("Preset A");
     if (preset == 2)
-        return "Preset B";
-    return "Preset " + std::to_string(preset);
+        return Tr::Text("Preset B");
+    return Tr::Fmt("Preset %s", std::to_string(preset).c_str());
 }
 
 // One line per pass that does not run on the engine ("Pass 2 uses Preset B: the DLL's own kernels run for it")
@@ -653,8 +658,8 @@ inline std::vector<std::string> PassLines(const std::vector<unsigned>& presets)
     std::vector<std::string> lines;
     for (size_t i = 0; i < presets.size(); ++i)
         if (presets[i] != 1)
-            lines.push_back("Pass " + std::to_string(i + 1) + " uses " + PresetName(presets[i]) +
-                            ": the DLL's own kernels run for it");
+            lines.push_back(Tr::Fmt("Pass %s uses %s: the DLL's own kernels run for it",
+                                    std::to_string(i + 1).c_str(), PresetName(presets[i]).c_str()));
     return lines;
 }
 
@@ -862,9 +867,10 @@ struct EngineInput
 inline std::string ReuseLine(Kind kind)
 {
     if (KindHasReuse(kind))
-        return "Reuse bottleneck: follows Performance > Reuse (every 2nd frame at most), with this set too.";
-    return std::string("Reuse bottleneck: not available with ") + KindLabel(kind) +
-           " (every frame runs the whole model).";
+        return Tr::Text(
+            "Reuse bottleneck: follows Performance > Reuse (every 2nd frame at most), with this set too.");
+    return Tr::Fmt("Reuse bottleneck: not available with %s (every frame runs the whole model).",
+                   Tr::Text(KindLabel(kind)));
 }
 
 struct EngineStatus
@@ -879,40 +885,45 @@ inline EngineStatus StatusFor(const EngineInput& in)
     if (!in.manifestOk)
     {
         if (in.manifestNewer)
-            return { "Base is running: this set needs a newer OptiScaler", 2, false };
-        return { "Base is running: the set's files are damaged. Copy the nr_kernels folder again", 2, true };
+            return { Tr::Text("Base is running: this set needs a newer OptiScaler"), 2, false };
+        return { Tr::Text("Base is running: the set's files are damaged. Copy the nr_kernels folder again"), 2, true };
     }
     if (!in.gpuRefusal.empty())
-        return { "Base is running: " + GpuLine(in.kind, in.gpuRefusal), 2, false };
+        return { Tr::Fmt("Base is running: %s", GpuLine(in.kind, in.gpuRefusal).c_str()), 2, false };
     if (!in.filesRefusal.empty())
-        return { in.filesRefusal + ". Base is running.", 2, true };
+        return { Tr::Fmt("%s. Base is running.", in.filesRefusal.c_str()), 2, true };
     if (in.checking)
-        return { "Checking files: " + std::to_string(in.checkedBytes >> 20) + " of " +
-                     std::to_string((in.totalBytes + (1u << 20) - 1) >> 20) + " MB",
+        return { Tr::Fmt("Checking files: %s of %s MB",
+                         std::to_string(in.checkedBytes >> 20).c_str(),
+                         std::to_string((in.totalBytes + (1u << 20) - 1) >> 20).c_str()),
                  0, false };
     if (!in.damagedFile.empty() && !in.filesFrom.empty())
-        return { "Base is running: " + in.damagedFile +
-                     " is not the one this set expects (another version, or damaged). Put the " + in.filesFrom +
-                     " folder from wilsjo2's OptiScaler NR " + in.hostVersion + " there again (copy only that folder)",
+        return { Tr::Fmt("Base is running: %s is not the one this set expects (another version, or damaged). Put the %s "
+                         "folder from wilsjo2's OptiScaler NR %s there again (copy only that folder)",
+                         in.damagedFile.c_str(), in.filesFrom.c_str(), in.hostVersion.c_str()),
                  2, true };
     if (!in.damagedFile.empty())
-        return { "Base is running: " + in.damagedFile + " is damaged. Copy the nr_kernels folder again", 2, true };
+        return { Tr::Fmt("Base is running: %s is damaged. Copy the nr_kernels folder again", in.damagedFile.c_str()),
+                 2, true };
     if (in.dllFailed && !in.dllReason.empty())
-        return { "Base is running: " + in.dllReason, 2, true };
+        return { Tr::Fmt("Base is running: %s", in.dllReason.c_str()), 2, true };
     if (in.dllFailed)
-        return { "Base is running: " + in.dllName + " is missing or would not load. Copy the nr_kernels folder again",
+        return { Tr::Fmt("Base is running: %s is missing or would not load. Copy the nr_kernels folder again",
+                         in.dllName.c_str()),
                  2, true };
     // A create that failed is not tried again until the player asks (the status keeps the reason; an unreadable one
     // falls back to the generic words)
     if (in.failedEarlier)
         return { in.createReason.empty()
-                     ? std::string("Base is running: ") + KindLabel(in.kind) + " did not start properly last time."
-                     : "Base is running: " + ReasonText(in.createReason, in.kind),
+                     ? Tr::Fmt("Base is running: %s did not start properly last time.", KindLabel(in.kind))
+                     : Tr::Fmt("Base is running: %s", ReasonText(in.createReason, in.kind).c_str()),
                  2, true };
     if (in.featureBuilt && !in.anyPassOnEngine)
-        return { std::string("No pass runs Preset A: ") + KindLabel(in.kind) + " is not used", 2, false };
+        return { Tr::Fmt("No pass runs Preset A: %s is not used", KindLabel(in.kind)), 2, false };
     if (!in.featureBuilt || !in.engineRunning)
-        return { "Restarting Neural Rendering", 0, false };
-    return { "Active: " + in.name + (in.gpuName.empty() ? std::string() : " on " + in.gpuName), 1, false };
+        return { Tr::Text("Restarting Neural Rendering"), 0, false };
+    return { in.gpuName.empty() ? Tr::Fmt("Active: %s", in.name.c_str())
+                                : Tr::Fmt("Active: %s on %s", in.name.c_str(), in.gpuName.c_str()),
+             1, false };
 }
 } // namespace DlssNr::EngineRules

@@ -1,4 +1,7 @@
 #pragma once
+
+#include "DlssNr_Tr.h"
+
 // Live kernel sets: [DlssNr] KernelSet = the folder name of a set in OptiScaler\nr_kernels, empty or
 // "auto" = Base, the model DLL's own kernels. Plain rules, no config and no ImGui, so tests/nr_kernel_set_smoke.cpp
 // runs them: which folder names are accepted, which folders are listed, when the Kernels page shows, the rebuild key
@@ -225,6 +228,7 @@ struct Reason
 {
     std::string text;
     bool retry = false; // reading the files again may help
+    bool apiOnly = false; // the reason is "DirectX 12 only" (the status line adds it without the Base prefix)
 };
 
 inline Reason PlainReason(const std::string& raw, int sm)
@@ -235,26 +239,29 @@ inline Reason PlainReason(const std::string& raw, int sm)
     if (has("no code for this GPU"))
     {
         const std::string gen = GpuGeneration(sm);
-        return { "this GPU has no kernels in this set" + (gen.empty() ? std::string() : " (" + gen + ")"), false };
+        std::string suffix;
+        if (!gen.empty())
+            suffix = Tr::Fmt(" (%s)", gen.c_str());
+        return { Tr::Fmt("this GPU has no kernels in this set%s", suffix.c_str()), false };
     }
     if (has("another model DLL build"))
-        return { "this set was made for another build of the model DLL", false };
+        return { Tr::Text("this set was made for another build of the model DLL"), false };
     if (has("not the known base") || has("unexpected bytes") || has("SizeofResource") || has("weights hook"))
-        return { "kernel sets need a model DLL with plain FP16 kernels (used by some modified DLSS-NR DLLs), version "
-                 "310.9.16",
+        return { Tr::Text("kernel sets need a model DLL with plain FP16 kernels (used by some modified DLSS-NR DLLs), "
+                          "version 310.9.16"),
                  false };
     if (has("is damaged") || has("has the wrong size") || has("is missing") || has("could not be read"))
-        return { file + " is damaged. Copy the nr_kernels folder again", true };
+        return { Tr::Fmt("%s is damaged. Copy the nr_kernels folder again", file.c_str()), true };
     if (has("set.txt") || has("manifest") || has("outside the pack") || has("not a kernel container") ||
         has("not usable"))
-        return { "the set's files are damaged. Copy the nr_kernels folder again", true };
+        return { Tr::Text("the set's files are damaged. Copy the nr_kernels folder again"), true };
     if (has("Vulkan") || has("D3D11"))
-        return { "Kernel sets work in DirectX 12 games only", false };
+        return { Tr::Text("Kernel sets work in DirectX 12 games only"), false, true };
     if (has("not enough memory") || has("within 2 GB"))
-        return { "not enough free memory for this set", false };
+        return { Tr::Text("not enough free memory for this set"), false };
     if (has("CUDA") || has("adapter is not"))
-        return { "the GPU's architecture could not be read", false };
-    return { raw.empty() ? std::string("the set could not be applied") : raw, false };
+        return { Tr::Text("the GPU's architecture could not be read"), false };
+    return { raw.empty() ? Tr::Text("the set could not be applied") : raw, false };
 }
 
 struct Status
@@ -309,58 +316,65 @@ inline Status StatusFor(const StatusInput& in)
 {
     const std::string want = Effective(in.configured);
     if (!IsBase(in.configured) && want.empty())
-        return { "'" + in.configured + "' is not a plain folder name. Base is running.", Severity::Warning };
+        return { Tr::Fmt("'%s' is not a plain folder name. Base is running.", in.configured.c_str()),
+                 Severity::Warning };
     // An engine set needs none of the forwarder's kernel set exports (Preset B passes still use the forwarder as it is)
     if (in.forwarderOld && !want.empty() && !in.engineSet)
-        return { "Base is running: the forwarder (nvngx.dll_dlssnr.dll) is too old for kernel sets. Copy the one from "
-                 "this build.",
+        return { Tr::Text("Base is running: the forwarder (nvngx.dll_dlssnr.dll) is too old for kernel sets. Copy the "
+                          "one from this build."),
                  Severity::Warning };
     if (in.hostForwarderOld && in.hostKernels && !want.empty())
         return {
-            "Base is running: the forwarder (nvngx.dll_dlssnr.dll) is too old to edit Base. Copy the one from this "
-            "build.",
+            Tr::Text("Base is running: the forwarder (nvngx.dll_dlssnr.dll) is too old to edit Base. Copy the one from "
+                     "this build."),
             Severity::Warning
         };
     if (!in.reachesModel && !want.empty())
-        return { "Kernel sets work in DirectX 12 games only; Base is running", Severity::Warning };
+        return { Tr::Text("Kernel sets work in DirectX 12 games only; Base is running"), Severity::Warning };
     // A set a dead session did not get through (DlssNr_SafeStart.h): only Try again (or another recipe) lets it run
     if (in.heldBack && !want.empty())
-        return { "Base is running: " + want + " did not start properly. Pick Try again to run it once more.",
+        return { Tr::Fmt("Base is running: %s did not start properly. Pick Try again to run it once more.",
+                         want.c_str()),
                  Severity::Warning, true };
     if (!in.nrOn)
     {
         if (want.empty())
-            return { "Base: the DLL's own kernels", Severity::Normal };
+            return { Tr::Text("Base: the DLL's own kernels"), Severity::Normal };
         // A set that cannot run here (its folder is missing, the card is too old) must not be offered as one to turn on
         if (!in.greyReason.empty())
-            return { "Chosen: " + want + ". " + in.greyReason + ". Base runs instead.", Severity::Warning };
-        return { "Chosen: " + want + ". Turn on Neural Rendering to use it.", Severity::Normal };
+            return { Tr::Fmt("Chosen: %s. %s. Base runs instead.", want.c_str(), in.greyReason.c_str()),
+                     Severity::Warning };
+        return { Tr::Fmt("Chosen: %s. Turn on Neural Rendering to use it.", want.c_str()), Severity::Normal };
     }
     const std::string latched = Effective(in.latched);
     if (want != latched)
-        return { "Chosen: " + want + ". Turn Neural Rendering off and on to use it.", Severity::Normal };
+        return { Tr::Fmt("Chosen: %s. Turn Neural Rendering off and on to use it.", want.c_str()), Severity::Normal };
     if (latched.empty())
-        return { "Base: the DLL's own kernels", Severity::Normal };
+        return { Tr::Text("Base: the DLL's own kernels"), Severity::Normal };
     if (in.engineSet)
     {
         const EngineRules::EngineStatus e = EngineRules::StatusFor(in.engine);
         return { e.text, (Severity) e.severity, e.retry };
     }
     if (!in.featureBuilt || in.builtWith != latched)
-        return { "Restarting Neural Rendering", Severity::Normal };
+        return { Tr::Text("Restarting Neural Rendering"), Severity::Normal };
     if (in.createFailed)
-        return { "Neural Rendering did not start with " + latched +
-                     ". Turn it off, choose another set or Base, and turn it on again.",
+        return { Tr::Fmt("Neural Rendering did not start with %s. Turn it off, choose another set or Base, and turn it "
+                         "on again.",
+                         latched.c_str()),
                  Severity::Error };
     if (in.state == 1)
     {
-        Status s { "Active: " + latched + (in.gpu.empty() ? std::string() : " on " + in.gpu), Severity::Good };
+        Status s { in.gpu.empty() ? Tr::Fmt("Active: %s", latched.c_str())
+                                  : Tr::Fmt("Active: %s on %s", latched.c_str(), in.gpu.c_str()),
+                   Severity::Good };
         if (IsRtx50(in.sm) && !in.hostKernels)
-            s.note = "This set is slower than Base on RTX 50";
+            s.note = Tr::Text("This set is slower than Base on RTX 50");
         return s;
     }
     if (in.state == -2)
-        return { "Base is running: the model DLL could not be put back after an earlier set. Restart the game.",
+        return { Tr::Text("Base is running: the model DLL could not be put back after an earlier set. Restart the "
+                          "game."),
                  Severity::Error };
     if (in.state == -3)
     {
@@ -368,16 +382,18 @@ inline Status StatusFor(const StatusInput& in)
         if (!in.reason.empty())
         {
             const Reason r = PlainReason(in.reason, in.sm);
-            return { "Base is running: " + r.text, Severity::Warning, true };
+            return { Tr::Fmt("Base is running: %s", r.text.c_str()), Severity::Warning, true };
         }
-        return { "Base is running: this set did not start properly.", Severity::Warning, true };
+        return { Tr::Text("Base is running: this set did not start properly."), Severity::Warning, true };
     }
     if (in.state == -1)
     {
         const Reason r = PlainReason(in.reason, in.sm);
-        const bool api = r.text.rfind("Kernel sets work", 0) == 0;
-        return { api ? r.text + "; Base is running" : "Base is running: " + r.text, Severity::Warning, r.retry };
+        const bool api = r.apiOnly;
+        return { api ? Tr::Fmt("%s; Base is running", r.text.c_str())
+                     : Tr::Fmt("Base is running: %s", r.text.c_str()),
+                 Severity::Warning, r.retry };
     }
-    return { "Restarting Neural Rendering", Severity::Normal };
+    return { Tr::Text("Restarting Neural Rendering"), Severity::Normal };
 }
 } // namespace DlssNr::KernelSetRules
