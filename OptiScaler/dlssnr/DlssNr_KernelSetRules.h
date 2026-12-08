@@ -50,17 +50,31 @@ struct Folder
 {
     std::string name;
     bool hasManifest = false; // set.txt is in it
+    bool hostPack = false;    // set.txt says host_kernels=1: the Parts table of Base, not a set to choose
 };
 
-// The sets the dropdown lists: valid folder names that hold a manifest, sorted
+// The sets the dropdown lists: valid folder names that hold a manifest, sorted. Base is the empty choice, so its pack
+// (host_kernels) is not listed; "My Base", the copy an edit writes, is.
 inline std::vector<std::string> List(const std::vector<Folder>& folders)
 {
     std::vector<std::string> names;
     for (const auto& f : folders)
-        if (f.hasManifest && ValidName(f.name))
+        if (f.hasManifest && !f.hostPack && ValidName(f.name))
             names.push_back(f.name);
     std::sort(names.begin(), names.end());
     return names;
+}
+
+inline bool HasHostPack(const std::vector<Folder>& folders)
+{
+    return std::any_of(folders.begin(), folders.end(),
+                       [](const Folder& f) { return f.hasManifest && f.hostPack && ValidName(f.name); });
+}
+
+// What PageVisible counts as a set: the listed ones, and the Base pack (its table is on the page)
+inline size_t PageSetCount(const std::vector<Folder>& folders)
+{
+    return List(folders).size() + (HasHostPack(folders) ? 1 : 0);
 }
 
 // The listed folder a chosen name means (folders are compared the way Windows does), or empty
@@ -229,6 +243,7 @@ struct StatusInput
     int sm = 0;                      // the GPU architecture the forwarder checked (0 = not yet)
     std::string gpu;                 // the adapter's name, for "Active: V8b on <gpu>"
     std::string builtWith;           // the kernel set the last create was asked for (empty = Base)
+    bool hostKernels = false;        // the latched set runs the DLL's own kernels ("My Base")
     bool featureBuilt = false;       // a create has run since the game started
     bool createFailed = false;       // the last create returned no feature
     bool engineSet = false;          // the latched set is an engine set (its own plugin, DlssNr_EngineRules.h)
@@ -282,7 +297,7 @@ inline Status StatusFor(const StatusInput& in)
     if (in.state == 1)
     {
         Status s { "Active: " + latched + (in.gpu.empty() ? std::string() : " on " + in.gpu), Severity::Good };
-        if (IsRtx50(in.sm))
+        if (IsRtx50(in.sm) && !in.hostKernels)
             s.note = "This set is slower than Base on RTX 50";
         return s;
     }

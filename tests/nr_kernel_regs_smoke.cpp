@@ -358,6 +358,14 @@ int main()
         CHECK(PartOfEntry(6, "cc_cb_clear", true) == -1);
     }
 
+    // the words of a locked part
+    {
+        CHECK(std::string(HostLockReason(120, 0, true)).empty() && std::string(HostLockReason(89, 3, true)).empty());
+        CHECK(std::string(HostLockReason(120, 0, false)).rfind("Locked on RTX 50", 0) == 0);
+        CHECK(std::string(HostLockReason(89, 0, false)) == "No source for these kernels on this GPU.");
+        CHECK(std::string(HostLockReason(120, 3, false)) == "No source for these kernels on this GPU.");
+    }
+
     // the plan of a host_kernels set: the fp8 kernels of the edited part; the compile cache keys of V7 / V8 are unchanged
     {
         std::vector<KernelInfo> infos = {
@@ -575,6 +583,8 @@ int main()
         const auto r = ParseRecipe("format=1\nname=My V8c\nbased_on=V8c\nreg.swin_256=as86\nreg.vit=as75\nreg.swin_64=as120\n");
         CHECK(r.ok && r.src[4] == 86 && r.src[6] == 75 && r.src[2] == 120);
         CHECK(r.regs[4] == 0 && r.HasEdits());
+        const auto ada = ParseRecipe("format=1\nname=My Base\nbased_on=Base\nreg.vit=as89\n");
+        CHECK(ada.ok && ada.src[6] == 89 && ada.regs[6] == 0);
         CHECK(!ParseRecipe("format=1\nname=a\nbased_on=V8c\nreg.vit=as99\n").ok);
         CHECK(!ParseRecipe("format=1\nname=a\nbased_on=V8c\nreg.vit=AS86\n").ok);
         // a number after a source replaces it, and the other way round

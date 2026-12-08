@@ -61,6 +61,19 @@ int main()
     CHECK(names.size() == 2 && names[0] == "V7" && names[1] == "V8");
     CHECK(Listed(names, "v8") == "V8" && Listed(names, "V7") == "V7" && Listed(names, "V9").empty());
 
+    // The Base pack (host_kernels) is the page's own table of Base's kernels, not a set the list offers; with only it the
+    // page still shows (the table of Base is on it)
+    {
+        std::vector<Folder> withBase { { "V8", true }, { "Base", true, true }, { "My Base", true } };
+        const auto listed = List(withBase);
+        CHECK(listed.size() == 2 && listed[0] == "My Base" && listed[1] == "V8");
+        CHECK(HasHostPack(withBase) && !HasHostPack(folders));
+        CHECK(PageSetCount(withBase) == 3 && PageSetCount(folders) == 2);
+        const std::vector<Folder> only { { "Base", true, true } };
+        CHECK(List(only).empty() && PageSetCount(only) == 1 && PageVisible(true, PageSetCount(only), ""));
+        CHECK(!PageVisible(true, PageSetCount({}), ""));
+    }
+
     // Page visibility: needs the exports and a set, but a chosen set keeps it even with an old forwarder
     CHECK(!PageVisible(false, 3, ""));
     CHECK(!PageVisible(true, 0, ""));
@@ -151,6 +164,8 @@ int main()
     CHECK(StatusFor(in).note.empty());
     in.sm = 120; // RTX 50 runs FP8 natively
     CHECK(StatusFor(in).note == "This set is slower than Base on RTX 50");
+    in.hostKernels = true; // "My Base" runs the DLL's own kernels: nothing slower than Base to say
+    CHECK(StatusFor(in).note.empty() && StatusFor(in).severity == Severity::Good);
     in = Active();
     in.builtWith = "V8"; // the last create was for another set: not "Active"
     CHECK(StatusFor(in).severity != Severity::Good && StatusFor(in).text == "Restarting Neural Rendering");

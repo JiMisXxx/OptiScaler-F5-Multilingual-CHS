@@ -90,6 +90,7 @@ const KernelWeights* g_kernel = nullptr; // set while a kernel set is applied
 int g_kernelServed[2] = { 0, 0 }; // per model under the applied set: 0 not read, 1 the set's own weights, 2 a chosen
                                   // weights set, 3 own because the chosen set has no usable file
 bool g_kernelChosen = false;      // the host chose a kernel set
+bool g_hostKernels = false; // the chosen set runs the model DLL's own kernels (host_kernels): its weights are Base's
 bool g_createWindow = false;      // a create with a kernel set chosen is running (applied or not)
 std::unordered_map<HRSRC, DWORD> g_servedSize; // the model's resource handle -> size of our copy
 std::unordered_set<HMODULE> g_sizeofHooked;
@@ -479,7 +480,7 @@ HRSRC hookFindResource(HMODULE module, LPCSTR name, LPCSTR type)
                                                        : narrow(path) + " could not be read"));
         return resource;
     }
-    if (g_kernelChosen && !g_createWindow)
+    if (g_kernelChosen && !g_hostKernels && !g_createWindow)
         log("read " + std::string(name) + " outside a create with a kernel set chosen: not the set's weights");
     if (setDir.empty()) // the DLL's own weights: nothing to say, most players never pick a set
         return resource;
@@ -718,6 +719,7 @@ struct Set
     size_t offset[kModules] {};       // of each container in `region` (an edited set holds only the modules it changed)
     unsigned char* addr[kModules] {}; // where each container is: in `region`, or in the parent set's own
     size_t size[kModules] {};
+    bool hostKernels = false; // host_kernels: the containers are the model DLL's own, there are no weights of its own
     std::vector<int> sms;                                         // GPU architectures every module has code for
     const std::vector<unsigned char>*wA = nullptr, *wB = nullptr; // in g_weightFiles
     nrweights::KernelWeights kw;
@@ -974,6 +976,111 @@ std::wstring setRoot(const std::wstring& dir)
     return at == std::wstring::npos ? std::wstring() : dir.substr(0, at);
 }
 
+// The architectures a container has code (ELF entries) for
+std::vector<int> containerSms(const unsigned char* c, size_t n)
+{
+    std::vector<int> have;
+    for (size_t q = 0x10; q + 0x40 <= n;)
+    {
+        unsigned short kind = 0;
+        DWORD headerSize = 0, arch = 0;
+        unsigned long long payload = 0;
+        memcpy(&kind, c + q, 2);
+        memcpy(&headerSize, c + q + 4, 4);
+        memcpy(&payload, c + q + 8, 8);
+        memcpy(&arch, c + q + 0x1c, 4);
+        if (headerSize < 0x20 || headerSize > n - q || payload > n - q - headerSize)
+            break;
+        if (kind == 2)
+            have.push_back((int) arch);
+        q += headerSize + (size_t) payload;
+    }
+    return have;
+}
+
+// The architectures every module has code for: the first module's, then only those the next ones have too
+void intersectSms(std::vector<int>& sms, bool first, const std::vector<int>& have)
+{
+    if (first)
+    {
+        sms = have;
+        return;
+    }
+    std::vector<int> both;
+    for (int sm : sms)
+        if (std::find(have.begin(), have.end(), sm) != have.end())
+            both.push_back(sm);
+    sms = both;
+}
+
+bool readable(const void* p, size_t n);
+
+// A host_kernels set (the pack called Base): no module files and no weights, the containers are the loaded model DLL's
+// own (where the base's `lea` points) and its weights stay the DLL's. A recipe on top of it replaces only the modules
+// it edits. The caller has checked that this is the known base DLL.
+const Set* loadHost(const unsigned char* module, const std::wstring& key, const std::string& text, std::string& why)
+{
+    std::string name;
+    bool format = false, base = true;
+    for (const std::string& line : split(text, '\n'))
+    {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string k = line.substr(0, eq);
+        std::string val = line.substr(eq + 1);
+        while (!val.empty() && (val.back() == '\r' || val.back() == ' '))
+            val.pop_back();
+        if (k == "format")
+            format = val == "1";
+        else if (k == "name")
+            name = val;
+        else if (k == "base_size_of_image")
+            base = base && strtoull(val.c_str(), nullptr, 10) == kBaseSizeOfImage;
+        else if (k == "base_time_date_stamp")
+            base = base && strtoull(val.c_str(), nullptr, 10) == kBaseTimeStamp;
+        else if (k == "base_checksum")
+            base = base && strtoull(val.c_str(), nullptr, 10) == kBaseCheckSum;
+    }
+    if (!base)
+    {
+        why = "this set was made for another model DLL build";
+        return nullptr;
+    }
+    if (!format || name.empty())
+    {
+        why = "set.txt is not a usable manifest";
+        return nullptr;
+    }
+    Set set;
+    set.name = name;
+    set.hostKernels = true;
+    for (int k = 0; k < kModules; k++)
+    {
+        unsigned char* at = const_cast<unsigned char*>(module) + kSites[k].target;
+        const size_t size = (size_t) kSites[k].size;
+        unsigned magic = 0;
+        unsigned long long len = 0;
+        if (!readable(at, size))
+        {
+            why = "module " + std::to_string(k) + " is not a kernel container";
+            return nullptr;
+        }
+        memcpy(&magic, at, 4);
+        memcpy(&len, at + 8, 8);
+        if (magic != 0xBA55ED50u || len + 0x10 != size)
+        {
+            why = "module " + std::to_string(k) + " is not a kernel container";
+            return nullptr;
+        }
+        set.addr[k] = at;
+        set.size[k] = size;
+        intersectSms(set.sms, k == 0, containerSms(at, size));
+    }
+    set.kw.name = name;
+    return &(g_loaded[key] = std::move(set));
+}
+
 const Set* load(const unsigned char* module, const std::wstring& dir, std::string& why, int depth = 0)
 {
     const std::wstring key = lowered(dir);
@@ -996,7 +1103,9 @@ const Set* load(const unsigned char* module, const std::wstring& dir, std::strin
 
     // A custom set (register edits, see kernel_regs.h) runs the set it is based on until its own kernels are built;
     // resolveEdits() puts them on top once they are
-    if (const ksetregs::Recipe recipe = ksetregs::ParseRecipe(text); recipe.ok && !recipe.basedOn.empty())
+    if (const ksetregs::Recipe recipe = ksetregs::ParseRecipe(text); recipe.ok && recipe.hostKernels)
+        return loadHost(module, key, text, why);
+    else if (recipe.ok && !recipe.basedOn.empty())
     {
         if (depth > 0)
         {
@@ -1116,34 +1225,7 @@ const Set* load(const unsigned char* module, const std::wstring& dir, std::strin
     }
     // The architectures a set can run on are read from the containers' own entries, not from the manifest
     for (int k = 0; k < kModules; k++)
-    {
-        std::vector<int> have;
-        for (size_t q = 0x10; q + 0x40 <= data[k].size();)
-        {
-            unsigned short kind = 0;
-            DWORD headerSize = 0, arch = 0;
-            unsigned long long payload = 0;
-            memcpy(&kind, &data[k][q], 2);
-            memcpy(&headerSize, &data[k][q + 4], 4);
-            memcpy(&payload, &data[k][q + 8], 8);
-            memcpy(&arch, &data[k][q + 0x1c], 4);
-            if (headerSize < 0x20 || headerSize > data[k].size() - q || payload > data[k].size() - q - headerSize)
-                break;
-            if (kind == 2)
-                have.push_back((int) arch);
-            q += headerSize + payload;
-        }
-        if (k == 0)
-            set.sms = have;
-        else
-        {
-            std::vector<int> both;
-            for (int sm : set.sms)
-                if (std::find(have.begin(), have.end(), sm) != have.end())
-                    both.push_back(sm);
-            set.sms = both;
-        }
-    }
+        intersectSms(set.sms, k == 0, containerSms(data[k].data(), data[k].size()));
 
     const std::wstring wdir = dir + L"\\" + std::wstring(weightsDir.begin(), weightsDir.end());
     set.wA = weightFile(wdir + L"\\" + std::wstring(wHt.file.begin(), wHt.file.end()), wHt.size, wHt.crc, why);
@@ -1252,7 +1334,8 @@ const Set* resolveEdits(const unsigned char* module, const std::wstring& dir, co
         infos, recipe.regs, recipe.src, sm, compiler,
         [&](int m) { return refs.dir.empty()        ? 0u
                             : refs.For(m, sm).Has() ? refs.For(m, sm).crc
-                                                    : 0u; }, &noPtx);
+                                                    : 0u; }, &noPtx,
+        parent->hostKernels);
     if (!noPtx.empty())
     {
         note = std::string("Kept the old value: ") + ksetregs::kPartDefs[noPtx.front()].label +
@@ -1469,8 +1552,11 @@ std::vector<unsigned char> le(unsigned long long v, int n)
 bool plan(unsigned char* module, const Set& set, std::vector<Patch>& out, std::string& why)
 {
     auto rel32 = [](long long from, long long to) { return le((unsigned long long) (unsigned) (int) (to - from), 4); };
+    // A set that runs the DLL's own kernels keeps the fp8 renaming pass: its weights are the fp8 ones
     for (DWORD call : { kRenameCall, kSmallCall })
     {
+        if (set.hostKernels)
+            break;
         Patch p;
         p.at = module + call;
         p.was = { 0xE8 };
@@ -1479,8 +1565,12 @@ bool plan(unsigned char* module, const Set& set, std::vector<Patch>& out, std::s
         p.now = std::vector<unsigned char>(5, 0x90);
         out.push_back(p);
     }
+    // A set that runs the DLL's own kernels patches only the modules it replaced
+    auto own = [&](int k) { return set.hostKernels && set.addr[k] == module + kSites[k].target; };
     for (int k = 0; k < kModules; k++)
     {
+        if (own(k))
+            continue;
         const long long next = (long long) (uintptr_t) module + kSites[k].lea + 7;
         const long long to = (long long) (uintptr_t) set.addr[k];
         const long long reach = to - next;
@@ -1501,6 +1591,8 @@ bool plan(unsigned char* module, const Set& set, std::vector<Patch>& out, std::s
     }
     for (int k = 0; k < kModules; k++)
     {
+        if (own(k))
+            continue;
         Patch p;
         p.at = module + kSizeTable + 8 * k;
         p.was = le(kSites[k].size, 8);
@@ -1579,6 +1671,7 @@ class Window
         {
             std::lock_guard<std::mutex> lock(nrweights::g_mutex);
             g_reason.clear();
+            nrweights::g_hostKernels = false;
             if (!g_unrestored.empty())
             {
                 m_blocked = true;
@@ -1755,18 +1848,20 @@ class Window
         }
         {
             std::lock_guard<std::mutex> lock(nrweights::g_mutex);
-            nrweights::g_kernel = &set->kw;
+            // The set's own weights go with its own kernels; one that runs the DLL's kernels reads the DLL's weights
+            nrweights::g_hostKernels = set->hostKernels;
+            nrweights::g_kernel = set->hostKernels ? nullptr : &set->kw;
             const long long delta = (long long) (uintptr_t) set->region - (long long) (uintptr_t) module;
             m_wasApplied = true;
+            std::string where = ", the DLL's own kernels";
+            if (set->region != nullptr)
+            {
+                char hex[24];
+                snprintf(hex, sizeof(hex), "%llx", (unsigned long long) (delta < 0 ? -delta : delta));
+                where = std::string(", set memory at module ") + (delta < 0 ? "-" : "+") + "0x" + hex;
+            }
             nrweights::log("kernel set " + set->name + ": applied around this create (sm_" + std::to_string(sm) +
-                           ", set memory at module " + (delta < 0 ? "-" : "+") + "0x" +
-                           [&]
-                           {
-                               char hex[24];
-                               snprintf(hex, sizeof(hex), "%llx", (unsigned long long) (delta < 0 ? -delta : delta));
-                               return std::string(hex);
-                           }() +
-                           ")");
+                           where + ")");
         }
         return true;
     }

@@ -816,6 +816,7 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
 // [DlssNr] KernelSet: the folders in OptiScaler\nr_kernels that hold a set.txt, scanned again at most every two seconds
 // (the navigation asks every frame whether the Kernels page shows).
 static std::chrono::steady_clock::time_point g_folderScannedAt {}; // reset: scan at once (a set was just written)
+static size_t g_pageSets = 0; // what the page counts as sets: the listed ones and the Base pack (host_kernels)
 static std::vector<std::string> KernelSetFolders()
 {
     static std::vector<std::string> names;
@@ -833,17 +834,24 @@ static std::vector<std::string> KernelSetFolders()
         std::error_code ec2;
         if (!it->is_directory(ec2))
             continue;
-        found.push_back({ wstring_to_string(it->path().filename().wstring()),
-                          std::filesystem::is_regular_file(it->path() / L"set.txt", ec2) });
+        DlssNr::KernelSetRules::Folder folder { wstring_to_string(it->path().filename().wstring()),
+                                                std::filesystem::is_regular_file(it->path() / L"set.txt", ec2) };
+        // Only the folder called Base can be the pack of the DLL's own kernels (host_kernels=1 in its set.txt)
+        ksetregs::Recipe recipe;
+        folder.hostPack = folder.hasManifest && DlssNr::KernelSetRules::EqualsNoCase(folder.name, "Base") &&
+                          DlssNr::KernelRegs::ReadRecipe(folder.name, recipe) && recipe.hostKernels;
+        found.push_back(std::move(folder));
     }
     names = DlssNr::KernelSetRules::List(found);
+    g_pageSets = DlssNr::KernelSetRules::PageSetCount(found);
     return names;
 }
 
 bool DlssNr::KernelsPageVisible(::Config* config)
 {
     const std::string configured = config->DlssNrKernelSet.value_or_default();
-    const size_t listed = KernelSetFolders().size();
+    KernelSetFolders();
+    const size_t listed = g_pageSets;
     // No sets and none chosen: nothing to show, and the forwarder is not looked at
     if (listed == 0 && DlssNr::KernelSetRules::IsBase(configured))
         return false;
@@ -865,19 +873,22 @@ static std::string ShortGpuName()
 
 // The Parts card of the Kernels page (register controls): one row per part of the network with what its
 // kernels use. Editing a part writes "My <set>" (a text file next to the shipped sets) and selects it; the shipped set
-// never changes. Greyed out while Neural Rendering is on, hidden on Base. The rules and files are in
-// DlssNr_KernelRegs.h. Not here: a Time column (it needs the kernel profile on).
+// never changes. Greyed out while Neural Rendering is on. On Base it lists the DLL's own kernels when the Base pack is
+// there (RTX 40 and RTX 50); an edit then writes "My Base". The rules and files are in DlssNr_KernelRegs.h. Not here: a
+// Time column (it needs the kernel profile on).
 static std::string g_partsWriteNote; // why the last edit could not be saved (shown until the next edit)
 
 static void KernelPartsCard(Config* config, float menuResScale)
 {
     using namespace DlssNr::KernelRegs;
     const std::string configured = config->DlssNrKernelSet.value_or_default();
-    const std::string chosen = DlssNr::KernelSetRules::Effective(configured);
-    if (chosen.empty())
-        return; // Base: nothing to list
+    std::string chosen = DlssNr::KernelSetRules::Effective(configured);
+    // Base lists the DLL's own kernels from the Base pack (nothing to show without it, or on a GPU it has none for)
+    const bool baseTable = chosen.empty();
+    if (baseTable)
+        chosen = "Base";
     // An engine set (its own plugin) has no kernels of ours to edit
-    if (DlssNr::Engine::ReadManifest(DlssNr::KernelSet::Root(), chosen).valid)
+    if (!baseTable && DlssNr::Engine::ReadManifest(DlssNr::KernelSet::Root(), chosen).valid)
         return;
 
     // The table is read from files, so it is kept for a moment and read again at once after an edit
@@ -899,6 +910,8 @@ static void KernelPartsCard(Config* config, float menuResScale)
         builtAt = now;
     }
 
+    if (baseTable && (!table.valid || !table.host || !table.hasKernels))
+        return;
     NrCard card("Parts##card", menuResScale);
     if (!card.IsOpen())
         return;
@@ -917,9 +930,10 @@ static void KernelPartsCard(Config* config, float menuResScale)
     if (ImGui::TreeNodeEx("How to use, and is it safe?", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextWrapped("1. Turn Neural Rendering off.");
-        ImGui::TextWrapped(
-            "2. Pick a Registers preset, or type a number in a row and press Enter (64 to 255). It is saved "
-            "as \"My <set>\"; the shipped set never changes.");
+        ImGui::TextWrapped(table.host ? "2. Type a number in a row and press Enter (64 to 255). It is saved as "
+                                        "\"My Base\"; Base never changes."
+                                      : "2. Pick a Registers preset, or type a number in a row and press Enter (64 to "
+                                        "255). It is saved as \"My <set>\"; the shipped set never changes.");
         ImGui::TextWrapped("3. Turn Neural Rendering on and wait for \"Edited kernels are running\". Used, Spills and "
                            "Blocks then show the new result.");
         ImGui::TextWrapped(
@@ -953,7 +967,7 @@ static void KernelPartsCard(Config* config, float menuResScale)
             asName = std::string("As ") + ArchLabel(table.choice);
             shownName = asName.c_str();
         }
-        if (ImGui::BeginCombo("Registers", shownName))
+        if (!table.host && ImGui::BeginCombo("Registers", shownName))
         {
             if (ImGui::Selectable(own.c_str(), table.choice == 0))
                 presetChosen = 0;
@@ -997,9 +1011,11 @@ static void KernelPartsCard(Config* config, float menuResScale)
             if (!r.editable)
             {
                 // No source for this part's kernels: its value is shown as text, nothing to edit
-                ImGui::TextDisabled("%s", r.own.c_str());
+                ImGui::TextDisabled("%s%s", r.own.c_str(), r.lockWhy.empty() ? "" : " (locked)");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("No source for this part's kernels in this set: it cannot be edited.");
+                    ImGui::SetTooltip("%s", r.lockWhy.empty()
+                                                ? "No source for this part's kernels in this set: it cannot be edited."
+                                                : r.lockWhy.c_str());
             }
             else
             {
@@ -1099,6 +1115,12 @@ static void KernelPartsCard(Config* config, float menuResScale)
         ImGui::TextColored(ImVec4(0.92f, 0.30f, 0.25f, 1.0f), "%s", g_partsWriteNote.c_str());
     if (!table.note.empty())
         ImGui::TextColored(amber, "%s", table.note.c_str());
+    for (const auto& r : table.rows)
+        if (!r.lockWhy.empty())
+        {
+            ImGui::TextDisabled("%s", r.lockWhy.c_str()); // one line, the same for every locked part
+            break;
+        }
     if (!table.keepNote.empty())
         ImGui::TextDisabled("%s", table.keepNote.c_str());
     if (!table.sameNote.empty())
@@ -1184,6 +1206,7 @@ static void RenderKernelsPage(Config* config, float menuResScale)
         in.featureBuilt = snap.featureBuilt;
         in.createFailed = snap.createFailed;
         in.heldBack = DlssNr::KernelRegs::HeldBack(configured);
+        in.hostKernels = DlssNr::KernelRegs::RunsHostKernels(chosen);
 
         // An engine set (its own plugin, not the forwarder's kernel sets): what it reports, and which passes it serves
         const auto manifest = DlssNr::Engine::ReadManifest(DlssNr::KernelSet::Root(), chosen);

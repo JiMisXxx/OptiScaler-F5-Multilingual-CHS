@@ -127,7 +127,8 @@ struct Recipe
     std::string name;
     std::string basedOn;   // empty = a shipped set
     int regs[kParts] = {}; // 0 = the set's own
-    int src[kParts] = {};  // 0 = none; 75, 86 or 120: the limits another architecture's kernels have (reg.<part>=as86)
+    int src[kParts] = {};  // 0 = none; 75, 86, 89 or 120: the limits another architecture's kernels have
+                           // (reg.<part>=as86)
     bool hostKernels = false; // host_kernels=1: no module files of its own, the kernels are the model DLL's
     std::string error;
     bool HasEdits() const
@@ -199,7 +200,7 @@ inline Recipe ParseRecipe(std::string_view text)
                 r.error = "unknown part in " + std::string(key);
                 return r;
             }
-            if (num == "as75" || num == "as86" || num == "as120")
+            if (num == "as75" || num == "as86" || num == "as89" || num == "as120")
             {
                 r.src[part] = atoi(num.c_str() + 2);
                 r.regs[part] = 0;
@@ -721,11 +722,22 @@ inline PartRow SummarisePart(const std::vector<KernelInfo>& infos, int part, int
 // The PTX a shipped set can be recompiled from (set.txt):
 //   ptx_dir=..\ptx_v8
 //   ptx.<module>.<arch>=<file>|<size>|<CRC32>        arch 75, 86, 89 or 120. A Blackwell GPU (120) with no 120 file
-//                                                    recompiles the 86 file (retargeted); a 120 or 89 file is used as it is
+//                                                    recompiles the 86 file (retargeted); a 120 or 89 file is used as
+//                                                    it is
 // ---------------------------------------------------------------------------------------------
 // The architectures kernels can be recompiled for: RTX 20, RTX 30, RTX 40, and RTX 50 (from the sm_86 source, or from
 // a source of its own)
 constexpr bool EditableArch(int arch) { return arch == 75 || arch == 86 || arch == 89 || arch == 120; }
+
+// Why a part of a host_kernels set has no source on this GPU, in one line for the page ("" when it has one)
+inline const char* HostLockReason(int sm, int module, bool hasSource)
+{
+    if (hasSource)
+        return "";
+    if (sm == 120 && module == 0)
+        return "Locked on RTX 50: rebuilt copies of these kernels once gave wrong colours in a game.";
+    return "No source for these kernels on this GPU.";
+}
 
 struct PtxRef
 {
